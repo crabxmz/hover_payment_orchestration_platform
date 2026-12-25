@@ -5,6 +5,8 @@ export interface Config {
   baseUrl: string;
   databaseUrl: string;
   merchantName: string;
+  /** Sites that may show the checkout inside their own pages. */
+  embedOrigins: string[];
   keys: Partial<Record<Mode, string>>;
   modes: Mode[];
   appleDomainAssociation?: string;
@@ -27,5 +29,8 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     if (!/^postgres(ql)?:/.test(databaseUrl)) throw new Error('Live mode needs Postgres. SQLite is for testing; set DATABASE_URL=postgres://...');
     if (!baseUrl.startsWith('https://')) throw new Error('Live mode needs an https:// BASE_URL');
   }
-  return { port, baseUrl, databaseUrl, merchantName: env.MERCHANT_NAME || 'Checkout', keys, modes, appleDomainAssociation: env.APPLE_PAY_DOMAIN_ASSOCIATION_FILE };
+  const embedOrigins = (env.EMBED_ORIGINS ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+  for (const o of embedOrigins) if (URL.parse(o)?.origin !== o) throw new Error(`EMBED_ORIGINS: "${o}" must look like https://shop.example.com, without a path`);
+  if (keys.live && embedOrigins.some((o) => !o.startsWith('https://'))) throw new Error('Live mode needs https:// in EMBED_ORIGINS');
+  return { embedOrigins, port, baseUrl, databaseUrl, merchantName: env.MERCHANT_NAME || 'Checkout', keys, modes, appleDomainAssociation: env.APPLE_PAY_DOMAIN_ASSOCIATION_FILE };
 }

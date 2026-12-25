@@ -200,7 +200,7 @@ export function createApp(config: Config, db: Db, registry: Registry) {
       `font-src 'self' data: ${src('img')}`,
       "base-uri 'none'",
       "form-action 'self' https:",
-      "frame-ancestors 'none'",
+      `frame-ancestors 'self' ${config.embedOrigins.join(' ')}`.trim(), // who may embed the checkout
     ].join('; ');
   })();
   const file = async (path: string, headers: Record<string, string> = {}): Promise<Result> => {
@@ -211,7 +211,9 @@ export function createApp(config: Config, db: Db, registry: Registry) {
     }
   };
   open('GET', '/pay/:id', () => file('pay.html', { 'content-security-policy': csp, 'cache-control': 'no-store' }));
-  open('GET', '/assets/:file', (r) => file(r.params[0]!, { 'cache-control': 'no-cache' }));
+  open('GET', '/assets/:file', (r) =>
+    // embed.js runs on other sites, so they must be allowed to load it.
+    file(r.params[0]!, { 'cache-control': 'no-cache', ...(r.params[0] === 'embed.js' ? { 'access-control-allow-origin': '*', 'cross-origin-resource-policy': 'cross-origin' } : {}) }));
   open('GET', '/assets/channels/:file', (r) => file(`channels/${r.params[0]}`, { 'cache-control': 'no-cache' }));
   open('GET', '/.well-known/apple-developer-merchantid-domain-association', async () => {
     if (!config.appleDomainAssociation) throw new ApiError(404, 'not_found', 'Not found');

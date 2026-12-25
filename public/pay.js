@@ -3,6 +3,19 @@
 const $ = (id) => document.getElementById(id);
 const id = location.pathname.split('/')[2];
 
+// Inside <hover-checkout> we are a frame in the shop's page and report to it. Nothing
+// we send is secret, and frame-ancestors decides which sites can be on the other end.
+const query = new URLSearchParams(location.search);
+const embedded = query.has('embed') && window.parent !== window;
+const tell = (type, data = {}) => embedded && window.parent.postMessage({ source: 'hover-checkout', type, ...data }, '*');
+if (embedded) {
+  document.documentElement.classList.add('embedded');
+  if (query.has('hide-summary')) document.documentElement.classList.add('no-summary');
+  const accent = query.get('accent');
+  if (/^[0-9a-f]{6}$/i.test(accent ?? '')) document.documentElement.style.setProperty('--go', `#${accent}`);
+  new ResizeObserver(() => tell('resize', { height: Math.ceil(document.querySelector('main').getBoundingClientRect().height) })).observe(document.querySelector('main'));
+}
+
 // The secret arrives after the "#", so it never reaches a server log. Keep it for
 // the way back from a bank redirect, and take it out of the address bar.
 let secret = location.hash.slice(1);
@@ -60,11 +73,16 @@ function settle(p) {
   if (p.status === 'succeeded' || p.status === 'authorized') {
     const back = p.return_url && new URL(p.return_url);
     if (back) back.searchParams.set('payment', p.id);
-    finish('Payment complete', `${money(p.amount, p.currency)} has been ${p.status === 'authorized' ? 'approved' : 'paid'}.`, back?.href);
-    if (back) setTimeout(() => location.assign(back.href), 1800);
+    finish('Payment complete', `${money(p.amount, p.currency)} has been ${p.status === 'authorized' ? 'approved' : 'paid'}.`, embedded ? undefined : back?.href);
+    tell('paid', { payment: p.id, status: p.status });
+    if (back && !embedded) setTimeout(() => location.assign(back.href), 1800);
     return true;
   }
-  if (p.status === 'canceled') return finish('This payment was canceled', 'Go back to the shop to start again.', p.return_url), true;
+  if (p.status === 'canceled') {
+    finish('This payment was canceled', 'Go back to the shop to start again.', embedded ? undefined : p.return_url);
+    tell('canceled', { payment: p.id });
+    return true;
+  }
   return false;
 }
 
@@ -76,6 +94,7 @@ async function poll() {
     if (p && p.status !== 'processing') return p;
     await new Promise((r) => setTimeout(r, Math.min(1000 + i * 250, 4000)));
   }
+  tell('processing', { payment: id });
   finish('Your payment is still being processed', 'Do not pay again. The shop will confirm the payment as soon as your bank does.');
   return null;
 }
@@ -83,7 +102,11 @@ async function poll() {
 /** Follow a payment from the server's answer to its end. `sdkAction` runs a channel's own 3DS step. */
 async function follow(p, sdkAction) {
   if (p.status === 'requires_action') {
-    if (p.next_action?.type === 'redirect') return location.assign(p.next_action.url);
+    if (p.next_action?.type === 'redirect') {
+      // Banks and wallets refuse to run in a frame, so the whole tab has to go there.
+      if (embedded) return tell('redirect');
+      return location.assign(p.next_action.url);
+    }
     if (sdkAction) {
       await sdkAction(p.next_action ?? {});
       p = await api('/sync', {});
@@ -136,6 +159,7 @@ $('submit').addEventListener('click', async () => {
     await plugins.get(selected).submit();
   } catch (e) {
     showError(e.message);
+    tell('failed', { payment: id, message: e.message });
   }
   setBusy(false);
 });
@@ -163,6 +187,8 @@ async function start() {
     p = await poll();
   }
   if (!p || settle(p)) return;
+  // The embedded checkout sent the tab here on its way to a bank page (see embed.js).
+  if (query.has('continue') && p.next_action?.type === 'redirect') return location.assign(p.next_action.url);
   if (p.last_error) showError(p.last_error.message);
 
   $('loading').hidden = true;
@@ -181,7 +207,11 @@ async function start() {
     if (i === 0) select(channel, view, panel);
   });
   $('channels').hidden = false;
+  tell('ready', { payment: p.id });
   $('pay').setAttribute('aria-busy', 'false');
 }
 
-start().catch((e) => finish(e.status === 404 ? 'This payment link is not valid' : 'Something went wrong', e.status === 404 ? 'Open the link from the shop again.' : 'Reload the page to try again.'));
+start().catch((e) => {
+  tell('error', { message: e.message });
+  finish(e.status === 404 ? 'This payment link is not valid' : 'Something went wrong', e.status === 404 ? 'Open the link from the shop again.' : 'Reload the page to try again.');
+});

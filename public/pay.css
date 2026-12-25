@@ -35,7 +35,7 @@ legend { font-weight: 600; margin-bottom: 10px; padding: 0; }
 .note { color: var(--soft); font-size: 15px; }
 #error { color: var(--bad); margin-top: 16px; }
 button { width: 100%; margin-top: 20px; padding: 14px; font: inherit; font-weight: 600; color: #fff; background: var(--go); border: 0; border-radius: 8px; cursor: pointer; }
-button:hover { background: #1a45bf; }
+button:hover { filter: brightness(.92); }
 button:disabled { opacity: .55; cursor: default; }
 :focus-visible { outline: 3px solid #93b4ff; outline-offset: 2px; }
 .apple-pay { -webkit-appearance: -apple-pay-button; -apple-pay-button-type: plain; -apple-pay-button-style: black; height: 48px; padding: 0; margin-top: 4px; background: none; }
@@ -45,3 +45,12 @@ button:disabled { opacity: .55; cursor: default; }
 #test { background: #fff4d6; color: #6b4a00; font-size: 14px; text-align: center; padding: 8px 16px; }
 noscript { display: block; text-align: center; padding: 24px; }
 @media (max-width: 520px) { body { padding: 0; background: #fff; } main { border: 0; border-radius: 0; } header, section { padding-left: 20px; padding-right: 20px; } }
+.embedded, .embedded body { background: transparent; }
+.embedded body { padding: 0; }
+.embedded main { max-width: none; border: 0; border-radius: 0; background: transparent; }
+.embedded .channel { background: #fff; }
+.embedded header, .embedded section { padding-left: 2px; padding-right: 2px; }
+.embedded header { padding-top: 2px; }
+.no-summary header { display: none; }
+.no-summary section { padding-top: 2px; }
+.embedded #test { border-radius: 6px; }

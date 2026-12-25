@@ -9,6 +9,7 @@
     "start": "node --env-file-if-exists=.env src/server.ts",
     "dev": "node --env-file-if-exists=.env --watch src/server.ts",
     "verify": "node --env-file-if-exists=.env src/verify-cli.ts",
+    "example": "node --env-file-if-exists=.env examples/shop.ts",
     "typecheck": "tsc",
     "test": "node --test --test-concurrency=1 'test/*.test.ts'"
   },

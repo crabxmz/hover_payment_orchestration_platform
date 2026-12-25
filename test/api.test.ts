@@ -218,3 +218,14 @@ test('the checkout secret opens one payment and shows nothing private', async ()
   const page = await s.get(`/pay/${a.id}`);
   assert.match(page.headers.get('content-security-policy')!, /default-src 'none'/);
 });
+
+test('embedding: only listed sites may frame the checkout; any site may load the component', async () => {
+  const csp = async (app: typeof s) => /frame-ancestors ([^;]*)/.exec((await app.get('/pay/x')).headers.get('content-security-policy')!)![1];
+  assert.equal(await csp(s), "'self'");
+  const shop = await start({ EMBED_ORIGINS: 'https://shop.example.com, http://localhost:4000' });
+  assert.equal(await csp(shop), "'self' https://shop.example.com http://localhost:4000");
+  assert.equal((await shop.get('/assets/embed.js')).headers.get('access-control-allow-origin'), '*');
+  assert.equal((await shop.get('/assets/pay.js')).headers.get('access-control-allow-origin'), null);
+  await shop.stop();
+  for (const bad of ['https://shop.example.com/cart', 'shop.example.com', '*', "https://a.co; script-src *"]) await assert.rejects(start({ EMBED_ORIGINS: bad }), /EMBED_ORIGINS/);
+});

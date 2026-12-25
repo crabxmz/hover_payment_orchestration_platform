@@ -4,7 +4,7 @@ One small payments API in front of many payment channels. Take a payment, refund
 
 - **20 channels:** Stripe, Yuno, PayPal, Adyen, Checkout.com, Airwallex, Square, Klarna, Mollie, Worldpay, Rapyd, Alipay, Razorpay, Xendit, Mercado Pago, dLocal, Paystack, Flutterwave, Apple Pay and Google Pay, plus a built-in simulator that needs no account
 - **Small:** Node 22 running TypeScript directly, no build step, no web framework, one dependency (`pg`)
-- **Frontend:** a single hosted checkout page
+- **Frontend:** one checkout page, as a link or inside your own site with `<hover-checkout>`
 - **Database:** five tables, on Postgres, or on SQLite for testing
 
 ## Start
@@ -24,6 +24,43 @@ curl localhost:8080/v1/payments -H "Authorization: Bearer $TEST_API_KEY" \
 
 Open the `checkout_url` from the answer, or pay without a browser by adding
 `"channel": "simulator", "payment_method": {"token": "sim_success"}`.
+
+## Put the checkout into your own site
+
+Your server creates a payment and passes its `checkout_url` to your page:
+
+```html
+<hover-checkout url="CHECKOUT_URL"></hover-checkout>
+<script src="https://pay.example.com/assets/embed.js"></script>
+<script>
+  document.querySelector('hover-checkout')
+    .addEventListener('paid', (e) => location.assign('/thanks?payment=' + e.detail.payment));
+</script>
+```
+
+List your site in the platform's settings, or browsers will refuse to show it: `EMBED_ORIGINS=https://shop.example.com`.
+
+| Attribute | |
+| --- | --- |
+| `url` | The payment's `checkout_url` |
+| `accent` | Button color, e.g. `#2f6b4a` |
+| `hide-summary` | Leave out shop name, amount and description |
+
+| Event | When | `event.detail` |
+| --- | --- | --- |
+| `ready` | The form is shown | `payment` |
+| `paid` | The payment succeeded or was authorized | `payment`, `status` |
+| `failed` | A try was declined; the customer can try again | `payment`, `message` |
+| `processing` | The bank has not decided yet | `payment` |
+| `canceled` | The payment was canceled | `payment` |
+| `error` | The checkout could not be shown | `message` |
+
+It is a standard custom element without dependencies, so it works in plain HTML, Vue and Svelte as is, and in React 19 (`<hover-checkout url={url} onpaid={...} />`; in older versions, add the listener through a ref). It grows with its content. Card details stay in the channel's own frame and never touch your page.
+
+- **Set `return_url` on the payment.** Channels with a page of their own, and some bank checks, take over the whole tab. Afterwards the customer lands on `return_url` with `?payment=<id>`.
+- **Never ship on the `paid` event alone.** Anyone can fake it in their own browser. Ask `GET /v1/payments/:id` from your server first.
+
+`examples/shop.ts` is a complete shop in one file: start the platform with `EMBED_ORIGINS=http://localhost:4000 npm start`, then run `npm run example`.
 
 ## API
 
@@ -66,7 +103,7 @@ It runs against the channel's real sandbox. Where the channel has test tokens (S
 
 | Channel | Customer pays on | Needs on the payment | Capture later | Chargebacks reported | Tested against the real sandbox |
 | --- | --- | --- | --- | --- | --- |
-| Stripe | our checkout | | yes | yes | **payments, refunds, chargeback** |
+| Stripe | our checkout | | yes | yes | **payments, 3D Secure, refunds, chargeback**; also Bancontact, EPS, KakaoPay, Naver Pay, PAYCO, Samsung Pay and WeChat Pay |
 | Yuno | our checkout | `country` | yes | yes | login only |
 | PayPal | its page | | | yes | login only |
 | Adyen | its page | | yes | yes | login only |
@@ -85,7 +122,7 @@ It runs against the channel's real sandbox. Where the channel has test tokens (S
 | Paystack | its page | `customer.email` | | yes | login only |
 | Flutterwave | its page | `customer.email` | | | login only |
 | Apple Pay | our checkout, charged by Stripe or Yuno | | as the acquirer | as the acquirer | login only |
-| Google Pay | our checkout, charged by Stripe | | as Stripe | as Stripe | button only |
+| Google Pay | our checkout, charged by Stripe | | as Stripe | as Stripe | **payment, decline and refund** with Stripe's test token; not yet with a real wallet |
 
 "Login only" means the real server refused a made-up key as expected. The payment calls were tested against stand-ins of our own (`test/providers.ts`), so run `npm run verify` with your keys before you rely on a channel.
 

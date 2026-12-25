@@ -32,6 +32,13 @@ const EVIDENCE_FIELD: Record<Evidence['files'][number]['category'], string> = {
   other: 'uncategorized_file',
 };
 
+/** Only card errors are written for customers. The rest of Stripe's messages talk to developers. */
+function customerMessage(e: any): string {
+  if (e?.type === 'card_error' && e.message) return e.message;
+  if (e?.code === 'payment_intent_authentication_failure') return 'Your bank could not confirm that it was you. Try again or pay another way.';
+  return 'The payment was declined. Try again or pay another way.';
+}
+
 function toPayment(pi: any): ChannelPayment {
   const currency = pi.currency.toUpperCase();
   const e = pi.last_payment_error;
@@ -42,13 +49,15 @@ function toPayment(pi: any): ChannelPayment {
     case 'requires_capture':
       return { ...base, status: 'authorized' };
     case 'requires_action': {
-      const url = pi.next_action?.redirect_to_url?.url;
-      return { ...base, status: 'requires_action', nextAction: url ? { type: 'redirect', url } : { type: 'sdk', client_secret: pi.client_secret } };
+      const a = pi.next_action;
+      if (a?.redirect_to_url) return { ...base, status: 'requires_action', nextAction: { type: 'redirect', url: a.redirect_to_url.url } };
+      // WeChat Pay shows a QR code. Stripe.js draws it; API users can open Stripe's page with the same code.
+      return { ...base, status: 'requires_action', nextAction: { type: 'sdk', client_secret: pi.client_secret, url: a?.wechat_pay_display_qr_code?.hosted_instructions_url } };
     }
     case 'canceled':
       return { ...base, status: 'canceled' };
     case 'requires_payment_method':
-      return { ...base, status: 'failed', error: { code: e?.decline_code ?? e?.code ?? 'declined', message: e?.message ?? 'The payment was declined' } };
+      return { ...base, status: 'failed', error: { code: e?.decline_code ?? e?.code ?? 'declined', message: customerMessage(e) } };
     default:
       return { ...base, status: 'processing' };
   }
@@ -147,6 +156,7 @@ export const stripe: ChannelDefinition = {
             confirm: true,
             capture_method: p.capture ? undefined : 'manual',
             automatic_payment_methods: { enabled: true },
+            payment_method_options: { wechat_pay: { client: 'web' } }, // WeChat Pay fails without it
             description: p.description,
             return_url: p.returnUrl,
             metadata: { hover_payment: p.id, hover_attempt: p.attempt },

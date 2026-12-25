@@ -68,6 +68,14 @@ test('stripe: request shape, decline, 3DS, capture, refund', async () => {
   assert.deepEqual((await s.pay('pm_x', {}, 'stripe')).next_action, { type: 'sdk', client_secret: 'cs' });
   assert.ok(!JSON.stringify((await s.get('/v1/events?limit=1')).body).includes('client_secret'));
 
+  // WeChat Pay needs this option, and answers with a QR code.
+  assert.equal(sent.get('payment_method_options[wechat_pay][client]'), 'web');
+  next = pi({ status: 'requires_action', next_action: { type: 'wechat_pay_display_qr_code', wechat_pay_display_qr_code: { hosted_instructions_url: 'https://qr' } } });
+  assert.deepEqual((await s.pay('pm_x', {}, 'stripe')).next_action, { type: 'sdk', client_secret: 'cs', url: 'https://qr' });
+  // Messages meant for developers do not reach the customer.
+  next = pi({ status: 'requires_payment_method', last_payment_error: { type: 'invalid_request_error', code: 'payment_intent_authentication_failure', message: 'You can provide payment_method_data' } });
+  assert.match((await s.post('/v1/payments', { amount: 1000, currency: 'USD', channel: 'stripe', payment_method: { token: 'pm_x' } })).body.error.message, /^Your bank could not confirm/);
+
   next = pi({ status: 'requires_capture', amount_received: 0 });
   const a = await s.pay('pm_x', { capture_method: 'manual' }, 'stripe');
   next = pi({ id: a.reference, amount_received: 400 });
