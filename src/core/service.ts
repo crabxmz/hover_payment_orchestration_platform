@@ -1,0 +1,533 @@
+import { randomBytes } from 'node:crypto';
+import type { Registry } from '../channels/index.ts';
+import type { Channel, ChannelEvent, ChannelPayment, ChannelRefund, DisputeStatus, Evidence, Mode, PaymentInfo, PaymentMethod, RefundInput } from '../channels/types.ts';
+import type { Db, Row, Stmt } from '../db.ts';
+import { ApiError, ChannelError, invalid, toApiError } from '../errors.ts';
+
+/**
+ * Payment status:
+ *
+ *   requires_payment_method -> processing -> requires_action -> processing ...
+ *            ^                     |-> authorized -> succeeded
+ *            |--- declined --------|-> succeeded
+ *   any status before `succeeded` can end in `canceled`
+ *
+ * Refunds and disputes do not change the status; look at amount_refunded and the dispute.
+ */
+export type PaymentStatus = 'requires_payment_method' | 'processing' | 'requires_action' | 'authorized' | 'succeeded' | 'canceled';
+
+const now = () => Math.floor(Date.now() / 1000);
+let last = 0;
+/** Ids sort by creation time, so lists and events keep their order within a second. */
+const id = (prefix: string) => {
+  last = Math.max(last + 1, Date.now() * 1000); // microseconds, always increasing
+  return `${prefix}_${last.toString(16).padStart(14, '0')}${randomBytes(8).toString('hex')}`;
+};
+const json = (v: unknown) => (v === undefined || v === null ? null : JSON.stringify(v));
+const parse = (v: string | null) => (v ? JSON.parse(v) : null);
+const attemptKey = (p: Row) => `${p.id}:${p.attempt}`;
+
+/** How long an unanswered capture or void blocks another one. */
+const OP_STALE = 120;
+/** After this long, an attempt the channel has no record of never happened. */
+const ATTEMPT_LOST = 15 * 60;
+/** Channels forget idempotency keys after about a day; past this, re-sending a refund could pay twice. */
+const REFUND_RESEND = 23 * 3600;
+
+export interface CreateParams {
+  amount: number;
+  currency: string;
+  capture_method: 'automatic' | 'manual';
+  channels: string[] | null;
+  description: string | null;
+  country: string | null;
+  customer: PaymentInfo['customer'];
+  metadata: Record<string, string>;
+  return_url: string | null;
+}
+
+export class Service {
+  db: Db;
+  registry: Registry;
+  baseUrl: string;
+  constructor(db: Db, registry: Registry, baseUrl: string) {
+    this.db = db;
+    this.registry = registry;
+    this.baseUrl = baseUrl;
+  }
+
+  // ---------------------------------------------------------------- reading
+
+  async find(table: 'payments' | 'refunds' | 'disputes' | 'events', objectId: string, mode: Mode): Promise<Row> {
+    const [row] = await this.db.all(`SELECT * FROM ${table} WHERE id = ? AND livemode = ?`, [objectId, mode === 'live']);
+    if (!row) throw new ApiError(404, 'not_found', `No such ${table.slice(0, -1)}: ${objectId}`);
+    return row;
+  }
+
+  async list(table: 'payments' | 'refunds' | 'disputes' | 'events', mode: Mode, q: { limit: number; after?: string; before?: string; payment?: string }) {
+    let where = 'livemode = ?';
+    const params: unknown[] = [mode === 'live'];
+    if (q.payment && (table === 'refunds' || table === 'disputes')) {
+      where += ' AND payment_id = ?';
+      params.push(q.payment);
+    }
+    // Newest first. `after` pages towards older rows, `before` towards newer ones.
+    const cursor = q.before ?? q.after;
+    const [cmp, dir] = q.before ? ['>', 'ASC'] : ['<', 'DESC'];
+    if (cursor) {
+      const a = await this.find(table, cursor, mode);
+      where += ` AND (created ${cmp} ? OR (created = ? AND id ${cmp} ?))`;
+      params.push(a.created, a.created, a.id);
+    }
+    const rows = await this.db.all(`SELECT * FROM ${table} WHERE ${where} ORDER BY created ${dir}, id ${dir} LIMIT ?`, [...params, q.limit + 1]);
+    const data = rows.slice(0, q.limit);
+    if (q.before) data.reverse();
+    return { object: 'list', data: data.map((r) => this.view(table, r)), has_more: rows.length > q.limit };
+  }
+
+  view(table: 'payments' | 'refunds' | 'disputes' | 'events', r: Row): Record<string, unknown> {
+    if (table === 'payments') return this.payment(r);
+    if (table === 'refunds') return refundView(r);
+    if (table === 'disputes') return disputeView(r);
+    return { id: r.id, object: 'event', type: r.type, livemode: Boolean(r.livemode), created: r.created, data: parse(r.data) };
+  }
+
+  payment(p: Row, secret = true) {
+    return {
+      id: p.id,
+      object: 'payment',
+      livemode: Boolean(p.livemode),
+      status: p.status as PaymentStatus,
+      amount: p.amount,
+      amount_captured: p.amount_captured,
+      amount_refunded: p.amount_refunded,
+      currency: p.currency,
+      capture_method: p.capture_method,
+      channel: p.channel,
+      processor: p.processor,
+      reference: p.reference,
+      channels: parse(p.channels),
+      description: p.description,
+      country: p.country,
+      customer: parse(p.customer),
+      metadata: parse(p.metadata),
+      return_url: p.return_url,
+      next_action: parse(p.next_action),
+      last_error: parse(p.last_error),
+      created: p.created,
+      ...(secret ? { client_secret: p.client_secret, checkout_url: `${this.baseUrl}/pay/${p.id}#${p.client_secret}` } : {}),
+    };
+  }
+
+  info(p: Row): PaymentInfo {
+    return {
+      id: p.id,
+      amount: p.amount,
+      currency: p.currency,
+      capture: p.capture_method === 'automatic',
+      description: p.description ?? p.id,
+      country: p.country,
+      customer: parse(p.customer),
+      returnUrl: `${this.baseUrl}/pay/${p.id}`,
+    };
+  }
+
+  /** The channel a payment may use, or an error that says why not. */
+  channelFor(p: Row, channelId: string): Channel {
+    const allowed: string[] | null = parse(p.channels);
+    const ch = this.registry.get(channelId, p.livemode ? 'live' : 'test');
+    if (!ch || (allowed && !allowed.includes(channelId))) throw invalid(`Channel "${channelId}" is not enabled for this payment`, 'channel');
+    if (ch.available && !ch.available(this.info(p))) throw invalid(`Channel "${channelId}" needs a country on the payment`, 'country');
+    return ch;
+  }
+
+  /** The channel that holds the money, with the method we are about to call. */
+  #processor<K extends keyof Channel>(row: Row, method: K): Channel & Required<Pick<Channel, K>> {
+    const ch = this.registry.get(row.processor, row.livemode ? 'live' : 'test');
+    if (!ch) throw new ApiError(409, 'channel_not_configured', `Channel "${row.processor}" is no longer configured`);
+    if (!ch[method]) throw new ApiError(400, 'not_supported', `Channel "${row.processor}" does not support this operation`);
+    return ch as any;
+  }
+
+  // ---------------------------------------------------------------- writing
+
+  /** A payment as events store it. The next action can hold a channel's client secret, which has no place in a log. */
+  #snapshot(p: Row) {
+    const { next_action, ...rest } = this.payment(p, false);
+    return rest;
+  }
+
+  #event(type: string, livemode: number, object: unknown): Stmt {
+    return { sql: 'INSERT INTO events (id, livemode, type, data, created) VALUES (?, ?, ?, ?, ?)', params: [id('evt'), livemode, type, JSON.stringify(object), now()] };
+  }
+
+  /**
+   * The only way a payment row changes. `fn` looks at the current row and returns
+   * the change, or null for none. The write succeeds only if nobody else changed
+   * the row meanwhile; otherwise `fn` runs again on the fresh row. The change, its
+   * event and any `also` statements commit together.
+   */
+  async #mutate(paymentId: string, fn: (p: Row) => { set: Row; event?: string; also?: (next: Row) => Stmt[] } | null): Promise<Row> {
+    for (let i = 0; i < 50; i++) {
+      const [p] = await this.db.all('SELECT * FROM payments WHERE id = ?', [paymentId]);
+      if (!p) throw new ApiError(404, 'not_found', `No such payment: ${paymentId}`);
+      const change = fn(p);
+      if (!change) return p;
+      const set: Row = { ...change.set, version: p.version + 1, updated: now() };
+      const next = { ...p, ...set };
+      const cols = Object.keys(set);
+      const failed = await this.db.batch([
+        { sql: `UPDATE payments SET ${cols.map((c) => `${c} = ?`).join(', ')} WHERE id = ? AND version = ?`, params: [...cols.map((c) => set[c]), p.id, p.version], expect: 1 },
+        ...(change.also?.(next) ?? []),
+        ...(change.event ? [this.#event(change.event, p.livemode, this.#snapshot(next))] : []),
+      ]);
+      if (failed === -1) return next;
+      await new Promise((r) => setTimeout(r, Math.random() * 10));
+    }
+    throw new ApiError(409, 'conflict', 'The payment is being changed by other requests; try again');
+  }
+
+  async createPayment(mode: Mode, c: CreateParams): Promise<Row> {
+    const t = now();
+    const p: Row = {
+      id: id('pay'),
+      version: 1,
+      livemode: Number(mode === 'live'),
+      amount: c.amount,
+      amount_captured: 0,
+      amount_refunded: 0,
+      currency: c.currency,
+      status: 'requires_payment_method',
+      capture_method: c.capture_method,
+      channel: null,
+      processor: null,
+      reference: null,
+      attempt: 0,
+      channels: json(c.channels),
+      description: c.description,
+      country: c.country,
+      customer: json(c.customer),
+      metadata: JSON.stringify(c.metadata),
+      return_url: c.return_url,
+      client_secret: randomBytes(24).toString('base64url'),
+      next_action: null,
+      last_error: null,
+      created: t,
+      updated: t,
+    };
+    await this.db.batch([insert('payments', p), this.#event('payment.created', p.livemode, this.#snapshot(p))]);
+    return p;
+  }
+
+  async confirm(paymentId: string, channelId: string, method: PaymentMethod): Promise<Row> {
+    let [p] = await this.db.all('SELECT * FROM payments WHERE id = ?', [paymentId]);
+    const ch = this.channelFor(p!, channelId);
+    assertConfirmable(p!);
+    if (p!.reference) await this.#retire(p!);
+    const before = p!.attempt;
+
+    // Claim the payment. Of two simultaneous confirms, one gets the attempt and one gets a 409.
+    p = await this.#mutate(paymentId, (p) => {
+      assertConfirmable(p);
+      if (p.attempt !== before) throw new ApiError(409, 'conflict', 'Another attempt to pay just started');
+      return { set: { status: 'processing', attempt: p.attempt + 1, channel: channelId, processor: ch.processor ?? channelId, reference: null, next_action: null, last_error: null } };
+    });
+    const attempt = p!.attempt;
+
+    let result: ChannelPayment;
+    try {
+      result = await ch.create({ ...this.info(p!), attempt: attemptKey(p!), method });
+    } catch (e) {
+      if (!(e instanceof ChannelError)) throw e; // unknown bug: stay in `processing`, sync decides
+      if (e.ambiguous) return (await this.db.all('SELECT * FROM payments WHERE id = ?', [paymentId]))[0]!;
+      const row = await this.#apply(paymentId, attempt, { reference: '', status: 'failed', error: { code: e.code, message: e.message } }, false, e.kind !== 'declined');
+      throw toApiError(e, { payment: this.payment(row, false) });
+    }
+    const row = await this.#apply(paymentId, attempt, result);
+    if (result.status === 'failed') throw new ApiError(402, 'declined', result.error?.message ?? 'The payment was declined', { channel_code: result.error?.code, payment: this.payment(row, false) });
+    return row;
+  }
+
+  /** Make sure an earlier attempt can no longer be paid before starting a new one. */
+  async #retire(p: Row) {
+    const ch = this.#processor(p, 'retrieve');
+    // Close the attempt here first. Otherwise the "canceled" webhook we are about
+    // to cause would cancel the payment itself (see #apply).
+    await this.#mutate(p.id, (now) =>
+      now.attempt === p.attempt && now.status === 'requires_action' && !now.pending_op ? { set: { status: 'requires_payment_method', next_action: null } } : null,
+    );
+    let state: ChannelPayment | null = null;
+    try {
+      if (ch.void) state = await ch.void({ reference: p.reference, key: `${attemptKey(p)}:retire` });
+    } catch {}
+    if (state?.status !== 'canceled') {
+      state = await ch.retrieve(p.reference).catch((e) => {
+        throw e instanceof ChannelError ? toApiError(e) : e;
+      });
+    }
+    if (!state || state.status === 'canceled' || state.status === 'failed') return;
+    await this.#apply(p.id, p.attempt, state);
+    throw new ApiError(409, 'attempt_in_progress', 'The previous attempt to pay is still open at the channel');
+  }
+
+  /** Bring a payment in line with what the channel reports. Safe to call repeatedly and out of order. */
+  async #apply(paymentId: string, attempt: number, s: ChannelPayment, endOp = false, internal = false): Promise<Row> {
+    const row = await this.#mutate(paymentId, (p) => {
+      if (p.attempt !== attempt) return null; // news about an attempt we already gave up on
+      const set: Row = {};
+      let event: string | undefined;
+      const settled = p.status === 'succeeded' || p.status === 'canceled';
+      const status: PaymentStatus = s.status === 'failed' ? 'requires_payment_method' : s.status;
+      const abandoned = p.status === 'requires_payment_method' && status === 'canceled';
+      const backwards = settled || abandoned || (p.status === 'authorized' && (status === 'processing' || status === 'requires_action'));
+      if (!backwards) {
+        if (s.reference && s.reference !== p.reference) set.reference = s.reference;
+        const next_action = status === 'requires_action' ? json(s.nextAction) : null;
+        if (next_action !== p.next_action) set.next_action = next_action;
+        if (status !== p.status) {
+          set.status = status;
+          event = `payment.${status === 'requires_payment_method' ? 'failed' : status}`;
+          if (status === 'succeeded') set.amount_captured = s.captured ?? p.amount;
+          if (s.status === 'failed') set.last_error = json({ type: internal ? 'channel_error' : 'declined', ...s.error });
+        }
+      }
+      const finished = settled || status === 'succeeded' || status === 'canceled';
+      if (p.pending_op && (endOp || (finished && !abandoned) || p.op_started < now() - OP_STALE)) Object.assign(set, { pending_op: null, op_started: null });
+      return Object.keys(set).length ? { set, event } : null;
+    });
+    for (const e of s.events ?? []) await this.handleEvent(row.processor, row.livemode ? 'live' : 'test', e);
+    return row;
+  }
+
+  /** Capture and void: claim the payment, call the channel, apply the answer. */
+  async #operate(paymentId: string, op: 'capture' | 'void', from: PaymentStatus[], run: (p: Row) => Promise<ChannelPayment>): Promise<Row> {
+    const p = await this.#mutate(paymentId, (p) => {
+      if (!from.includes(p.status)) throw stateError(p, op);
+      if (p.pending_op && p.op_started >= now() - OP_STALE) throw new ApiError(409, 'operation_in_progress', `A ${p.pending_op} of this payment is still running`);
+      return { set: { pending_op: op, op_started: now() } };
+    });
+    try {
+      return await this.#apply(paymentId, p.attempt, await run(p), true);
+    } catch (e) {
+      if (e instanceof ChannelError && e.ambiguous)
+        throw new ApiError(502, 'outcome_unknown', `${e.message}. The ${op} may have gone through; call sync on the payment to find out`, { payment: this.payment(p, false) });
+      await this.#mutate(paymentId, (p) => (p.pending_op ? { set: { pending_op: null, op_started: null } } : null));
+      throw e instanceof ChannelError ? toApiError(e) : e;
+    }
+  }
+
+  async capture(p: Row, amount: number | undefined): Promise<Row> {
+    if (p.status !== 'authorized') throw stateError(p, 'capture');
+    const value = amount ?? p.amount;
+    if (value > p.amount) throw invalid(`Cannot capture more than the authorized ${p.amount}`, 'amount');
+    const ch = this.#processor(p, 'capture');
+    return this.#operate(p.id, 'capture', ['authorized'], (p) => ch.capture({ reference: p.reference, amount: value, currency: p.currency, key: `${attemptKey(p)}:capture:${value}` }));
+  }
+
+  async void(p: Row): Promise<Row> {
+    if (p.status === 'requires_payment_method') {
+      if (p.reference) await this.#retire(p);
+      return this.#mutate(p.id, (now) => {
+        if (now.attempt !== p.attempt || now.status !== 'requires_payment_method') throw new ApiError(409, 'conflict', 'The customer just started paying; try again');
+        return { set: { status: 'canceled' }, event: 'payment.canceled' };
+      });
+    }
+    if (p.status !== 'authorized' && p.status !== 'requires_action') throw stateError(p, 'void');
+    const ch = this.#processor(p, 'void');
+    return this.#operate(p.id, 'void', ['authorized', 'requires_action'], (p) => ch.void({ reference: p.reference, key: `${attemptKey(p)}:void` }));
+  }
+
+  /** Ask the channel for the truth. Repairs anything a lost reply or webhook left open. */
+  async sync(p: Row): Promise<Row> {
+    if (!p.attempt || p.status === 'succeeded' || p.status === 'canceled') return p;
+    const ch = this.#processor(p, 'retrieve');
+    let s: ChannelPayment | null = null;
+    try {
+      s = p.reference ? await ch.retrieve(p.reference) : ((await ch.findAttempt?.(attemptKey(p))) ?? null);
+    } catch (e) {
+      throw e instanceof ChannelError ? toApiError(e) : e;
+    }
+    if (s) return this.#apply(p.id, p.attempt, s);
+    if (p.status === 'processing' && !p.reference && ch.findAttempt && p.updated < now() - ATTEMPT_LOST)
+      return this.#apply(p.id, p.attempt, { reference: '', status: 'failed', error: { code: 'attempt_lost', message: 'The channel never received this attempt' } });
+    return p;
+  }
+
+  // ---------------------------------------------------------------- refunds
+
+  async refund(p: Row, amount: number | undefined, reason: RefundInput['reason']): Promise<Row> {
+    this.#processor(p, 'refund');
+    let refund: Row;
+    // Reserve the amount and record the refund together, before any money moves.
+    await this.#mutate(p.id, (p) => {
+      if (p.status !== 'succeeded') throw stateError(p, 'refund');
+      const left = p.amount_captured - p.amount_refunded;
+      const value = amount ?? left;
+      if (value <= 0 || value > left) throw new ApiError(400, 'amount_too_large', `Only ${left} of this payment can still be refunded`, { param: 'amount' });
+      const t = now();
+      refund = { id: id('re'), payment_id: p.id, livemode: p.livemode, amount: value, currency: p.currency, status: 'pending', reason, processor: p.processor, reference: null, last_error: null, created: t, updated: t };
+      return { set: { amount_refunded: p.amount_refunded + value }, also: () => [insert('refunds', refund), this.#event('refund.created', p.livemode, refundView(refund))] };
+    });
+    return this.#sendRefund(refund!, p.reference);
+  }
+
+  async #sendRefund(r: Row, paymentReference: string): Promise<Row> {
+    const ch = this.#processor(r, 'refund');
+    let result: ChannelRefund;
+    try {
+      result = await ch.refund({ paymentReference, refundId: r.id, amount: r.amount, currency: r.currency, reason: r.reason });
+    } catch (e) {
+      if (!(e instanceof ChannelError)) throw e;
+      if (e.ambiguous) return r; // stays pending with the amount reserved
+      const row = await this.#settleRefund(r.id, { reference: null, status: 'failed', error: { code: e.code, message: e.message } });
+      throw toApiError(e, { refund: refundView(row) });
+    }
+    return this.#settleRefund(r.id, result);
+  }
+
+  async #settleRefund(refundId: string, s: ChannelRefund): Promise<Row> {
+    for (let i = 0; i < 50; i++) {
+      const [r] = await this.db.all('SELECT * FROM refunds WHERE id = ?', [refundId]);
+      // pending -> succeeded | failed, and banks may still bounce a succeeded one
+      const moves = s.status !== r!.status && (r!.status === 'pending' || (r!.status === 'succeeded' && s.status === 'failed'));
+      const reference = r!.reference ?? s.reference;
+      if (!moves && reference === r!.reference) return r!;
+      const next: Row = { ...r!, reference, status: moves ? s.status : r!.status, last_error: moves ? json(s.error) : r!.last_error, updated: now() };
+      const stmts: Stmt[] = [
+        { sql: 'UPDATE refunds SET reference = ?, status = ?, last_error = ?, updated = ? WHERE id = ? AND status = ?', params: [next.reference, next.status, next.last_error, next.updated, next.id, r!.status], expect: 1 },
+      ];
+      if (moves) stmts.push(this.#event(`refund.${next.status}`, next.livemode, refundView(next)));
+      // A failed refund gives its reservation back. Plain arithmetic, so it needs no version check, only a new version.
+      if (moves && next.status === 'failed')
+        stmts.push({ sql: 'UPDATE payments SET amount_refunded = amount_refunded - ?, version = version + 1, updated = ? WHERE id = ?', params: [next.amount, next.updated, next.payment_id], expect: 1 });
+      if ((await this.db.batch(stmts)) === -1) return next;
+    }
+    throw new ApiError(409, 'conflict', 'The refund is being changed by other requests; try again');
+  }
+
+  async syncRefund(r: Row): Promise<Row> {
+    if (r.status !== 'pending') return r;
+    const [p] = await this.db.all('SELECT * FROM payments WHERE id = ?', [r.payment_id]);
+    if (!r.reference) {
+      if (r.created < now() - REFUND_RESEND) throw new ApiError(409, 'manual_check_needed', "It is too late to safely re-send this refund. Look it up in the channel's dashboard");
+      return this.#sendRefund(r, p!.reference); // same idempotency key, so it cannot pay twice
+    }
+    try {
+      const s = await this.#processor(r, 'retrieveRefund').retrieveRefund({ reference: r.reference, paymentReference: p!.reference });
+      return s ? this.#settleRefund(r.id, s) : r;
+    } catch (e) {
+      throw e instanceof ChannelError ? toApiError(e) : e;
+    }
+  }
+
+  // ---------------------------------------------------------------- disputes
+
+  async submitEvidence(d: Row, evidence: Evidence): Promise<Row> {
+    if (d.status !== 'needs_response') throw stateError(d, 'answer');
+    const ch = this.#processor(d, 'submitEvidence');
+    const p = await this.#paymentOf(d);
+    try {
+      await ch.submitEvidence({ reference: d.reference, paymentReference: p.reference, evidence, key: `${d.id}:evidence:${randomBytes(6).toString('hex')}` });
+    } catch (e) {
+      throw e instanceof ChannelError ? toApiError(e) : e;
+    }
+    return evidence.submit ? this.#settleDispute(d, 'under_review') : d;
+  }
+
+  async acceptDispute(d: Row): Promise<Row> {
+    if (d.status !== 'needs_response') throw stateError(d, 'accept');
+    try {
+      await this.#processor(d, 'acceptDispute').acceptDispute({ reference: d.reference, key: `${d.id}:accept` });
+    } catch (e) {
+      throw e instanceof ChannelError ? toApiError(e) : e;
+    }
+    return this.#settleDispute(d, 'lost');
+  }
+
+  async #paymentOf(row: Row): Promise<Row> {
+    return (await this.db.all('SELECT * FROM payments WHERE id = ?', [row.payment_id]))[0]!;
+  }
+
+  async #settleDispute(d: Row, status: DisputeStatus, more: Row = {}): Promise<Row> {
+    const next: Row = { ...d, ...more, status, updated: now() };
+    const same = status === d.status && next.amount === d.amount && next.evidence_due_by === d.evidence_due_by;
+    // Webhooks can arrive late: never go from an outcome back to an open dispute.
+    const backwards = (d.status === 'won' || d.status === 'lost') && status !== 'won' && status !== 'lost';
+    if (same || backwards) return d;
+    const type = status === 'won' || status === 'lost' ? 'dispute.closed' : 'dispute.updated';
+    const failed = await this.db.batch([
+      { sql: 'UPDATE disputes SET status = ?, amount = ?, evidence_due_by = ?, updated = ? WHERE id = ? AND status = ?', params: [status, next.amount, next.evidence_due_by, next.updated, d.id, d.status], expect: 1 },
+      this.#event(type, d.livemode, disputeView(next)),
+    ]);
+    if (failed === -1) return next;
+    const [fresh] = await this.db.all('SELECT * FROM disputes WHERE id = ?', [d.id]);
+    return this.#settleDispute(fresh!, status, more);
+  }
+
+  // ---------------------------------------------------------------- webhooks
+
+  async handleEvent(processor: string, mode: Mode, e: ChannelEvent): Promise<void> {
+    const live = mode === 'live';
+    const byReference = async (reference: string) =>
+      (await this.db.all('SELECT * FROM payments WHERE processor = ? AND reference = ? AND livemode = ?', [processor, reference, live]))[0];
+
+    if (e.type === 'payment') {
+      let p = await byReference(e.reference);
+      if (!p && e.attempt) {
+        // The webhook beat the reply that carries the reference, or the reply was lost.
+        const [paymentId, n] = e.attempt.split(':');
+        [p] = await this.db.all('SELECT * FROM payments WHERE id = ? AND attempt = ? AND processor = ? AND livemode = ? AND reference IS NULL', [paymentId, Number(n) || 0, processor, live]);
+      }
+      if (!p) return;
+      const s = await this.#processor(p, 'retrieve').retrieve(e.reference);
+      if (s) await this.#apply(p.id, p.attempt, s);
+      return;
+    }
+
+    if (e.type === 'refund') {
+      const [known] = await this.db.all('SELECT * FROM refunds WHERE processor = ? AND livemode = ? AND (reference = ? OR id = ?)', [processor, live, e.reference, e.refundId ?? '']);
+      if (known) return void (await this.#settleRefund(known.id, { reference: e.reference, status: e.status, error: e.error }));
+      const p = await byReference(e.paymentReference);
+      if (!p || e.status === 'failed') return;
+      // Made in the channel's own dashboard: record it so our balance stays right.
+      const t = now();
+      const r: Row = { id: id('re'), payment_id: p.id, livemode: p.livemode, amount: e.amount, currency: p.currency, status: e.status, reason: e.reason ?? null, processor, reference: e.reference, last_error: null, created: t, updated: t };
+      const failed = await this.db.batch([
+        { ...insert('refunds', r, 'ON CONFLICT DO NOTHING'), expect: 1 },
+        { sql: 'UPDATE payments SET amount_refunded = amount_refunded + ?, version = version + 1, updated = ? WHERE id = ?', params: [r.amount, t, p.id] },
+        this.#event('refund.created', p.livemode, refundView(r)),
+      ]);
+      if (failed !== -1) await this.handleEvent(processor, mode, e); // a parallel delivery recorded it first
+      return;
+    }
+
+    const [known] = await this.db.all('SELECT * FROM disputes WHERE processor = ? AND reference = ? AND livemode = ?', [processor, e.reference, live]);
+    if (known) return void (await this.#settleDispute(known, e.status, { amount: e.amount, evidence_due_by: e.evidenceDueBy ?? known.evidence_due_by }));
+    const p = await byReference(e.paymentReference);
+    if (!p) return;
+    const t = now();
+    const d: Row = { id: id('dp'), payment_id: p.id, livemode: p.livemode, amount: e.amount, currency: e.currency, status: e.status, reason: e.reason ?? null, processor, reference: e.reference, evidence_due_by: e.evidenceDueBy ?? null, created: t, updated: t };
+    const failed = await this.db.batch([{ ...insert('disputes', d, 'ON CONFLICT DO NOTHING'), expect: 1 }, this.#event('dispute.created', p.livemode, disputeView(d))]);
+    if (failed !== -1) await this.handleEvent(processor, mode, e);
+  }
+}
+
+function insert(table: string, row: Row, tail = ''): Stmt {
+  const cols = Object.keys(row);
+  return { sql: `INSERT INTO ${table} (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')}) ${tail}`, params: Object.values(row) };
+}
+
+function assertConfirmable(p: Row) {
+  if (p.pending_op) throw new ApiError(409, 'operation_in_progress', `A ${p.pending_op} of this payment is still running`);
+  if (p.status !== 'requires_payment_method' && p.status !== 'requires_action') throw stateError(p, 'pay');
+}
+
+const stateError = (row: Row, verb: string) => new ApiError(400, 'invalid_state', `Cannot ${verb} while the status is "${row.status}"`, { current_status: row.status });
+
+function refundView(r: Row) {
+  return { id: r.id, object: 'refund', livemode: Boolean(r.livemode), payment: r.payment_id, amount: r.amount, currency: r.currency, status: r.status, reason: r.reason, processor: r.processor, reference: r.reference, last_error: parse(r.last_error), created: r.created };
+}
+
+function disputeView(d: Row) {
+  return { id: d.id, object: 'dispute', livemode: Boolean(d.livemode), payment: d.payment_id, amount: d.amount, currency: d.currency, status: d.status, reason: d.reason, processor: d.processor, reference: d.reference, evidence_due_by: d.evidence_due_by, created: d.created };
+}

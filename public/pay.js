@@ -1,0 +1,186 @@
+// The checkout page. It knows nothing about any single channel: each one brings
+// a plugin, /assets/channels/<id>.js, that exports mount(panel, ctx).
+const $ = (id) => document.getElementById(id);
+const id = location.pathname.split('/')[2];
+
+// The secret arrives after the "#", so it never reaches a server log. Keep it for
+// the way back from a bank redirect, and take it out of the address bar.
+let secret = location.hash.slice(1);
+try {
+  if (secret) sessionStorage.setItem(id, secret);
+  else secret = sessionStorage.getItem(id) ?? '';
+} catch {}
+history.replaceState(null, '', location.pathname);
+
+async function api(path, body) {
+  const res = await fetch(`/checkout/${id}${path}`, {
+    method: body ? 'POST' : 'GET',
+    headers: { authorization: `Bearer ${secret}`, 'content-type': 'application/json' },
+    body: body && JSON.stringify(body),
+  });
+  const data = await res.json();
+  if (!res.ok) throw Object.assign(new Error(data.error.message), data.error, { status: res.status });
+  return data;
+}
+
+export function money(amount, currency) {
+  const zero = 'BIF CLP DJF GNF ISK JPY KMF KRW PYG RWF UGX UYI VND VUV XAF XOF XPF'.split(' ');
+  const three = 'BHD IQD JOD KWD LYD OMR TND'.split(' ');
+  const digits = zero.includes(currency) ? 0 : three.includes(currency) ? 3 : 2;
+  return new Intl.NumberFormat(undefined, { style: 'currency', currency, minimumFractionDigits: digits, maximumFractionDigits: digits }).format(amount / 10 ** digits);
+}
+
+const plugins = new Map(); // channel id -> what mount() returned
+let selected;
+let busy = false;
+
+function setBusy(on) {
+  busy = on;
+  $('submit').disabled = on;
+  $('pay').setAttribute('aria-busy', on);
+  for (const r of document.querySelectorAll('input[name=channel]')) r.disabled = on;
+}
+function showError(message) {
+  $('error').textContent = message ?? '';
+  $('error').hidden = !message;
+}
+function finish(title, text, link) {
+  $('pay').hidden = true;
+  $('result').hidden = false;
+  $('result-title').textContent = title;
+  $('result-text').textContent = text;
+  if (link) {
+    $('result-link').href = link;
+    $('result-link').hidden = false;
+  }
+}
+
+/** Show the payment's state. Returns true when the customer is done here. */
+function settle(p) {
+  if (p.status === 'succeeded' || p.status === 'authorized') {
+    const back = p.return_url && new URL(p.return_url);
+    if (back) back.searchParams.set('payment', p.id);
+    finish('Payment complete', `${money(p.amount, p.currency)} has been ${p.status === 'authorized' ? 'approved' : 'paid'}.`, back?.href);
+    if (back) setTimeout(() => location.assign(back.href), 1800);
+    return true;
+  }
+  if (p.status === 'canceled') return finish('This payment was canceled', 'Go back to the shop to start again.', p.return_url), true;
+  return false;
+}
+
+/** Wait until the channel has decided. */
+async function poll() {
+  let p;
+  for (let i = 0; i < 20; i++) {
+    p = await api('/sync', {}).catch(() => p);
+    if (p && p.status !== 'processing') return p;
+    await new Promise((r) => setTimeout(r, Math.min(1000 + i * 250, 4000)));
+  }
+  finish('Your payment is still being processed', 'Do not pay again. The shop will confirm the payment as soon as your bank does.');
+  return null;
+}
+
+/** Follow a payment from the server's answer to its end. `sdkAction` runs a channel's own 3DS step. */
+async function follow(p, sdkAction) {
+  if (p.status === 'requires_action') {
+    if (p.next_action?.type === 'redirect') return location.assign(p.next_action.url);
+    if (sdkAction) {
+      await sdkAction(p.next_action ?? {});
+      p = await api('/sync', {});
+    }
+  }
+  if (p.status === 'processing') p = await poll();
+  if (!p || settle(p)) return;
+  if (p.status === 'requires_payment_method') throw new Error(p.last_error?.message ?? 'The payment did not go through. Try again or pay another way.');
+  throw new Error('The payment was not confirmed. Try again or pay another way.');
+}
+
+async function select(channel, view, panel) {
+  selected = channel.id;
+  showError();
+  for (const el of document.querySelectorAll('.panel')) el.hidden = el !== panel;
+  $('submit').hidden = true;
+  if (!plugins.has(channel.id)) {
+    panel.innerHTML = '<p class="note">Loading…</p>';
+    const ctx = {
+      payment: view.payment,
+      merchant: view.merchant,
+      config: channel.config,
+      session: () => api('/session', { channel: channel.id }),
+      confirm: (payment_method) => api('/confirm', { channel: channel.id, payment_method }),
+      follow,
+      showError,
+      setBusy,
+    };
+    try {
+      const { mount } = await import(`/assets/channels/${channel.id}.js`);
+      const box = document.createElement('div');
+      panel.replaceChildren(box); // SDKs measure their container, so it must be on the page
+      plugins.set(channel.id, (await mount(box, ctx)) ?? {});
+    } catch (e) {
+      console.error(e);
+      panel.innerHTML = '<p class="note"></p>';
+      panel.firstChild.textContent = e.customer ?? 'This way to pay is not available right now. Choose another one.';
+      return;
+    }
+  }
+  if (selected === channel.id) $('submit').hidden = !plugins.get(channel.id).submit;
+}
+
+$('submit').addEventListener('click', async () => {
+  if (busy) return;
+  setBusy(true);
+  showError();
+  try {
+    await plugins.get(selected).submit();
+  } catch (e) {
+    showError(e.message);
+  }
+  setBusy(false);
+});
+
+export function loadScript(src) {
+  return new Promise((done, fail) => {
+    const s = Object.assign(document.createElement('script'), { src, onload: done, onerror: () => fail(new Error(`could not load ${src}`)) });
+    document.head.append(s);
+  });
+}
+
+async function start() {
+  const view = await api('');
+  let p = view.payment;
+  document.title = `${money(p.amount, p.currency)} · ${view.merchant}`;
+  $('merchant').textContent = view.merchant;
+  $('amount').textContent = money(p.amount, p.currency);
+  $('description').textContent = p.description ?? '';
+  $('test').hidden = p.livemode;
+
+  // Back from a redirect, or reloaded while the bank was deciding.
+  if (p.status === 'processing' || p.status === 'requires_action') p = await api('/sync', {}).catch(() => p);
+  if (p.status === 'processing') {
+    $('loading').textContent = 'Checking your payment…';
+    p = await poll();
+  }
+  if (!p || settle(p)) return;
+  if (p.last_error) showError(p.last_error.message);
+
+  $('loading').hidden = true;
+  $('submit').textContent = `Pay ${money(p.amount, p.currency)}`;
+  if (!view.channels.length) return showError('No way to pay is set up for this payment. Please contact the shop.');
+  view.channels.forEach((channel, i) => {
+    const box = document.createElement('div');
+    box.className = 'channel';
+    const label = document.createElement('label');
+    const radio = Object.assign(document.createElement('input'), { type: 'radio', name: 'channel', value: channel.id, checked: i === 0 });
+    const panel = Object.assign(document.createElement('div'), { className: 'panel', hidden: i !== 0 });
+    label.append(radio, channel.name);
+    box.append(label, panel);
+    $('channels').append(box);
+    radio.addEventListener('change', () => select(channel, view, panel));
+    if (i === 0) select(channel, view, panel);
+  });
+  $('channels').hidden = false;
+  $('pay').setAttribute('aria-busy', 'false');
+}
+
+start().catch((e) => finish(e.status === 404 ? 'This payment link is not valid' : 'Something went wrong', e.status === 404 ? 'Open the link from the shop again.' : 'Reload the page to try again.'));

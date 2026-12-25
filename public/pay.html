@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>Checkout</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/assets/pay.css">
+  <script type="module" src="/assets/pay.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <p id="merchant"></p>
+      <p id="amount"></p>
+      <p id="description"></p>
+    </header>
+    <section id="pay" aria-label="Payment" aria-busy="true">
+      <p class="note" id="loading">Loading…</p>
+      <fieldset id="channels" hidden>
+        <legend>Pay with</legend>
+      </fieldset>
+      <p id="error" role="alert" hidden></p>
+      <button id="submit" type="button" hidden></button>
+    </section>
+    <section id="result" role="status" hidden>
+      <h1 id="result-title"></h1>
+      <p id="result-text"></p>
+      <a id="result-link" hidden>Back to the shop</a>
+    </section>
+    <p id="test" hidden>Test mode. No real money moves.</p>
+  </main>
+  <noscript>This page needs JavaScript to take your payment safely.</noscript>
+</body>
+</html>

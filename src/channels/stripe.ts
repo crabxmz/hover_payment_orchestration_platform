@@ -1,0 +1,250 @@
+import { ChannelError } from '../errors.ts';
+import { exponent, rescale } from '../money.ts';
+import { call, header, hmac, safeEqual } from './http.ts';
+import type { ChannelDefinition, ChannelEvent, ChannelPayment, ChannelRefund, DisputeStatus, Evidence } from './types.ts';
+
+const API = 'https://api.stripe.com/v1';
+const VERSION = '2025-03-31.basil';
+
+// Stripe's idea of minor units differs from ISO 4217 for a few currencies.
+const stripeExponent = (c: string) => (c === 'ISK' || c === 'UGX' ? 2 : c === 'MGA' ? 0 : exponent(c));
+const toStripe = (amount: number, c: string) => rescale(amount, exponent(c), stripeExponent(c));
+const fromStripe = (amount: number, c: string) => rescale(amount, stripeExponent(c), exponent(c));
+
+/** {a: {b: 1}} -> a[b]=1 */
+export function form(data: Record<string, unknown>, prefix = '', out = new URLSearchParams()): URLSearchParams {
+  for (const [k, v] of Object.entries(data)) {
+    if (v === undefined || v === null) continue;
+    const key = prefix ? `${prefix}[${k}]` : k;
+    if (typeof v === 'object') form(v as Record<string, unknown>, key, out);
+    else out.set(key, String(v));
+  }
+  return out;
+}
+
+const EVIDENCE_FIELD: Record<Evidence['files'][number]['category'], string> = {
+  receipt: 'receipt',
+  shipping: 'shipping_documentation',
+  refund_policy: 'refund_policy',
+  cancellation_policy: 'cancellation_policy',
+  customer_communication: 'customer_communication',
+  service: 'service_documentation',
+  other: 'uncategorized_file',
+};
+
+function toPayment(pi: any): ChannelPayment {
+  const currency = pi.currency.toUpperCase();
+  const e = pi.last_payment_error;
+  const base = { reference: pi.id as string };
+  switch (pi.status) {
+    case 'succeeded':
+      return { ...base, status: 'succeeded', captured: fromStripe(pi.amount_received, currency) };
+    case 'requires_capture':
+      return { ...base, status: 'authorized' };
+    case 'requires_action': {
+      const url = pi.next_action?.redirect_to_url?.url;
+      return { ...base, status: 'requires_action', nextAction: url ? { type: 'redirect', url } : { type: 'sdk', client_secret: pi.client_secret } };
+    }
+    case 'canceled':
+      return { ...base, status: 'canceled' };
+    case 'requires_payment_method':
+      return { ...base, status: 'failed', error: { code: e?.decline_code ?? e?.code ?? 'declined', message: e?.message ?? 'The payment was declined' } };
+    default:
+      return { ...base, status: 'processing' };
+  }
+}
+
+function toRefund(r: any): ChannelRefund {
+  if (r.status === 'failed' || r.status === 'canceled')
+    return { reference: r.id, status: 'failed', error: { code: r.failure_reason ?? r.status, message: 'Stripe could not complete the refund' } };
+  return { reference: r.id, status: r.status === 'succeeded' ? 'succeeded' : 'pending' };
+}
+
+const DISPUTE: Record<string, DisputeStatus> = {
+  warning_needs_response: 'needs_response',
+  needs_response: 'needs_response',
+  warning_under_review: 'under_review',
+  under_review: 'under_review',
+  won: 'won',
+  warning_closed: 'won', // an inquiry that never became a chargeback
+  prevented: 'lost', // settled by refunding before it became a chargeback
+  lost: 'lost',
+};
+
+export const stripe: ChannelDefinition = {
+  id: 'stripe',
+  name: 'Card and more',
+  config: [
+    { name: 'secret_key', required: true, help: 'API secret key', pattern: { test: /^(sk|rk)_test_/, live: /^(sk|rk)_live_/ } },
+    { name: 'publishable_key', required: true, help: 'Publishable key, used by the checkout page', pattern: { test: /^pk_test_/, live: /^pk_live_/ } },
+    { name: 'webhook_secret', help: 'Signing secret of the webhook endpoint (whsec_...)' },
+  ],
+  csp: {
+    script: ['https://js.stripe.com', 'https://*.js.stripe.com'],
+    frame: ['https://js.stripe.com', 'https://*.js.stripe.com', 'https://hooks.stripe.com'],
+    connect: ['https://api.stripe.com'],
+    img: ['https://*.stripe.com'],
+  },
+  testMethods: { success: { token: 'pm_card_visa' }, decline: { token: 'pm_card_chargeDeclined' } },
+
+  create(config) {
+    const headers = { authorization: `Bearer ${config.secret_key}`, 'stripe-version': VERSION };
+
+    function fail(body: any, status: number): never {
+      const e = body?.error ?? {};
+      const kind = e.type === 'card_error' ? 'declined' : 'invalid';
+      throw new ChannelError(kind, e.decline_code ?? e.code ?? String(status), e.message ?? `Stripe returned HTTP ${status}`);
+    }
+    async function get(path: string) {
+      const { status, body } = await call('Stripe', API + path, { headers });
+      if (status === 404) return null;
+      return status < 300 ? body : fail(body, status);
+    }
+    const send = (path: string, data: Record<string, unknown>, key: string) =>
+      call('Stripe', API + path, {
+        method: 'POST',
+        headers: { ...headers, 'idempotency-key': key, 'content-type': 'application/x-www-form-urlencoded' },
+        body: form(data).toString(),
+      });
+    async function post(path: string, data: Record<string, unknown>, key: string) {
+      const { status, body } = await send(path, data, key);
+      return status < 300 ? body : fail(body, status);
+    }
+
+    return {
+      wallets: ['apple_pay'],
+      async ping() {
+        await get('/payment_intents?limit=1');
+      },
+
+      async create(p) {
+        let method: Record<string, unknown>;
+        if (p.method.type === 'apple_pay') {
+          // Hand Stripe the encrypted Apple Pay payload; only Stripe can decrypt it. Same call its iOS SDK makes.
+          const t = p.method.token as any;
+          const token = await post(
+            '/tokens',
+            {
+              pk_token: JSON.stringify(t.paymentData),
+              pk_token_instrument_name: t.paymentMethod?.displayName,
+              pk_token_payment_network: t.paymentMethod?.network,
+              pk_token_transaction_id: t.transactionIdentifier,
+            },
+            `${p.attempt}:token`,
+          );
+          method = { payment_method_data: { type: 'card', card: { token: token.id } } };
+        } else {
+          const token = String(p.method.token);
+          method = token.startsWith('ctoken_') ? { confirmation_token: token } : { payment_method: token };
+        }
+        const { status, body } = await send(
+          '/payment_intents',
+          {
+            amount: toStripe(p.amount, p.currency),
+            currency: p.currency.toLowerCase(),
+            confirm: true,
+            capture_method: p.capture ? undefined : 'manual',
+            automatic_payment_methods: { enabled: true },
+            description: p.description,
+            return_url: p.returnUrl,
+            metadata: { hover_payment: p.id, hover_attempt: p.attempt },
+            ...method,
+          },
+          p.attempt,
+        );
+        if (status < 300) return toPayment(body);
+        // A decline comes back as an error that carries the PaymentIntent.
+        const pi = body?.error?.payment_intent;
+        if (body?.error?.type === 'card_error' && pi) return toPayment({ last_payment_error: body.error, ...pi });
+        return fail(body, status);
+      },
+
+      async retrieve(reference) {
+        const pi = await get(`/payment_intents/${encodeURIComponent(reference)}`);
+        return pi && toPayment(pi);
+      },
+
+      async findAttempt(attempt) {
+        const query = encodeURIComponent(`metadata['hover_attempt']:'${attempt}'`);
+        const found = await get(`/payment_intents/search?query=${query}`);
+        return found?.data?.[0] ? toPayment(found.data[0]) : null;
+      },
+
+      async capture({ reference, amount, currency, key }) {
+        return toPayment(await post(`/payment_intents/${reference}/capture`, { amount_to_capture: toStripe(amount, currency) }, key));
+      },
+
+      async void({ reference, key }) {
+        return toPayment(await post(`/payment_intents/${reference}/cancel`, {}, key));
+      },
+
+      async refund(r) {
+        return toRefund(
+          await post('/refunds', { payment_intent: r.paymentReference, amount: toStripe(r.amount, r.currency), reason: r.reason, metadata: { hover_refund: r.refundId } }, r.refundId),
+        );
+      },
+
+      async retrieveRefund({ reference }) {
+        const r = await get(`/refunds/${encodeURIComponent(reference)}`);
+        return r && toRefund(r);
+      },
+
+      async submitEvidence({ reference, evidence, key }) {
+        const fields: Record<string, string | undefined> = { uncategorized_text: evidence.text };
+        for (const [i, f] of evidence.files.entries()) {
+          const field = EVIDENCE_FIELD[f.category];
+          if (fields[field]) throw new ChannelError('invalid', 'duplicate_category', `Stripe takes one file per category; "${f.category}" was sent twice`);
+          const body = new FormData();
+          body.set('purpose', 'dispute_evidence');
+          body.set('file', new Blob([new Uint8Array(f.content)], { type: 'application/pdf' }), f.name);
+          const up = await call('Stripe', 'https://files.stripe.com/v1/files', { method: 'POST', headers: { ...headers, 'idempotency-key': `${key}:file${i}` }, body });
+          if (up.status >= 300) fail(up.body, up.status);
+          fields[field] = up.body.id;
+        }
+        await post(`/disputes/${reference}`, { evidence: fields, submit: evidence.submit }, key);
+      },
+
+      async acceptDispute({ reference, key }) {
+        await post(`/disputes/${reference}/close`, {}, key);
+      },
+
+      parseWebhook(raw, h) {
+        if (!config.webhook_secret) throw new Error('STRIPE webhook secret is not configured');
+        const parts = header(h, 'stripe-signature').split(',').map((s) => s.trim().split('=', 2));
+        const t = parts.find(([k]) => k === 't')?.[1] ?? '';
+        const expected = hmac(config.webhook_secret, `${t}.${raw.toString('utf8')}`, 'hex');
+        if (!parts.some(([k, v]) => k === 'v1' && safeEqual(v ?? '', expected))) throw new Error('bad signature');
+        if (!(Math.abs(Date.now() / 1000 - Number(t)) <= 300)) throw new Error('signature too old');
+
+        const event = JSON.parse(raw.toString('utf8'));
+        const o = event.data.object;
+        const out: ChannelEvent[] = [];
+        if (event.type.startsWith('payment_intent.')) {
+          out.push({ type: 'payment', reference: o.id, attempt: o.metadata?.hover_attempt });
+        } else if (o.object === 'refund' && o.payment_intent) {
+          out.push({ type: 'refund', paymentReference: o.payment_intent, refundId: o.metadata?.hover_refund, amount: fromStripe(o.amount, o.currency.toUpperCase()), reason: o.reason ?? undefined, ...toRefund(o), reference: o.id });
+        } else if (event.type.startsWith('charge.dispute.') && o.payment_intent) {
+          const currency = o.currency.toUpperCase();
+          out.push({
+            type: 'dispute',
+            reference: o.id,
+            paymentReference: o.payment_intent,
+            amount: fromStripe(o.amount, currency),
+            currency,
+            reason: o.reason,
+            status: DISPUTE[o.status] ?? 'under_review',
+            evidenceDueBy: o.evidence_details?.due_by ?? undefined,
+          });
+        }
+        return out;
+      },
+
+      clientConfig: (p) => ({
+        publishable_key: config.publishable_key,
+        amount: toStripe(p.amount, p.currency),
+        currency: p.currency.toLowerCase(),
+        capture: p.capture,
+      }),
+    };
+  },
+};

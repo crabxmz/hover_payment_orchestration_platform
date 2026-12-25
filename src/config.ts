@@ -1,0 +1,31 @@
+import type { Mode } from './channels/types.ts';
+
+export interface Config {
+  port: number;
+  baseUrl: string;
+  databaseUrl: string;
+  merchantName: string;
+  keys: Partial<Record<Mode, string>>;
+  modes: Mode[];
+  appleDomainAssociation?: string;
+}
+
+/** The API key decides the mode, as with Stripe: a test key can never touch live channels. */
+export function loadConfig(env: Record<string, string | undefined>): Config {
+  const port = Number(env.PORT || 8080);
+  const baseUrl = (env.BASE_URL || `http://localhost:${port}`).replace(/\/+$/, '');
+  const databaseUrl = env.DATABASE_URL || 'sqlite:hover.db';
+  const keys: Config['keys'] = {};
+  if (env.TEST_API_KEY) keys.test = env.TEST_API_KEY;
+  if (env.LIVE_API_KEY) keys.live = env.LIVE_API_KEY;
+  const modes = Object.keys(keys) as Mode[];
+
+  if (!modes.length) throw new Error('Set TEST_API_KEY, LIVE_API_KEY or both');
+  for (const mode of modes) if (keys[mode]!.length < 24) throw new Error(`${mode.toUpperCase()}_API_KEY must have at least 24 characters. Make one with: openssl rand -hex 24`);
+  if (keys.test === keys.live) throw new Error('TEST_API_KEY and LIVE_API_KEY must differ');
+  if (keys.live) {
+    if (!/^postgres(ql)?:/.test(databaseUrl)) throw new Error('Live mode needs Postgres. SQLite is for testing; set DATABASE_URL=postgres://...');
+    if (!baseUrl.startsWith('https://')) throw new Error('Live mode needs an https:// BASE_URL');
+  }
+  return { port, baseUrl, databaseUrl, merchantName: env.MERCHANT_NAME || 'Checkout', keys, modes, appleDomainAssociation: env.APPLE_PAY_DOMAIN_ASSOCIATION_FILE };
+}

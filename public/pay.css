@@ -1,0 +1,47 @@
+:root {
+  --ink: #17233a;
+  --soft: #5b667a;
+  --line: #d5dbe5;
+  --page: #eef1f6;
+  --go: #1d4ed8;
+  --bad: #b3261e;
+  color-scheme: light;
+}
+* { box-sizing: border-box; margin: 0; }
+[hidden] { display: none !important; }
+body {
+  font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  color: var(--ink);
+  background: var(--page);
+  padding: clamp(0px, 6vw, 64px) 0;
+}
+main { max-width: 480px; margin: auto; background: #fff; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+header { padding: 28px 28px 24px; border-bottom: 1px solid var(--line); }
+#merchant { color: var(--soft); }
+#amount { font-size: 38px; line-height: 1.2; font-weight: 650; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; min-height: 46px; }
+#description { overflow-wrap: anywhere; }
+section { padding: 24px 28px 28px; }
+fieldset { border: 0; padding: 0; }
+legend { font-weight: 600; margin-bottom: 10px; padding: 0; }
+.channel { border: 1px solid var(--line); margin-top: -1px; }
+.channel:first-of-type { border-radius: 8px 8px 0 0; }
+.channel:last-of-type { border-radius: 0 0 8px 8px; }
+.channel:only-of-type { border-radius: 8px; }
+.channel label { display: flex; align-items: center; gap: 12px; padding: 14px 16px; cursor: pointer; font-weight: 500; }
+.channel input[type="radio"] { width: 18px; height: 18px; accent-color: var(--go); }
+.panel { padding: 4px 16px 18px; }
+.panel:empty { display: none; }
+.panel select { width: 100%; font: inherit; color: inherit; padding: 11px 12px; border: 1px solid var(--line); border-radius: 6px; background: #fff; }
+.note { color: var(--soft); font-size: 15px; }
+#error { color: var(--bad); margin-top: 16px; }
+button { width: 100%; margin-top: 20px; padding: 14px; font: inherit; font-weight: 600; color: #fff; background: var(--go); border: 0; border-radius: 8px; cursor: pointer; }
+button:hover { background: #1a45bf; }
+button:disabled { opacity: .55; cursor: default; }
+:focus-visible { outline: 3px solid #93b4ff; outline-offset: 2px; }
+.apple-pay { -webkit-appearance: -apple-pay-button; -apple-pay-button-type: plain; -apple-pay-button-style: black; height: 48px; padding: 0; margin-top: 4px; background: none; }
+#result h1 { font-size: 22px; line-height: 1.3; margin-bottom: 6px; }
+#result p { color: var(--soft); }
+#result a { display: inline-block; margin-top: 16px; color: var(--go); font-weight: 600; }
+#test { background: #fff4d6; color: #6b4a00; font-size: 14px; text-align: center; padding: 8px 16px; }
+noscript { display: block; text-align: center; padding: 24px; }
+@media (max-width: 520px) { body { padding: 0; background: #fff; } main { border: 0; border-radius: 0; } header, section { padding-left: 20px; padding-right: 20px; } }
