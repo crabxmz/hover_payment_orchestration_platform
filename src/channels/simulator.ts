@@ -21,14 +21,14 @@ export const simulator: ChannelDefinition = {
     const save = (p: ChannelPayment) => (payments.set(p.reference, p), p);
 
     return {
-      wallets: ['apple_pay'],
+      wallets: ['apple_pay', 'google_pay'],
       ping: async () => {},
 
       async create(p) {
         const done = attempts.get(p.attempt);
         if (done) return payments.get(done)!;
         const reference = `sim_${p.attempt.replace(':', '_')}`;
-        const token = p.method.type === 'apple_pay' ? 'sim_success' : p.method.token;
+        const token = p.method.type ? 'sim_success' : p.method.token;
         attempts.set(p.attempt, reference);
         const paid: ChannelPayment = p.capture ? { reference, status: 'succeeded', captured: p.amount } : { reference, status: 'authorized' };
         switch (token) {

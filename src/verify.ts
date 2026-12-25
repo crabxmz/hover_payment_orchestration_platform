@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { exponent } from './money.ts';
 import type { Registry } from './channels/index.ts';
 import type { ChannelPayment, Mode, PaymentMethod } from './channels/types.ts';
 import { ApiError, ChannelError, invalid } from './errors.ts';
@@ -22,7 +23,10 @@ export async function verifyChannel(registry: Registry, channelId: string, mode:
   const ch = registry.get(channelId, mode);
   if (!ch) throw invalid(`Channel "${channelId}" is not configured in ${mode} mode`);
 
-  const { amount = 1000, currency = 'USD', country = 'US' } = opts;
+  // Regional channels are checked in a currency and country they know.
+  const currency = opts.currency ?? (def.currencies?.includes('USD') === false || channelId === 'razorpay' ? def.currencies![0]! : channelId === 'dlocal' ? 'BRL' : 'USD');
+  const country = opts.country ?? COUNTRY[currency] ?? 'US';
+  const amount = opts.amount ?? (exponent(currency) === 0 || ['IDR', 'VND', 'NGN', 'ARS', 'COP'].includes(currency) ? 1_000_000 : 1000);
   if (amount < 2) throw invalid('amount must be at least 2, so that it can be refunded in two parts', 'amount');
   const run = `verify${randomBytes(8).toString('hex')}`;
   const steps: VerifyStep[] = [];
@@ -45,7 +49,7 @@ export async function verifyChannel(registry: Registry, channelId: string, mode:
     return p;
   };
   const pay = (n: number, method: PaymentMethod, capture: boolean) =>
-    ch.create({ id: `${run}_${n}`, attempt: `${run}_${n}:1`, amount, currency, country, capture, method, description: 'Sandbox verification', customer: null, returnUrl: 'https://example.com/return' });
+    ch.create({ id: `${run}_${n}`, attempt: `${run}_${n}:1`, amount, currency, country, capture, method, description: 'Sandbox verification', customer: { email: 'test@example.com', first_name: 'Test', last_name: 'Customer', document: DOCUMENT[country] ?? '53033315550' }, returnUrl: 'https://example.com/return' });
 
   const authenticated = await step('credentials', () => ch.ping());
   const why = !authenticated
@@ -53,7 +57,7 @@ export async function verifyChannel(registry: Registry, channelId: string, mode:
     : mode === 'live'
       ? 'Live mode checks credentials only; no money is moved'
       : !def.testMethods
-        ? `${def.name} needs a person with a device; pay once through the checkout page`
+        ? `${def.name} needs a person to pay; do it once through the checkout page`
         : null;
   const { success, decline } = def.testMethods ?? {};
   const guarded = (name: string, fn: Parameters<typeof step>[1]) =>
@@ -62,11 +66,34 @@ export async function verifyChannel(registry: Registry, channelId: string, mode:
       return fn();
     });
 
+  if (def.flow === 'redirect') {
+    let page: ChannelPayment | undefined;
+    const open = (fn: Parameters<typeof step>[1]) => async () => {
+      if (!authenticated || mode === 'live') throw new Skip(authenticated ? why! : 'Credentials failed');
+      return fn();
+    };
+    await step('open_payment_page', open(async () => {
+      page = expect(await pay(9, { token: '' }, true), 'requires_action');
+      if (!page.nextAction?.url?.startsWith('https://')) throw new Error('the channel sent no page to redirect to');
+      return { reference: page.reference, detail: page.nextAction.url };
+    }));
+    await step('read_unpaid_payment', open(async () => {
+      if (!page || !ch.retrieve) throw new Skip('No page to look up');
+      return expect(await ch.retrieve(page.reference), 'requires_action');
+    }));
+    await step('close_payment_page', open(async () => {
+      if (!page || !ch.void) throw new Skip(page ? 'This channel cannot close a page; it expires by itself' : 'No page to close');
+      return expect(await ch.void({ reference: page.reference, key: `${run}_9:void` }), 'canceled');
+    }));
+  }
+
   let bought: ChannelPayment | undefined;
   await guarded('purchase', async () => (bought = expect(await pay(1, success!, true), 'succeeded')));
   await guarded('retrieve', async () => {
     if (!bought || !ch.retrieve) throw new Skip(bought ? 'Not supported' : 'No purchase to look up');
-    return expect(await ch.retrieve(bought.reference), 'succeeded');
+    const p = await ch.retrieve(bought.reference);
+    if (!p) throw new Skip('This channel reports payments by webhook only');
+    return expect(p, 'succeeded');
   });
   const half = Math.floor(amount / 2);
   let half1ok = false;
@@ -86,7 +113,7 @@ export async function verifyChannel(registry: Registry, channelId: string, mode:
     return expect(await ch.capture({ reference: a.reference, amount, currency, key: `${run}_2:capture` }), 'succeeded', 'processing');
   });
   await guarded('authorize_and_void', async () => {
-    if (!ch.void) throw new Skip('Not supported');
+    if (!ch.void || !ch.capture) throw new Skip('Not supported');
     const a = expect(await pay(3, success!, false), 'authorized');
     return expect(await ch.void({ reference: a.reference, key: `${run}_3:void` }), 'canceled', 'processing');
   });
@@ -99,3 +126,7 @@ export async function verifyChannel(registry: Registry, channelId: string, mode:
 }
 
 class Skip extends Error {}
+
+const COUNTRY: Record<string, string> = { USD: 'US', EUR: 'DE', GBP: 'GB', INR: 'IN', IDR: 'ID', PHP: 'PH', ARS: 'AR', BRL: 'BR', MXN: 'MX', COP: 'CO', CLP: 'CL', PEN: 'PE', NGN: 'NG', GHS: 'GH', KES: 'KE', ZAR: 'ZA', SGD: 'SG', MYR: 'MY', JPY: 'JP' };
+/** Made-up tax ids that pass the format check. */
+const DOCUMENT: Record<string, string> = { BR: '53033315550', AR: '20123456786', MX: 'GODE561231GR8', CO: '1032456789' };

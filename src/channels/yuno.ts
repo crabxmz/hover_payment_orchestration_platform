@@ -89,6 +89,7 @@ function toDispute(t: any): DisputeStatus {
 export const yuno: ChannelDefinition = {
   id: 'yuno',
   name: 'Yuno',
+  needs: ['country'], // Yuno routes by country
   config: [
     { name: 'public_api_key', required: true, help: 'public-api-key from Dashboard > Developers > Credentials', pattern: { test: /^(?!prod_)/, live: /^prod_/ } },
     { name: 'private_secret_key', required: true, help: 'private-secret-key from the same page' },
@@ -131,8 +132,6 @@ export const yuno: ChannelDefinition = {
 
     return {
       wallets: ['apple_pay'],
-      available: (p) => Boolean(p.country), // Yuno routes by country and refuses payments without one
-
       async ping() {
         // Wrong keys throw inside call(). Any other answer, "not found" included, means they work.
         await call('Yuno', `${API}/payments?merchant_order_id=hover-credentials-check`, { headers });

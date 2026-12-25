@@ -2,6 +2,17 @@
 
 A channel is one server file, one line in a list, and one browser plugin. The core, the API, the database and the checkout page do not change.
 
+## The short way: a hosted payment page
+
+If the channel can host the payment page, set `flow: 'redirect'`. `create()` opens the page and returns `{ reference, status: 'requires_action', nextAction: { type: 'redirect', url } }`. You need no browser plugin, no card data ever reaches you, and `rest()` in `http.ts` does the JSON, logins and errors. `mollie.ts` and `xendit.ts` are good examples of about 65 lines.
+
+- Return `failed`, not `canceled`, when a page expires, so the customer can try again.
+- Once paid, `reference` must be the id that refunds and disputes use.
+- Implement `void` if the channel can close a page. Without it, customers cannot switch channel.
+- Add a stand-in to `test/providers.ts`. The scenario suite then runs by itself, and fails until you do.
+
+Limits go into `needs` and `currencies`.
+
 ## 1. The adapter: `src/channels/acme.ts`
 
 ```ts
@@ -32,7 +43,8 @@ Rules that keep money safe:
 3. **Throw `ChannelError` with `ambiguous: true` if the channel may have acted.** `call()` does this for timeouts and 5xx. A wrong `false` can charge a customer twice.
 4. **Return declines, do not throw them:** `status: 'failed'` with a message the customer may read.
 5. **Verify webhook signatures on `raw`,** the exact bytes received, and throw if they do not match.
-6. Convert amounts with `toDecimal` and `fromDecimal` if the channel uses decimals.
+6. Set `resendRefunds: false` and pass `retry: false` if the channel ignores idempotency keys on refunds.
+7. Convert amounts with `toDecimal` and `fromDecimal` if the channel uses decimals.
 
 ## 2. Register it
 

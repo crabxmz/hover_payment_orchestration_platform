@@ -105,6 +105,7 @@ async function select(channel, view, panel) {
     const ctx = {
       payment: view.payment,
       merchant: view.merchant,
+      name: channel.name,
       config: channel.config,
       session: () => api('/session', { channel: channel.id }),
       confirm: (payment_method) => api('/confirm', { channel: channel.id, payment_method }),
@@ -113,7 +114,7 @@ async function select(channel, view, panel) {
       setBusy,
     };
     try {
-      const { mount } = await import(`/assets/channels/${channel.id}.js`);
+      const { mount } = await import(`/assets/channels/${channel.flow === 'redirect' ? 'redirect' : channel.id}.js`);
       const box = document.createElement('div');
       panel.replaceChildren(box); // SDKs measure their container, so it must be on the page
       plugins.set(channel.id, (await mount(box, ctx)) ?? {});

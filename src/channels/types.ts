@@ -1,10 +1,13 @@
 export type Mode = 'test' | 'live';
 
-/** What the customer pays with. Always a token made by the channel's own client code, never a card number. */
+/**
+ * What the customer pays with. Always a token made by the channel's own client code, never a card number.
+ * Empty for a channel with a hosted page: there the customer chooses on that page.
+ */
 export interface PaymentMethod {
   token: string | Record<string, unknown>;
   /** Set when `token` is a wallet payload that the channel must unwrap. */
-  type?: 'apple_pay';
+  type?: 'apple_pay' | 'google_pay';
   /** Channel checkout session the token belongs to, if the channel uses one. */
   session?: string;
 }
@@ -16,7 +19,7 @@ export interface PaymentInfo {
   capture: boolean;
   description: string;
   country: string | null;
-  customer: { email?: string; first_name?: string; last_name?: string } | null;
+  customer: { email?: string; first_name?: string; last_name?: string; document?: string } | null;
   /** Where the channel sends the customer back to after a redirect. */
   returnUrl: string;
 }
@@ -34,8 +37,13 @@ export interface NextAction {
 }
 
 export interface ChannelPayment {
+  /**
+   * The channel's id. May change as the payment moves on, e.g. from a checkout page to the payment made on it.
+   * Once authorized or succeeded it must be the id that captures, refunds and disputes use.
+   */
   reference: string;
-  status: 'succeeded' | 'authorized' | 'requires_action' | 'processing' | 'failed' | 'canceled';
+  /** `approved`: the bank said yes and the channel does not say whether it captured. The core knows what was asked for. */
+  status: 'approved' | 'succeeded' | 'authorized' | 'requires_action' | 'processing' | 'failed' | 'canceled';
   captured?: number;
   nextAction?: NextAction;
   error?: { code: string; message: string };
@@ -54,7 +62,8 @@ export type DisputeStatus = 'needs_response' | 'under_review' | 'won' | 'lost';
 /** A webhook, translated. */
 export type ChannelEvent =
   // A hint that a payment changed. The core re-reads the payment, so order and duplicates do not matter.
-  | { type: 'payment'; reference: string; attempt?: string }
+  // Only a channel that cannot be asked may send `state`, and only with a verified signature.
+  | { type: 'payment'; reference: string; attempt?: string; state?: ChannelPayment }
   | ({ type: 'refund'; reference: string; paymentReference: string; refundId?: string; amount: number; reason?: string } & Pick<ChannelRefund, 'status' | 'error'>)
   | { type: 'dispute'; reference: string; paymentReference: string; amount: number; currency: string; reason?: string; status: DisputeStatus; evidenceDueBy?: number };
 
@@ -84,6 +93,7 @@ export interface Channel {
   /** Check credentials without moving money. */
   ping(): Promise<void>;
   create(input: CreateInput): Promise<ChannelPayment>;
+  /** Null if the channel cannot say. May also finish a payment that the customer has approved (PayPal). */
   retrieve?(reference: string): Promise<ChannelPayment | null>;
   /** Find an attempt whose response we never received. */
   findAttempt?(attempt: string): Promise<ChannelPayment | null>;
@@ -93,14 +103,16 @@ export interface Channel {
   retrieveRefund?(input: { reference: string; paymentReference: string }): Promise<ChannelRefund | null>;
   submitEvidence?(input: { reference: string; paymentReference: string; evidence: Evidence; key: string }): Promise<void>;
   acceptDispute?(input: { reference: string; key: string }): Promise<void>;
-  /** Verify the signature, then translate. Throw if the signature is wrong. */
-  parseWebhook?(raw: Buffer, headers: Record<string, string | string[] | undefined>): ChannelEvent[];
+  /** Verify the signature, then translate. Throw if the signature is wrong. Unsigned webhooks may only carry hints. */
+  parseWebhook?(raw: Buffer, headers: Record<string, string | string[] | undefined>): ChannelEvent[] | Promise<ChannelEvent[]>;
+  /** What to answer a webhook with, if the channel insists on something. */
+  webhookReply?: unknown;
+  /** False if the channel ignores repeated refund requests' idempotency keys. Then we never re-send one. */
+  resendRefunds?: false;
   /** Values the checkout page's plugin needs. Everything here is public. */
   clientConfig?(payment: PaymentInfo): Record<string, unknown>;
   /** Start a client-side session (Yuno checkout session, Apple Pay merchant session). */
   clientSession?(payment: PaymentInfo): Promise<Record<string, unknown>>;
-  /** False hides the channel for this payment, e.g. unsupported country. */
-  available?(payment: PaymentInfo): boolean;
   /** Wallet payloads this channel can charge, see PaymentMethod.type. */
   wallets?: NonNullable<PaymentMethod['type']>[];
   /** Set when another channel moves the money (Apple Pay). Captures, refunds and webhooks go to that one. */
@@ -120,10 +132,16 @@ export interface ChannelDefinition {
   id: string;
   name: string;
   modes?: Mode[];
+  /** `redirect`: the customer pays on the channel's hosted page. No token and no plugin needed. Default: `token`. */
+  flow?: 'token' | 'redirect';
+  /** Fields the channel cannot do without. It is hidden for payments that lack them. */
+  needs?: ('country' | 'customer.email' | 'customer.first_name' | 'customer.last_name' | 'customer.document')[];
+  /** Leave out if the channel takes most currencies. */
+  currencies?: string[];
   config: ConfigField[];
   /** Origins the checkout plugin loads from. */
   csp?: { script?: string[]; frame?: string[]; connect?: string[]; img?: string[] };
   /** Tokens the sandbox check can pay with. Leave out if a real device or person is needed. */
   testMethods?: { success: PaymentMethod; decline: PaymentMethod };
-  create(config: Record<string, string>, ctx: { mode: Mode; resolve: (id: string) => Channel | undefined }): Channel;
+  create(config: Record<string, string>, ctx: { mode: Mode; webhookUrl: string; resolve: (id: string) => Channel | undefined }): Channel;
 }

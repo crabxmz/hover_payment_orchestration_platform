@@ -137,8 +137,25 @@ export class Service {
     const allowed: string[] | null = parse(p.channels);
     const ch = this.registry.get(channelId, p.livemode ? 'live' : 'test');
     if (!ch || (allowed && !allowed.includes(channelId))) throw invalid(`Channel "${channelId}" is not enabled for this payment`, 'channel');
-    if (ch.available && !ch.available(this.info(p))) throw invalid(`Channel "${channelId}" needs a country on the payment`, 'country');
+    const why = this.unfit(p, channelId);
+    if (why) throw invalid(`Channel "${channelId}" ${why.message}`, why.param);
     return ch;
+  }
+
+  /** Why a channel cannot take this payment, or null if it can. */
+  unfit(p: Row, channelId: string): { message: string; param: string } | null {
+    const mode: Mode = p.livemode ? 'live' : 'test';
+    const ch = this.registry.get(channelId, mode)!;
+    // A wallet can do what its acquirer can.
+    for (const id of new Set([channelId, ch.processor ?? channelId])) {
+      const def = this.registry.definition(id)!;
+      if (def.currencies && !def.currencies.includes(p.currency)) return { message: `does not take ${p.currency}`, param: 'currency' };
+      if (p.capture_method === 'manual' && !this.registry.get(id, mode)?.capture && id === (ch.processor ?? channelId)) return { message: 'cannot authorize now and capture later', param: 'capture_method' };
+      const info: any = this.info(p);
+      const missing = def.needs?.find((path) => !path.split('.').reduce((o, k) => o?.[k], info));
+      if (missing) return { message: `needs ${missing} on the payment`, param: missing };
+    }
+    return null;
   }
 
   /** The channel that holds the money, with the method we are about to call. */
@@ -223,6 +240,13 @@ export class Service {
     let [p] = await this.db.all('SELECT * FROM payments WHERE id = ?', [paymentId]);
     const ch = this.channelFor(p!, channelId);
     assertConfirmable(p!);
+    if (method.token === '' && this.registry.definition(channelId)!.flow !== 'redirect') throw invalid(`Channel "${channelId}" needs a payment_method`, 'payment_method');
+    const hosted = this.registry.definition(channelId)!.flow === 'redirect' && method.token === '';
+    if (hosted && p!.status === 'requires_action' && p!.channel === channelId) {
+      // The customer went back and chose the same channel again: send them to the page that is already open.
+      p = await this.sync(p!);
+      if (p.status !== 'requires_payment_method') return p;
+    }
     if (p!.reference) await this.#retire(p!);
     const before = p!.attempt;
 
@@ -239,7 +263,8 @@ export class Service {
       result = await ch.create({ ...this.info(p!), attempt: attemptKey(p!), method });
     } catch (e) {
       if (!(e instanceof ChannelError)) throw e; // unknown bug: stay in `processing`, sync decides
-      if (e.ambiguous) return (await this.db.all('SELECT * FROM payments WHERE id = ?', [paymentId]))[0]!;
+      // Without a reply we have no page to send the customer to, so nobody can pay on it: that is a plain failure.
+      if (e.ambiguous && !hosted) return (await this.db.all('SELECT * FROM payments WHERE id = ?', [paymentId]))[0]!;
       const row = await this.#apply(paymentId, attempt, { reference: '', status: 'failed', error: { code: e.code, message: e.message } }, false, e.kind !== 'declined');
       throw toApiError(e, { payment: this.payment(row, false) });
     }
@@ -267,7 +292,7 @@ export class Service {
     }
     if (!state || state.status === 'canceled' || state.status === 'failed') return;
     await this.#apply(p.id, p.attempt, state);
-    throw new ApiError(409, 'attempt_in_progress', 'The previous attempt to pay is still open at the channel');
+    throw new ApiError(409, 'attempt_in_progress', `This payment is still open with ${this.registry.definition(p.channel)?.name ?? p.channel}. Finish it there, or wait for it to expire`);
   }
 
   /** Bring a payment in line with what the channel reports. Safe to call repeatedly and out of order. */
@@ -277,12 +302,13 @@ export class Service {
       const set: Row = {};
       let event: string | undefined;
       const settled = p.status === 'succeeded' || p.status === 'canceled';
-      const status: PaymentStatus = s.status === 'failed' ? 'requires_payment_method' : s.status;
+      const status: PaymentStatus =
+        s.status === 'failed' ? 'requires_payment_method' : s.status === 'approved' ? (p.capture_method === 'manual' ? 'authorized' : 'succeeded') : s.status;
       const abandoned = p.status === 'requires_payment_method' && status === 'canceled';
       const backwards = settled || abandoned || (p.status === 'authorized' && (status === 'processing' || status === 'requires_action'));
       if (!backwards) {
         if (s.reference && s.reference !== p.reference) set.reference = s.reference;
-        const next_action = status === 'requires_action' ? json(s.nextAction) : null;
+        const next_action = status === 'requires_action' ? (json(s.nextAction) ?? p.next_action) : null;
         if (next_action !== p.next_action) set.next_action = next_action;
         if (status !== p.status) {
           set.status = status;
@@ -307,7 +333,9 @@ export class Service {
       return { set: { pending_op: op, op_started: now() } };
     });
     try {
-      return await this.#apply(paymentId, p.attempt, await run(p), true);
+      const s = await run(p);
+      // `processing`: accepted, the result comes by webhook. Keep the claim, so nobody sends a second one meanwhile.
+      return await this.#apply(paymentId, p.attempt, s, s.status !== 'processing');
     } catch (e) {
       if (e instanceof ChannelError && e.ambiguous)
         throw new ApiError(502, 'outcome_unknown', `${e.message}. The ${op} may have gone through; call sync on the payment to find out`, { payment: this.payment(p, false) });
@@ -409,7 +437,7 @@ export class Service {
     if (r.status !== 'pending') return r;
     const [p] = await this.db.all('SELECT * FROM payments WHERE id = ?', [r.payment_id]);
     if (!r.reference) {
-      if (r.created < now() - REFUND_RESEND) throw new ApiError(409, 'manual_check_needed', "It is too late to safely re-send this refund. Look it up in the channel's dashboard");
+      if (r.created < now() - REFUND_RESEND || this.#processor(r, 'refund').resendRefunds === false) throw new ApiError(409, 'manual_check_needed', "This refund cannot be re-sent safely. Look it up in the channel's dashboard");
       return this.#sendRefund(r, p!.reference); // same idempotency key, so it cannot pay twice
     }
     try {
@@ -474,13 +502,16 @@ export class Service {
     if (e.type === 'payment') {
       let p = await byReference(e.reference);
       if (!p && e.attempt) {
-        // The webhook beat the reply that carries the reference, or the reply was lost.
+        // The webhook beat the reply that carries the reference, the reply was lost, or the channel moved on to a new id.
         const [paymentId, n] = e.attempt.split(':');
-        [p] = await this.db.all('SELECT * FROM payments WHERE id = ? AND attempt = ? AND processor = ? AND livemode = ? AND reference IS NULL', [paymentId, Number(n) || 0, processor, live]);
+        [p] = await this.db.all('SELECT * FROM payments WHERE id = ? AND attempt = ? AND processor = ? AND livemode = ?', [paymentId, Number(n) || 0, processor, live]);
       }
       if (!p) return;
-      const s = await this.#processor(p, 'retrieve').retrieve(e.reference);
+      const s = e.state ?? (await this.#processor(p, 'retrieve').retrieve(p.reference ?? e.reference));
       if (s) await this.#apply(p.id, p.attempt, s);
+      // Several channels announce a finished refund only as "something changed on this payment".
+      const open = await this.db.all("SELECT * FROM refunds WHERE payment_id = ? AND status = 'pending' AND reference IS NOT NULL", [p.id]);
+      if (this.registry.get(processor, mode)?.retrieveRefund) for (const r of open) await this.syncRefund(r);
       return;
     }
 

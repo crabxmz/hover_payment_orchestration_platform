@@ -91,6 +91,9 @@ export function createApp(config: Config, db: Db, registry: Registry) {
           id: d.id,
           object: 'channel',
           name: d.name,
+          flow: d.flow ?? 'token',
+          needs: d.needs ?? [],
+          currencies: d.currencies ?? null,
           enabled: Boolean(ch),
           processor: ch ? (ch.processor ?? d.id) : null,
           capabilities: mover ? { capture: !!mover.capture, void: !!mover.void, refund: !!mover.refund, dispute_evidence: !!mover.submitEvidence, dispute_accept: !!mover.acceptDispute } : null,
@@ -117,14 +120,15 @@ export function createApp(config: Config, db: Db, registry: Registry) {
     if (!ch?.parseWebhook) throw new ApiError(404, 'not_found', 'No such webhook endpoint');
     let events;
     try {
-      events = ch.parseWebhook(r.raw, r.headers);
+      events = await ch.parseWebhook(r.raw, r.headers);
     } catch (e: any) {
+      if (e instanceof ChannelError) throw e; // could not check it right now: ask for another delivery
       console.warn(`webhook ${mode}/${r.params[1]} rejected: ${e.message}`);
       throw new ApiError(400, 'invalid_webhook', 'Webhook signature or payload is not valid');
     }
     // An error here answers 5xx, and the channel delivers again. Handling is idempotent.
     for (const e of events) await service.handleEvent(r.params[1]!, mode, e);
-    return ok({ received: true });
+    return ok(ch.webhookReply ?? { received: true });
   }, 1024 * KB);
 
   // ------------------------------------------------------------ checkout page
@@ -166,9 +170,8 @@ export function createApp(config: Config, db: Db, registry: Registry) {
     const channels = registry
       .enabled(mode)
       .filter((d) => !allowed || allowed.includes(d.id))
-      .map((d) => ({ id: d.id, name: d.name, ch: registry.get(d.id, mode)! }))
-      .filter(({ ch }) => ch.available?.(info) ?? true)
-      .map(({ id, name, ch }) => ({ id, name, config: ch.clientConfig?.(info) ?? {} }));
+      .filter((d) => !service.unfit(p, d.id))
+      .map((d) => ({ id: d.id, name: d.name, flow: d.flow ?? 'token', config: registry.get(d.id, mode)!.clientConfig?.(info) ?? {} }));
     return ok({ merchant: config.merchantName, payment: customerView(p), channels });
   });
   open('POST', '/checkout/:id/session', async (r) => {
@@ -370,7 +373,7 @@ function createParams(b: Record<string, any>, registry: Registry, mode: Mode): C
     customer: optional(b.customer, (v: any) => {
       if (typeof v !== 'object') throw invalid('customer must be an object', 'customer');
       const out: Record<string, string> = {};
-      for (const k of ['email', 'first_name', 'last_name']) if (v[k] != null) out[k] = str(v[k], `customer.${k}`, 255);
+      for (const k of ['email', 'first_name', 'last_name', 'document']) if (v[k] != null) out[k] = str(v[k], `customer.${k}`, 255);
       return out;
     }),
     metadata,
@@ -381,6 +384,8 @@ function createParams(b: Record<string, any>, registry: Registry, mode: Mode): C
 function confirmParams(b: Record<string, any>): { channel: string; method: PaymentMethod } {
   const channel = str(b.channel, 'channel', 64);
   const m = b.payment_method;
+  // Channels with a hosted page need none; the core rejects a missing token for the others.
+  if (m === undefined) return { channel, method: { token: '' } };
   if (typeof m !== 'object' || m === null) throw invalid('payment_method must be an object with a token', 'payment_method');
   if (m.card !== undefined || m.number !== undefined || (typeof m.token === 'string' && looksLikeCard(m.token)))
     throw invalid('Never send card numbers here. Send the token made by the channel in the browser', 'payment_method');

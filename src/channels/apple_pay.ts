@@ -56,7 +56,6 @@ export const applePay: ChannelDefinition = {
 
     return {
       processor: acquirer,
-      available: (p) => resolve(acquirer)?.available?.(p) ?? true,
       ping: async () => void (await merchantSession()),
       clientSession: merchantSession,
       async create(input) {

@@ -112,7 +112,7 @@ export const stripe: ChannelDefinition = {
     }
 
     return {
-      wallets: ['apple_pay'],
+      wallets: ['apple_pay', 'google_pay'],
       async ping() {
         await get('/payment_intents?limit=1');
       },
@@ -133,6 +133,8 @@ export const stripe: ChannelDefinition = {
             `${p.attempt}:token`,
           );
           method = { payment_method_data: { type: 'card', card: { token: token.id } } };
+        } else if (p.method.type === 'google_pay') {
+          method = { payment_method_data: { type: 'card', card: { token: String(p.method.token) } } };
         } else {
           const token = String(p.method.token);
           method = token.startsWith('ctoken_') ? { confirmation_token: token } : { payment_method: token };

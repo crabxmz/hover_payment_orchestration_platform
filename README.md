@@ -2,7 +2,7 @@
 
 One small payments API in front of many payment channels. Take a payment, refund it, void it and handle chargebacks with the same calls, whichever channel moves the money.
 
-- **Channels:** Stripe, Yuno, Apple Pay, and a built-in simulator that needs no account
+- **20 channels:** Stripe, Yuno, PayPal, Adyen, Checkout.com, Airwallex, Square, Klarna, Mollie, Worldpay, Rapyd, Alipay, Razorpay, Xendit, Mercado Pago, dLocal, Paystack, Flutterwave, Apple Pay and Google Pay, plus a built-in simulator that needs no account
 - **Small:** Node 22 running TypeScript directly, no build step, no web framework, one dependency (`pg`)
 - **Frontend:** a single hosted checkout page
 - **Database:** five tables, on Postgres, or on SQLite for testing
@@ -32,7 +32,7 @@ Send your key as `Authorization: Bearer <key>`. As with Stripe, the key decides 
 | Call | What it does |
 | --- | --- |
 | `POST /v1/payments` | Create a payment. Add `channel` and `payment_method` to pay at once |
-| `POST /v1/payments/:id/confirm` | Pay with `channel` and `payment_method: {token, session?}` |
+| `POST /v1/payments/:id/confirm` | Pay with `channel`. Channels with a hosted page answer with `next_action.url`; the others need `payment_method: {token, session?}` |
 | `POST /v1/payments/:id/capture` | Collect an authorized payment, in full or `amount` |
 | `POST /v1/payments/:id/void` | Cancel a payment that has not been captured |
 | `POST /v1/payments/:id/sync` | Ask the channel for the current state |
@@ -44,7 +44,7 @@ Send your key as `Authorization: Bearer <key>`. As with Stripe, the key decides 
 | `GET /v1/channels` | What is switched on, what it can do, and its webhook URL |
 | `POST /v1/channels/:id/verify` | Check a channel against its sandbox |
 
-Fields for `POST /v1/payments`: `amount`, `currency`, `capture_method` (`automatic` or `manual`), `channels` (limit the choice at checkout), `description`, `country` (Yuno needs it), `customer`, `metadata`, `return_url`.
+Fields for `POST /v1/payments`: `amount`, `currency`, `capture_method` (`automatic` or `manual`), `channels` (limit the choice at checkout), `description`, `country`, `customer` (`email`, `first_name`, `last_name`, `document`), `metadata`, `return_url`.
 
 **Status:** `requires_payment_method`, `processing`, `requires_action`, `authorized`, `succeeded`, `canceled`. A decline answers HTTP 402 and puts the payment back to `requires_payment_method`, so the customer can try again. Refunds show in `amount_refunded`, which includes pending ones.
 
@@ -60,7 +60,46 @@ npm run verify -- yuno --country CO --currency COP --amount 500000
 npm run verify -- stripe --live      # credentials only, never moves money
 ```
 
-It runs a purchase, a partial refund, the remaining refund, authorize and capture, authorize and void, and a decline, against the channel's real sandbox. It exits with an error if a step fails and writes nothing to your database.
+It runs against the channel's real sandbox. Where the channel has test tokens (Stripe, Yuno, Adyen, Square), that means a purchase, a partial refund, the remaining refund, authorize and capture, authorize and void, and a decline. Channels with a hosted page get a page opened, read and closed; then pay once by hand through the checkout. It exits with an error if a step fails and writes nothing to your database.
+
+## Channels
+
+| Channel | Customer pays on | Needs on the payment | Capture later | Chargebacks reported | Tested against the real sandbox |
+| --- | --- | --- | --- | --- | --- |
+| Stripe | our checkout | | yes | yes | **payments, refunds, chargeback** |
+| Yuno | our checkout | `country` | yes | yes | login only |
+| PayPal | its page | | | yes | login only |
+| Adyen | its page | | yes | yes | login only |
+| Checkout.com | its page | `country` | yes | yes | login only |
+| Airwallex | its page | | | yes | not yet: its firewall blocked our server |
+| Square | its page | | | yes | login only |
+| Klarna | its page | `country` | | | login only |
+| Mollie | its page | | | | login only |
+| Worldpay | its page | | | | login only |
+| Rapyd | its page | `country` | | yes | login only |
+| Alipay (Antom) | its page | | | | login only |
+| Razorpay | its page | | | yes | login only |
+| Xendit | its page | | | | login only |
+| Mercado Pago | its page | | | | login only |
+| dLocal | its page | `country`, full `customer` | | | login only |
+| Paystack | its page | `customer.email` | | yes | login only |
+| Flutterwave | its page | `customer.email` | | | login only |
+| Apple Pay | our checkout, charged by Stripe or Yuno | | as the acquirer | as the acquirer | login only |
+| Google Pay | our checkout, charged by Stripe | | as Stripe | as Stripe | button only |
+
+"Login only" means the real server refused a made-up key as expected. The payment calls were tested against stand-ins of our own (`test/providers.ts`), so run `npm run verify` with your keys before you rely on a channel.
+
+The checkout hides a channel that does not take the payment's currency, lacks a field it needs, or cannot capture later when you ask for that. `GET /v1/channels` lists these limits.
+
+Good to know:
+
+- **PayPal** money moves only when we collect it after the customer's approval. That happens when they come back, on the webhook, or on `sync`.
+- **Adyen** reports results only by webhook, so set it up first..
+- **Airwallex** payment links do not send the customer back to the shop.
+- **Checkout.com, Worldpay, Rapyd, dLocal, Paystack, Flutterwave:** an open payment page cannot be closed from outside. Until it is paid or expires, the customer cannot switch to another channel for that payment. This prevents double charges.
+- **Razorpay, Worldpay, Paystack, Flutterwave** cannot tell a repeated refund request from a new one. If the reply to a refund is lost, we do not send it again; check their dashboard.
+
+Not included: Braintree (needs its own card form; PayPal covers most of it), Amazon Pay, Affirm, Authorize.Net, Cybersource, and WeChat Pay on its own, which has no sandbox. WeChat Pay can be offered through Stripe, Adyen or Checkout.com.
 
 ## Set up the channels
 
@@ -88,7 +127,7 @@ src/channels/   one file per channel; types.ts is the contract
 src/core/       payments, refunds, disputes, webhooks: the rules, once
 src/app.ts      HTTP API and checkout endpoints
 src/db.ts       SQLite and Postgres
-public/         the checkout page; channels/ holds one small plugin per channel
+public/         the checkout page; channels/ holds plugins, one shared by all hosted pages
 ```
 
 - **An unanswered request is never treated as a failure.** After a timeout the payment stays `processing` and a refund stays `pending`, with its amount reserved, until the channel says what happened.
@@ -98,6 +137,8 @@ public/         the checkout page; channels/ holds one small plugin per channel
 To add a channel, see [docs/adding-a-channel.md](docs/adding-a-channel.md).
 
 ## Test
+
+`test/scenarios.test.ts` puts every hosted-page channel through the same bad day: triple webhooks, forged webhooks, webhooks that never come, customers who go back or switch channel, declines, outages, rate limits, partial and excess refunds, lost refund replies, and chargebacks.
 
 ```sh
 npm run typecheck

@@ -11,6 +11,9 @@ export const exponent = (currency: string) => (ZERO.has(currency) ? 0 : THREE.ha
 export const toDecimal = (amount: number, currency: string) =>
   Number((amount / 10 ** exponent(currency)).toFixed(exponent(currency)));
 
+/** 1050 USD -> "10.50" */
+export const toDecimalString = (amount: number, currency: string) => toDecimal(amount, currency).toFixed(exponent(currency));
+
 export const fromDecimal = (value: number, currency: string) => Math.round(value * 10 ** exponent(currency));
 
 /** Convert between our exponent and the one a channel uses for the same currency. */
