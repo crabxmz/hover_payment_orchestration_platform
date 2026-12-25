@@ -108,7 +108,12 @@ async function follow(p, sdkAction) {
       return location.assign(p.next_action.url);
     }
     if (sdkAction) {
-      await sdkAction(p.next_action ?? {});
+      try {
+        await sdkAction(p.next_action ?? {});
+      } catch (e) {
+        await api('/sync', {}).catch(() => {}); // record the failed check now, not when a webhook comes
+        throw e;
+      }
       p = await api('/sync', {});
     }
   }
