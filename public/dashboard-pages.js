@@ -17,6 +17,7 @@ export function makePages(d) {
   const empty = (title, text, ...action) => h('div', { class: 'empty' }, h('h2', {}, title), h('p', {}, text), action);
 
   const STATUS = {
+    incomplete: ['Not started', 'idle'], active: ['Active', 'good'], past_due: ['Payment failed', 'bad'], ended: ['Ended', 'idle'], delivered: ['Delivered', 'good'],
     succeeded: ['Paid', 'good'], authorized: ['Authorized', 'wait'], processing: ['Processing', 'wait'], requires_action: ['Waiting for customer', 'wait'], requires_payment_method: ['Not paid', 'bad'], canceled: ['Canceled', 'idle'],
     pending: ['Pending', 'wait'], failed: ['Failed', 'bad'],
     needs_response: ['Needs your answer', 'bad'], under_review: ['Under review', 'wait'], won: ['Won', 'good'], lost: ['Lost', 'idle'],
@@ -66,12 +67,13 @@ export function makePages(d) {
   }
 
   async function overview() {
-    const [o, stats, stl, pol] = await Promise.all([api('GET', `/dashboard/overview?days=${days}`), api('GET', `/v1/routing/stats?days=${days}`), api('GET', '/v1/settlements'), api('GET', '/v1/policies')]);
+    const [o, stats, stl, pol, unpaid] = await Promise.all([api('GET', `/dashboard/overview?days=${days}`), api('GET', `/v1/routing/stats?days=${days}`), api('GET', '/v1/settlements'), api('GET', '/v1/policies'), api('GET', '/dashboard/subscriptions?status=past_due')]);
     const sick = [...new Set(stats.data.filter((r) => !r.healthy).map((r) => r.channel))];
     const differing = stl.data.filter((s) => s.different);
     const recent = pol.data.filter((u) => u.concerns && u.effective && Math.abs(Date.parse(u.effective) - Date.now()) < 120 * 86400_000);
     const todo = [
       o.disputes.to_answer > 0 && ['chargebacks', `${count(o.disputes.to_answer, 'chargeback')} to answer`, o.disputes.first_deadline ? `First deadline: ${day(o.disputes.first_deadline)}` : 'Answer before the deadline or the money is gone'],
+      unpaid.data.length > 0 && ['subscriptions', `${count(unpaid.data.length, 'subscription')}${unpaid.has_more ? ' or more' : ''} with a failed payment`, 'The customer may need to pay with another card'],
       ...sick.map((c) => ['routing', `${d.channelName(c)} is having trouble`, 'Payments try it last until it recovers']),
       differing.length > 0 && ['settlements', `${count(differing.length, 'settlement file')} with differences`, 'What the channel paid is not what you collected'],
       recent.length > 0 && ['policies', `${count(recent.length, 'recent rule change')} for you`, recent[0].title],
@@ -182,9 +184,9 @@ export function makePages(d) {
   const evidenceText = (v) => (v ? [v.text && `“${v.text.length > 160 ? `${v.text.slice(0, 160)}…` : v.text}”`, v.files.length && v.files.map((f) => f.name).join(', ')].filter(Boolean).join(' ') : null);
 
   /** Ask, then move money. One key per dialog, so a second click cannot do it twice. */
-  const act = (path, title, content, button, body, done) => {
+  const act = (path, title, content, button, body, done, back) => {
     const key = crypto.randomUUID();
-    openDialog(title, content, { submit: async () => (await api('POST', path, body(), { 'idempotency-key': key }), toast('Done')), done }).button(button);
+    openDialog(title, content, { submit: async () => (await api('POST', path, body(), { 'idempotency-key': key }), toast('Done')), done, back }).button(button);
   };
   const amountInput = (max, code) => h('input', { type: 'number', min: 0, step: 'any', max: max / 10 ** d.digits(code), value: d.toMajor(max, code), required: true });
   const readAmount = (input, max, code) => {
@@ -211,10 +213,10 @@ export function makePages(d) {
       const pick = (v, text) => h('label', {}, h('input', { type: 'radio', name: 'final', checked: final === v, onchange: () => (final = v) }), text);
       act(`/dashboard/payments/${id}/capture`, 'Capture this payment', [labeled(`Amount in ${c}, up to ${cash(max, c)}`, amount), p.can.capture_in_parts ? h('div', {}, h('span', { class: 'label' }, 'What about the rest?'), h('div', { class: 'options column' }, pick(true, 'Give the rest back to the customer'), pick(false, 'Keep it on hold, I will capture more later'))) : h('p', { class: 'soft small' }, 'This channel allows one capture. Anything left goes back to the customer.')], 'Capture', () => ({ amount: readAmount(amount, max, c), final }), again);
     };
-    const cancel = () => act(`/dashboard/payments/${id}/void`, p.amount_captured ? 'Release the rest?' : 'Cancel this payment?', h('p', {}, p.amount_captured ? `${cash(p.amount_capturable, c)} is still on hold and goes back to the customer. The ${cash(p.amount_captured, c)} you captured stays yours.` : 'The hold on the customer’s money ends and nothing is collected.'), p.amount_captured ? 'Release the rest' : 'Cancel payment', () => ({}), again);
+    const cancel = () => act(`/dashboard/payments/${id}/void`, p.amount_captured ? 'Release the rest?' : 'Cancel this payment?', h('p', {}, p.amount_captured ? `${cash(p.amount_capturable, c)} is still on hold and goes back to the customer. The ${cash(p.amount_captured, c)} you captured stays yours.` : 'The hold on the customer’s money ends and nothing is collected.'), p.amount_captured ? 'Release the rest' : 'Cancel payment', () => ({}), again, p.amount_captured ? undefined : 'Keep it');
     const facts = [
       ['Amount', cash(p.amount, c)], p.amount_captured > 0 && ['Collected', cash(p.amount_captured, c)], p.amount_capturable > 0 && ['Still on hold', cash(p.amount_capturable, c)], p.amount_refunded > 0 && ['Refunded', cash(p.amount_refunded, c)],
-      ['Channel', p.channel ? d.channelName(p.channel) : 'None yet'], cardText(p.card) && ['Card', cardText(p.card)], p.card?.issuer_country && ['Issued in', regions.of(p.card.issuer_country)], p.installments && ['Installments', `${p.installments} monthly payments`], p.country && ['Billing country', regions.of(p.country)], ['Description', p.description ?? 'None'], ['Our ID', h('code', { 'data-id': true }, p.id)], p.reference && ['Channel reference', h('code', { 'data-id': true }, p.reference)],
+      ['Channel', p.channel ? d.channelName(p.channel) : 'None yet'], cardText(p.card) && ['Card', cardText(p.card)], p.recurring && ['Recurring', p.recurring === 'first' ? 'First payment; the customer agreed to more' : 'Charged without the customer'], p.card?.issuer_country && ['Issued in', regions.of(p.card.issuer_country)], p.installments && ['Installments', `${p.installments} monthly payments`], p.country && ['Billing country', regions.of(p.country)], ['Description', p.description ?? 'None'], ['Our ID', h('code', { 'data-id': true }, p.id)], p.reference && ['Channel reference', h('code', { 'data-id': true }, p.reference)],
     ].filter(Boolean);
     let paid = false;
     const steps = p.timeline.map((e) => {
@@ -234,7 +236,156 @@ export function makePages(d) {
         h('aside', {}, h('h2', {}, 'Details'), h('dl', {}, facts.map(([k, v]) => [h('dt', {}, k), h('dd', {}, v)])),
           p.attempts.length > 1 && [h('h2', {}, 'Channels tried'), h('ol', { class: 'tries' }, p.attempts.map((a) => h('li', {}, h('span', {}, `${a.number}. ${d.channelName(a.channel)}`), badge(a.status), a.message && h('p', { class: 'soft small' }, a.message))))],
           p.attempts[0]?.rule && h('p', { class: 'soft small' }, p.attempts[0].rule === 'default' ? 'Routed by: all other payments' : `Routed by rule: ${p.attempts[0].rule}`),
+          p.subscription && link('See the subscription', () => (go('subscriptions', false), subscription(p.subscription).catch(oops))),
           p.disputes.length > 0 && link('See the chargeback', () => go('chargebacks')))),
+    );
+  }
+
+  // ----------------------------------------------------------- subscriptions
+
+  const every = (s) => (s.interval_count === 1 ? `every ${s.interval}` : `every ${s.interval_count} ${s.interval}s`);
+  const ENDED = { requested: 'Canceled on request', payment_failed: 'Stopped: the customer did not pay', payment_canceled: 'The first payment was canceled', never_started: 'The customer never made the first payment', no_token: 'Stopped: the channel gave nothing to charge again' };
+  let subStatus = '';
+  async function subscriptions() {
+    const rows = h('tbody');
+    let last;
+    const more = h('button', { class: 'btn plain', onclick: () => add().catch(oops) }, 'Show older');
+    async function add() {
+      const list = await api('GET', `/dashboard/subscriptions?${new URLSearchParams(Object.entries({ status: subStatus, before: last ?? '' }).filter(([, v]) => v))}`);
+      last = list.data.at(-1)?.id;
+      more.hidden = !list.has_more;
+      rows.append(...list.data.map((s) => h('tr', { class: 'click', onclick: () => subscription(s.id).catch(oops) },
+        h('td', {}, h('button', { class: 'text amount', 'aria-label': `Open subscription of ${cash(s.amount, s.currency)} ${every(s)}` }, cash(s.amount, s.currency)), ` ${every(s)}`, h('div', { class: 'soft small' }, s.description ?? s.id)),
+        h('td', {}, badge(s.status)),
+        h('td', {}, `${s.charges}${s.max_charges ? ` of ${s.max_charges}` : ''} paid`),
+        h('td', { class: 'soft nowrap', 'data-time': Boolean(s.next_charge) }, s.cancel_at_period_end ? `Ends ${day(s.next_charge)}` : s.status === 'past_due' ? (s.next_try ? `Tries again ${day(s.next_try)}` : 'Waits for the customer') : s.next_charge ? day(s.next_charge) : '-'))));
+    }
+    await add();
+    draw(
+      head('Subscriptions', 'Charges that repeat. The card stays with the channel; we use the token it returned.', labeled('Show', select([['', 'All'], ['active', 'Active'], ['past_due', 'Payment failed'], ['incomplete', 'Not started'], ['canceled', 'Canceled'], ['ended', 'Ended']], subStatus, (v) => ((subStatus = v), subscriptions().catch(oops))))),
+      rows.children.length
+        ? [h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, ['Amount', 'Status', 'Payments', 'Next charge'].map((t) => h('th', {}, t)))), rows)), h('p', { class: 'more' }, more)]
+        : subStatus ? empty('Nothing here', 'No subscription has this status.') : empty('No subscriptions yet', 'Your shop creates them with POST /v1/subscriptions. The customer makes the first payment at the checkout; the rest follows on its own.'),
+    );
+  }
+
+  async function subscription(id) {
+    const s = await api('GET', `/dashboard/subscriptions/${id}`);
+    const running = s.status !== 'canceled' && s.status !== 'ended';
+    const cancel = () => {
+      let atEnd = s.status === 'active';
+      const pick = (v, text) => h('label', {}, h('input', { type: 'radio', name: 'end', checked: atEnd === v, onchange: () => (atEnd = v) }), text);
+      act(`/dashboard/subscriptions/${id}/cancel`, 'Cancel this subscription', [s.status === 'active' ? h('div', { class: 'options column' }, pick(true, 'When the paid period ends'), pick(false, 'Now')) : null, h('p', { class: 'soft small' }, 'No further charges are made. Payments already made are not refunded; do that on the payment itself.')], 'Cancel subscription', () => ({ at_period_end: atEnd }), () => subscription(id).catch(oops), 'Keep it');
+    };
+    const facts = [
+      ['Amount', `${cash(s.amount, s.currency)} ${every(s)}`], ['Payments made', `${s.charges}${s.max_charges ? ` of ${s.max_charges}` : ''}`],
+      s.next_charge && !s.cancel_at_period_end && s.status === 'active' && ['Next charge', h('span', { 'data-time': true }, day(s.next_charge))], s.cancel_at_period_end && running && ['Ends', h('span', { 'data-time': true }, day(s.next_charge))], s.cancel_reason && ['Why it stopped', ENDED[s.cancel_reason] ?? word(s.cancel_reason)],
+      ['Channel', s.channel ? d.channelName(s.channel) : 'Chosen at the checkout'], ['Description', s.description ?? 'None'], ['Our ID', h('code', { 'data-id': true }, s.id)],
+    ].filter(Boolean);
+    draw(
+      h('button', { class: 'text back', onclick: () => subscriptions().catch(oops) }, 'Back to subscriptions'),
+      h('div', { class: 'head tight' }, h('div', {}, h('h1', {}, `${cash(s.amount, s.currency)} ${every(s)}`), h('p', {}, badge(s.status))), running && !s.cancel_at_period_end && (d.me().staff.money ? h('button', { class: 'btn plain', onclick: cancel }, 'Cancel subscription') : h('p', { class: 'soft small' }, 'Your account may not cancel it.'))),
+      s.status === 'past_due' && h('p', { class: 'notice' }, h('strong', {}, `${s.last_error?.message ?? 'The last charge failed'}. `), s.next_try ? ['We try again on ', h('span', { 'data-time': true }, day(s.next_try)), '. The customer can also pay with another card at the checkout link of the open payment.'] : 'Trying again would not help. Send the customer the checkout link of the open payment, so they can confirm it or pay with another card.'),
+      h('div', { class: 'detail' },
+        h('section', {}, h('h2', {}, 'Payments'), table(['Amount', 'Status', 'Card', 'Created'], s.payments.map((p) => h('tr', { class: 'click', onclick: () => (go('payments', false), payment(p.id).catch(oops)) },
+          h('td', {}, h('button', { class: 'text amount', 'aria-label': `Open payment of ${cash(p.amount, p.currency)}` }, cash(p.amount, p.currency))), h('td', {}, payState(p), p.attempts > 1 && h('div', { class: 'soft small' }, `Tried ${p.attempts} times`)), h('td', {}, cardText(p.card) ?? '-'), h('td', { class: 'soft nowrap', 'data-time': true }, when(p.created)))))),
+        h('aside', {}, h('h2', {}, 'Details'), h('dl', {}, facts.map(([k, v]) => [h('dt', {}, k), h('dd', {}, v)])))),
+    );
+  }
+
+  // ---------------------------------------------------------------- webhooks
+
+  const GROUPS = { payment: 'Payments', refund: 'Refunds', dispute: 'Chargebacks', subscription: 'Subscriptions' };
+  const admin = () => d.me().staff.role === 'admin';
+  const wants = (e) => (e.events[0] === '*' ? 'All events' : count(e.events.length, 'event type'));
+  /** Which events to send: everything, or picked by kind. */
+  function eventInput(types, chosen) {
+    let all = chosen[0] === '*';
+    const set = new Set(all ? [] : chosen);
+    const text = (t) => word(t.split('.')[1]);
+    const box = h('div', { class: 'eventpick', hidden: all }, Object.entries(GROUPS).map(([g, name]) => h('fieldset', {}, h('legend', {}, name), types.filter((t) => t.startsWith(`${g}.`)).map((t) => h('label', {}, h('input', { type: 'checkbox', checked: set.has(t), onchange: (e) => (e.target.checked ? set.add(t) : set.delete(t)) }), text(t))))));
+    const radio = (v, label) => h('label', {}, h('input', { type: 'radio', name: 'which', checked: all === v, onchange: () => ((all = v), (box.hidden = v)) }), label);
+    return { el: h('div', {}, h('h2', {}, 'What to send'), h('div', { class: 'options' }, radio(true, 'All events'), radio(false, 'Only these')), box), get: () => {
+      if (!all && !set.size) throw new Error('Choose at least one event, or send all.');
+      return all ? ['*'] : [...set];
+    } };
+  }
+  function showSecret(e, done) {
+    const input = h('input', { value: e.secret, readonly: true, 'aria-label': 'Signing secret', 'data-id': true, onfocus: (x) => x.target.select() });
+    openDialog('Your signing secret', [
+      h('p', {}, 'Your server uses it to check that a message really comes from us. Store it with your server’s other secrets. It is shown only now.'), input,
+      h('p', { class: 'soft small' }, e.old_secret_until ? 'Messages are signed with the old and the new secret for 24 hours, so you can change it without losing any.' : 'If you lose it, make a new one on this page.'),
+    ], { keepOpen: true, done, submit: async () => {
+      input.select();
+      await navigator.clipboard.writeText(e.secret).catch(() => {
+        throw new Error('The browser did not allow copying. The secret is selected; copy it with your keyboard.');
+      });
+      toast('Secret copied');
+    } }).button('Copy secret');
+  }
+  async function webhooks() {
+    const { data, event_types } = await api('GET', '/v1/webhook_endpoints');
+    const add = () => {
+      const url = h('input', { type: 'url', required: true, placeholder: 'https://shop.example.com/webhooks' });
+      const text = h('input', { maxlength: 200, placeholder: 'For example: Order system' });
+      const events = eventInput(event_types, ['*']);
+      let made;
+      openDialog('Add a webhook', [labeled('Web address on your server', url), labeled('Name (optional)', text), events.el], {
+        submit: async () => (made = await api('POST', '/v1/webhook_endpoints', { url: url.value.trim(), description: text.value.trim() || null, events: events.get() })),
+        done: () => (webhook(made.id).catch(oops), showSecret(made)),
+      }).button('Add webhook');
+    };
+    const button = admin() && h('button', { class: 'btn', onclick: add }, 'Add a webhook');
+    draw(
+      head('Webhooks', 'We tell your own server when something happens, such as a payment that succeeded. You need no polling.', button),
+      data.length
+        ? table(['Address', 'Sends', 'Last 24 hours', 'Status'], data.map((e) => h('tr', { class: 'click', onclick: () => webhook(e.id).catch(oops) },
+            h('td', { class: 'long' }, link(e.description ?? e.url, null), e.description && h('div', { class: 'soft small' }, e.url)),
+            h('td', {}, wants(e)),
+            h('td', {}, `${e.last_24_hours.delivered} delivered`, e.last_24_hours.pending + e.last_24_hours.failed > 0 && h('div', { class: 'bad small' }, [e.last_24_hours.pending && `${e.last_24_hours.pending} waiting`, e.last_24_hours.failed && `${e.last_24_hours.failed} failed`].filter(Boolean).join(', '))),
+            h('td', {}, h('span', { class: `badge ${e.active ? 'good' : 'idle'}` }, e.active ? 'On' : 'Off')))))
+        : empty('No webhooks yet', admin() ? 'Add the address on your server that should receive events.' : 'An admin can add the address on your server that should receive events.'),
+    );
+  }
+  async function webhook(id) {
+    const [{ data, event_types }, log] = await Promise.all([api('GET', '/v1/webhook_endpoints'), api('GET', `/v1/webhook_endpoints/${id}/deliveries`)]);
+    const e = data.find((x) => x.id === id);
+    if (!e) return webhooks();
+    const again = () => webhook(id).catch(oops);
+    const edit = () => {
+      const url = h('input', { type: 'url', required: true, value: e.url });
+      const text = h('input', { maxlength: 200, value: e.description ?? '' });
+      const events = eventInput(event_types, e.events);
+      let on = e.active;
+      const state = h('label', { class: 'switch' }, h('input', { type: 'checkbox', role: 'switch', checked: on, onchange: (x) => (on = x.target.checked) }), h('span', {}, 'Send events to this address'));
+      openDialog('Edit webhook', [labeled('Web address on your server', url), labeled('Name (optional)', text), state, events.el], { submit: async () => (await api('PUT', `/v1/webhook_endpoints/${id}`, { url: url.value.trim(), description: text.value.trim() || null, events: events.get(), active: on }), toast('Webhook saved')), done: again }).button('Save webhook');
+    };
+    const remove = () => openDialog('Remove this webhook?', h('p', {}, 'Nothing more is sent there, and its log is deleted. Events that wait for another try are dropped.'), { submit: async () => (await api('DELETE', `/v1/webhook_endpoints/${id}`), toast('Webhook removed')), done: () => webhooks().catch(oops) }).button('Remove webhook');
+    const roll = () => {
+      let made;
+      openDialog('Make a new signing secret?', h('p', {}, 'The old one goes on working for 24 hours. Change it on your server within that time.'), { submit: async () => (made = await api('POST', `/v1/webhook_endpoints/${id}/roll_secret`)), done: () => showSecret(made) }).button('Make new secret');
+    };
+    const send = (path) => async (x) => {
+      const b = x.currentTarget;
+      b.disabled = true;
+      try {
+        const r = await api('POST', path);
+        toast(r.status === 'delivered' ? 'Your server answered. It works' : `Not delivered. ${r.error}`);
+        await webhook(id);
+      } catch (y) {
+        oops(y);
+        b.disabled = false;
+      }
+    };
+    const line = (x) => h('tr', {}, h('td', {}, h('strong', {}, x.type === 'webhook.test' ? 'Test message' : `${word(x.type.split('.')[0])}: ${word(x.type.split('.')[1]).toLowerCase()}`), h('div', { class: 'soft small' }, h('span', { 'data-time': true }, when(x.created)))),
+      h('td', {}, x.status === 'pending' ? h('span', { class: 'badge wait' }, 'Waiting') : badge(x.status)),
+      h('td', {}, x.error ?? (x.http_status ? `Answered ${x.http_status}` : 'Not sent yet'), h('div', { class: 'soft small' }, x.ms !== null && h('span', { 'data-time': true }, time(x.ms)), x.ms !== null && ', ', count(x.tries, 'try', 'tries'), x.next_try && [', next ', h('span', { 'data-time': true }, when(x.next_try))])),
+      h('td', {}, admin() && h('button', { class: 'text', 'aria-label': `Send ${x.type} again`, onclick: send(`/v1/webhook_deliveries/${x.id}/resend`) }, 'Send again')));
+    draw(
+      h('button', { class: 'text back', onclick: () => webhooks().catch(oops) }, 'Back to webhooks'),
+      h('div', { class: 'head tight' }, h('div', {}, h('h1', { class: 'long' }, e.description ?? new URL(e.url).host), h('p', { class: 'long' }, e.url), h('p', {}, h('span', { class: `badge ${e.active ? 'good' : 'idle'}` }, e.active ? 'On' : 'Off'), ` ${wants(e)}`)), admin() && h('div', { class: 'buttons' }, h('button', { class: 'btn', onclick: send(`/v1/webhook_endpoints/${id}/test`) }, 'Send a test'), h('button', { class: 'btn plain', onclick: edit }, 'Edit'), h('button', { class: 'btn plain', onclick: roll }, 'New secret'), h('button', { class: 'btn plain', onclick: remove }, 'Remove'))),
+      h('section', {}, h('h2', {}, 'Latest messages'), h('p', { class: 'soft' }, 'If your server does not answer with a 2xx status, we try again for about three days.'),
+        log.data.length ? table(['Event', 'Status', 'Your server', ''], log.data.map(line)) : h('p', { class: 'soft' }, 'Nothing sent yet. Send a test to see if your server answers.')),
     );
   }
 
@@ -411,5 +562,5 @@ export function makePages(d) {
     );
   }
 
-  return { overview, payments, chargebacks, settlements, policies };
+  return { overview, payments, subscriptions, webhooks, chargebacks, settlements, policies };
 }

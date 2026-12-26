@@ -11,6 +11,8 @@ import { Service, type CreateParams } from './core/service.ts';
 import { Insights } from './core/insights.ts';
 import { policies } from './core/policies.ts';
 import { MAPPED, Settlements, type Mapping } from './core/settlements.ts';
+import { INTERVALS, Subscriptions, type SubscriptionParams } from './core/subscriptions.ts';
+import { WEBHOOK_EVENTS, Webhooks } from './core/webhooks.ts';
 import { parseRuleset, type Ruleset } from './core/routing.ts';
 import { actorOf, allows, Staff, type Actor, type Role } from './core/staff.ts';
 import type { Db, Row } from './db.ts';
@@ -48,6 +50,8 @@ export function createApp(config: Config, db: Db, registry: Registry) {
   const staff = new Staff(db);
   const insights = new Insights(service);
   const settlements = new Settlements(db);
+  const subscriptions = new Subscriptions(service);
+  const webhooks = new Webhooks(db, /^http:\/\/(localhost|127\.0\.0\.1)(:|$)/.test(config.baseUrl));
   const by = (r: Req): Actor => (r.staff ? actorOf(r.staff) : { type: 'api_key' });
   const open = add('open');
   const ok = (body: unknown, status = 200): Result => ({ status, body });
@@ -58,6 +62,7 @@ export function createApp(config: Config, db: Db, registry: Registry) {
   api('POST', '/v1/payments', async (r) => {
     const params = createParams(r.body, registry, r.mode);
     const now = ['payment_method', 'payment_methods', 'channel'].some((k) => r.body[k] !== undefined);
+    if (params.recurring === 'repeat' && !now) throw invalid('A repeat payment is made at once. Send channel and payment_method: {"token": <recurring_token of the first payment>}', 'payment_method');
     const confirm = now ? merchantConfirm({ ...r.body, routing_data: undefined }) : null; // validate everything before creating anything
     let p = await service.createPayment(r.mode, params);
     if (confirm) p = await confirm(p.id);
@@ -90,6 +95,8 @@ export function createApp(config: Config, db: Db, registry: Registry) {
     const methods = Object.fromEntries(Object.entries(m).map(([channel, payment_method]) => [channel, confirmParams({ channel, payment_method }).method]));
     return (id) => service.confirmBest(id, methods);
   }
+  /** The merchant no longer wants to charge this customer: make the token useless. */
+  api('DELETE', '/v1/payments/:id/recurring_token', async (r) => ok(service.payment(await service.forgetToken(await service.find('payments', r.params[0]!, r.mode)))));
   api('GET', '/v1/payments/:id/attempts', async (r) => ok(await service.attempts((await service.find('payments', r.params[0]!, r.mode)).id)));
   api('GET', '/v1/payments/:id/route', async (r) => ok({ object: 'route', ...(await service.route(await service.find('payments', r.params[0]!, r.mode))) }));
 
@@ -123,6 +130,45 @@ export function createApp(config: Config, db: Db, registry: Registry) {
   });
   api('POST', '/v1/payments/:id/void', async (r) => ok(service.payment(await service.void(await service.find('payments', r.params[0]!, r.mode)))));
   api('POST', '/v1/payments/:id/sync', async (r) => ok(service.payment(await service.sync(await service.find('payments', r.params[0]!, r.mode)))));
+
+  // Charges that repeat, with the token the channel returned after the first one.
+  api('POST', '/v1/subscriptions', async (r) => {
+    const { subscription, payment } = await subscriptions.create(r.mode, subscriptionParams(r.body, registry, r.mode));
+    const { checkout_url } = service.payment(payment);
+    return ok({ ...subscriptions.view(subscription), checkout_url: subscription.status === 'incomplete' ? checkout_url : null }, 201);
+  });
+  api('GET', '/v1/subscriptions', async (r) => ok(await subscriptions.list(r.mode, { limit: page(r).limit, before: page(r).after, status: r.query.get('status') ?? undefined })));
+  api('GET', '/v1/subscriptions/:id', async (r) => ok(subscriptions.view(await subscriptions.find(r.params[0]!, r.mode))));
+  api('GET', '/v1/subscriptions/:id/payments', async (r) => ok({ object: 'list', data: (await subscriptions.payments((await subscriptions.find(r.params[0]!, r.mode)).id)).map((p) => service.payment(p)), has_more: false }));
+  api('POST', '/v1/subscriptions/:id/cancel', async (r) => ok(subscriptions.view(await subscriptions.cancel(await subscriptions.find(r.params[0]!, r.mode), bool(r.body.at_period_end ?? false, 'at_period_end')))));
+
+  // Where the merchant's own servers want to hear about events. Only admins: this sends payment data elsewhere.
+  const noted = async (r: Req, type: string, e: { id: string; url: string }) => service.note(type, r.mode, { id: e.id, url: e.url }, by(r));
+  view('GET', '/v1/webhook_endpoints', async (r) => ok({ ...(await webhooks.list(r.mode)), event_types: WEBHOOK_EVENTS }));
+  view('GET', '/v1/webhook_endpoints/:id', async (r) => ok(webhooks.view(await webhooks.find(r.mode, r.params[0]!))));
+  view('GET', '/v1/webhook_endpoints/:id/deliveries', async (r) => ok(await webhooks.deliveries(r.mode, r.params[0]!, r.query.get('starting_after') ?? undefined)));
+  admin('POST', '/v1/webhook_endpoints', async (r) => {
+    const e = await webhooks.add(r.mode, r.body);
+    await noted(r, 'webhook.added', e);
+    return ok(e, 201);
+  });
+  admin('PUT', '/v1/webhook_endpoints/:id', async (r) => {
+    const e = await webhooks.update(r.mode, r.params[0]!, r.body);
+    await noted(r, 'webhook.updated', e);
+    return ok(e);
+  });
+  admin('DELETE', '/v1/webhook_endpoints/:id', async (r) => {
+    const e = await webhooks.remove(r.mode, r.params[0]!);
+    await noted(r, 'webhook.removed', e);
+    return ok({ id: e.id, object: 'webhook_endpoint', deleted: true });
+  });
+  admin('POST', '/v1/webhook_endpoints/:id/roll_secret', async (r) => {
+    const e = await webhooks.roll(r.mode, r.params[0]!);
+    await noted(r, 'webhook.secret_changed', e);
+    return ok(e);
+  });
+  admin('POST', '/v1/webhook_endpoints/:id/test', async (r) => ok(await webhooks.test(r.mode, r.params[0]!)));
+  admin('POST', '/v1/webhook_deliveries/:id/resend', async (r) => ok(await webhooks.resend(r.mode, r.params[0]!)));
 
   api('POST', '/v1/refunds', async (r) => {
     const p = await service.find('payments', str(r.body.payment, 'payment', 64), r.mode);
@@ -188,7 +234,7 @@ export function createApp(config: Config, db: Db, registry: Registry) {
           enabled: Boolean(ch),
           settings: ch ? (limits[d.id] ?? NO_LIMITS) : null,
           processor: ch ? (ch.processor ?? d.id) : null,
-          capabilities: mover ? { capture: !!mover.capture, multiple_captures: !!mover.multiCapture, installments: !!(mover.installmentPlans || ch!.cardForm && d.id === 'mercado_pago'), card_form: !!ch!.cardForm, void: !!mover.void, refund: !!mover.refund, dispute_evidence: !!mover.submitEvidence, dispute_accept: !!mover.acceptDispute } : null,
+          capabilities: mover ? { capture: !!mover.capture, multiple_captures: !!mover.multiCapture, recurring: !!ch!.recurring, installments: !!(mover.installmentPlans || ch!.cardForm && d.id === 'mercado_pago'), card_form: !!ch!.cardForm, void: !!mover.void, refund: !!mover.refund, dispute_evidence: !!mover.submitEvidence, dispute_accept: !!mover.acceptDispute } : null,
           webhook_url: ch && !ch.processor ? `${config.baseUrl}/webhooks/${r.mode}/${d.id}` : null,
         };
       }),
@@ -272,6 +318,9 @@ export function createApp(config: Config, db: Db, registry: Registry) {
     const mode: Mode = p.livemode ? 'live' : 'test';
     const allowed: string[] | null = p.channels ? JSON.parse(p.channels) : null;
     const { best, card } = await cardChoice(p);
+    const sub = p.subscription_id ? await subscriptions.find(p.subscription_id, mode) : null;
+    // What the customer agrees to by paying.
+    const agreement = p.recurring ? { interval: sub?.unit ?? null, interval_count: sub?.unit_count ?? null, max_charges: sub?.max_charges ?? null } : null;
     const limits = await service.limits(mode);
     const channels = registry
       .enabled(mode)
@@ -286,7 +335,7 @@ export function createApp(config: Config, db: Db, registry: Registry) {
         // `cardForm`: the customer types the card here, in fields that belong to the channel.
         return { id: d.id, name: best && d.cards && d.id !== 'stripe' ? 'Card' : d.name, page: d.name, flow: ch.cardForm ? 'token' : (d.flow ?? 'token'), max_installments: own.maxInstallments ?? 1, config: ch.clientConfig?.(own) ?? {} };
       });
-    return ok({ merchant: config.merchantName, payment: customerView(p), channels });
+    return ok({ merchant: config.merchantName, payment: customerView(p), agreement, channels });
   });
   open('POST', '/checkout/:id/session', async (r) => {
     const p = await checkoutPayment(r);
@@ -306,7 +355,7 @@ export function createApp(config: Config, db: Db, registry: Registry) {
     // Not after a decline: then the customer should hear about it and decide.
     const swap = registry.definition(c.channel)?.cards && (await service.rules(p.livemode ? 'live' : 'test')).checkout === 'best';
     if (swap) await service.channelFor(p, c.channel);
-    const work = swap ? service.confirmBest(p.id, { [c.channel]: c.method }, { first: c.channel, method: 'card', cardsOnly: true, afterDecline: false }) : service.confirm(p.id, c.channel, c.method);
+    const work = swap ? service.confirmBest(p.id, { [c.channel]: c.method }, { first: c.channel, method: 'card', cardsOnly: true, afterDecline: false, customer: true }) : service.confirm(p.id, c.channel, c.method, null, true);
     return ok(customerView(await forCustomer(work)));
   });
   open('POST', '/checkout/:id/sync', async (r) => ok(customerView(await forCustomer(service.sync(await checkoutPayment(r))))));
@@ -382,6 +431,20 @@ export function createApp(config: Config, db: Db, registry: Registry) {
   view('POST', '/dashboard/password', async (r) => signedIn(await staff.changePassword(r.staff!, r.mode, r.body.current, r.body.password)));
   const days = (r: Req) => int(r.query.get('days') ?? 30, 'days', 1, 365);
   view('GET', '/dashboard/overview', async (r) => ok(await insights.overview(r.mode, days(r))));
+  // Staff see subscriptions, not people.
+  const subscriptionView = (s: Row) => {
+    const { customer, metadata, ...rest } = subscriptions.view(s);
+    return rest;
+  };
+  view('GET', '/dashboard/subscriptions', async (r) => {
+    const list = await subscriptions.list(r.mode, { limit: 25, status: r.query.get('status') || undefined, before: r.query.get('before') || undefined });
+    return ok({ ...list, data: list.data.map(({ customer, metadata, ...rest }) => rest) });
+  });
+  view('GET', '/dashboard/subscriptions/:id', async (r) => {
+    const s = await subscriptions.find(r.params[0]!, r.mode);
+    const payments = (await subscriptions.payments(s.id)).map((p) => ({ id: p.id, status: p.status, amount: p.amount, currency: p.currency, amount_captured: p.amount_captured, amount_refunded: p.amount_refunded, channel: p.channel, attempts: p.attempt, last_error: p.last_error ? JSON.parse(p.last_error) : null, card: p.card ? JSON.parse(p.card) : null, created: p.created }));
+    return ok({ ...subscriptionView(s), payments });
+  });
   view('GET', '/dashboard/disputes', async (r) => ok(await insights.disputes(r.mode)));
   view('GET', '/dashboard/payments', async (r) => {
     const q = (k: string) => r.query.get(k)?.trim() || undefined;
@@ -401,6 +464,7 @@ export function createApp(config: Config, db: Db, registry: Registry) {
   move('/dashboard/payments/:id/refund', async (r, by) => service.refund(await payment(r), optionalAmount(r.body), oneOf(r.body.reason, 'reason', ['duplicate', 'fraudulent', 'requested_by_customer'] as const), by));
   move('/dashboard/payments/:id/capture', async (r, by) => service.capture(await payment(r), optionalAmount(r.body), bool(r.body.final ?? true, 'final'), by));
   move('/dashboard/payments/:id/void', async (r, by) => service.void(await payment(r), by));
+  move('/dashboard/subscriptions/:id/cancel', async (r, by) => subscriptions.cancel(await subscriptions.find(r.params[0]!, r.mode), bool(r.body.at_period_end, 'at_period_end'), by));
   move('/dashboard/disputes/:id/evidence', async (r, by) => service.submitEvidence(await dispute(r), evidenceParams(r.body), by), 8 * 1024 * KB);
   move('/dashboard/disputes/:id/accept', async (r, by) => service.acceptDispute(await dispute(r), by));
 
@@ -430,7 +494,7 @@ export function createApp(config: Config, db: Db, registry: Registry) {
       const s = await staff.bySession(token(h));
       if (!s) throw new ApiError(401, 'signed_out', 'Your session has ended. Sign in again');
       if (!modesOf(s).includes(mode)) throw new ApiError(403, 'forbidden', `You do not have access to ${mode} mode`);
-      if (!allows(s, kind)) throw new ApiError(403, 'forbidden', kind === 'admin' ? 'Only admins can manage staff' : 'Your account can look but not change anything. Ask an admin for the editor role');
+      if (!allows(s, kind)) throw new ApiError(403, 'forbidden', kind === 'admin' ? 'Only admins can do this' : 'Your account can look but not change anything. Ask an admin for the editor role');
       return { mode, staff: s };
     }
     if (path.startsWith('/dashboard/')) throw new ApiError(401, 'signed_out', 'Sign in at the dashboard');
@@ -489,7 +553,7 @@ export function createApp(config: Config, db: Db, registry: Registry) {
     }
     const r: Req = { params: route.pattern.exec(url.pathname)!.slice(1), query: url.searchParams, headers: req.headers, raw, body, ...auth };
     // Answers with sign-in links or sessions must not be kept for replay.
-    const keep = !auth.staff || /^\/dashboard\/(payments|disputes)\//.test(url.pathname);
+    const keep = !auth.staff || /^\/dashboard\/(payments|disputes|subscriptions)\//.test(url.pathname);
     return route.kind !== 'open' && keep && route.method === 'POST' ? idempotent(route, url.pathname, r) : route.run(r);
   }
 
@@ -512,7 +576,40 @@ export function createApp(config: Config, db: Db, registry: Registry) {
     });
     res.end(body);
   };
-  return { handler, service };
+
+  /** Work that nobody asks for by a request: sending webhooks and charging subscriptions. Returns how to stop it. */
+  function start(): () => Promise<void> {
+    const loops = [
+      loop(5_000, async () => { while (await webhooks.run()); }),
+      loop(20_000, () => subscriptions.run()),
+    ];
+    service.wake = loops[0]!.soon;
+    return async () => {
+      service.wake = () => {};
+      await Promise.all(loops.map((l) => l.stop()));
+    };
+  }
+  return { handler, service, subscriptions, webhooks, start };
+}
+
+/** Run something every `ms`, never twice at a time. `soon`: also shortly from now. */
+function loop(ms: number, work: () => Promise<unknown>) {
+  let running: Promise<unknown> | undefined;
+  let again = false;
+  let early: NodeJS.Timeout | undefined;
+  const run = () => {
+    if (running) return void (again = true);
+    running = work()
+      .catch((e) => console.error('background work:', e.message))
+      .finally(() => {
+        running = undefined;
+        if (again) (again = false), soon();
+      });
+  };
+  // A moment later, so that the transaction that asked for it is through.
+  const soon = () => (early ??= setTimeout(() => ((early = undefined), run()), 100));
+  const timer = setInterval(run, ms);
+  return { soon, stop: async () => (clearInterval(timer), clearTimeout(early), (again = false), void (await running)) };
 }
 
 function errorResult(e: unknown): Result {
@@ -598,8 +695,28 @@ function createParams(b: Record<string, any>, registry: Registry, mode: Mode): C
     }),
     metadata,
     routing_data: optional(b.routing_data, parseRoutingData),
+    recurring: optional(b.recurring, (v) => oneOf(v, 'recurring', ['first', 'repeat'] as const)),
     max_installments: optional(b.max_installments, (v) => int(v, 'max_installments', 1, 48)),
     return_url: optional(b.return_url, (v) => webUrl(v, 'return_url')),
+  };
+}
+
+function subscriptionParams(b: Record<string, any>, registry: Registry, mode: Mode): SubscriptionParams {
+  for (const k of ['capture_method', 'max_installments', 'recurring', 'routing_data']) if (b[k] !== undefined) throw invalid(`${k} does not work with subscriptions`, k);
+  const { amount, currency, channels, description, country, customer, metadata, return_url } = createParams(b, registry, mode);
+  const start = b.channel === undefined && b.payment_method === undefined ? null : confirmParams(b);
+  if (start) {
+    const ch = registry.get(start.channel, mode);
+    if (!ch?.recurring) throw invalid(`Channel "${start.channel}" ${ch ? 'cannot take recurring payments' : `is not enabled in ${mode} mode`}`, 'channel');
+    if (channels && !channels.includes(start.channel)) throw invalid('channels does not include channel', 'channels');
+    if (typeof start.method.token !== 'string' || !start.method.token) throw invalid('payment_method.token must be the recurring_token of an earlier payment', 'payment_method');
+  }
+  const interval = oneOf(b.interval, 'interval', INTERVALS);
+  return {
+    amount, currency, channels, description, country, customer, metadata, return_url, interval,
+    interval_count: int(b.interval_count ?? 1, 'interval_count', 1, { day: 365, week: 52, month: 12, year: 1 }[interval]),
+    max_charges: optional(b.max_charges, (v) => int(v, 'max_charges', 2, 1000)),
+    start: start && { channel: start.channel, token: start.method.token as string },
   };
 }
 

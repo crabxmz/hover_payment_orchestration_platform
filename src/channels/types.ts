@@ -42,6 +42,11 @@ export interface PaymentInfo {
   customer: { email?: string; first_name?: string; last_name?: string; document?: string } | null;
   /** The most monthly parts to offer. Null: the merchant has not said. */
   maxInstallments?: number | null;
+  /**
+   * `first`: the customer is here and agrees to later charges; answer with a `recurringToken` for them.
+   * `repeat`: nobody is here. `method.token` is such a token; if the bank wants the customer, the payment fails.
+   */
+  recurring?: 'first' | 'repeat';
   /** Where the channel sends the customer back to after a redirect. */
   returnUrl: string;
 }
@@ -69,6 +74,8 @@ export interface ChannelPayment {
   /** Everything captured so far, also while `authorized` with more to come. */
   captured?: number;
   card?: CardInfo;
+  /** After a `first` payment: what to charge later ones with. The channel keeps the card, this only points to it. */
+  recurringToken?: string;
   nextAction?: NextAction;
   error?: { code: string; message: string };
   /** Follow-up events the channel reported in the same breath. Only the simulator uses this. */
@@ -129,6 +136,10 @@ export interface Channel {
   release?(input: { reference: string; key: string; captured: number }): Promise<ChannelPayment>;
   /** Which monthly plans this card can have. Empty if none. */
   installmentPlans?(input: { payment: PaymentInfo; method: PaymentMethod }): Promise<InstallmentPlan[]>;
+  /** True if `create` understands `recurring`. */
+  recurring?: true;
+  /** Make a `recurringToken` useless, because it is no longer needed. */
+  forget?(token: string): Promise<void>;
   /** True if the customer can type the card on our checkout, in fields that belong to the channel. Needs a plugin of its own. */
   cardForm?: true;
   void?(input: { reference: string; key: string }): Promise<ChannelPayment>;

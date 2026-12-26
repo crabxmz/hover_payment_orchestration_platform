@@ -71,9 +71,9 @@ export async function mount(box, ctx) {
   }
 
   async function other(panel) {
-    const { amount, currency, capture } = ctx.config;
+    const { amount, currency, capture, recurring } = ctx.config;
     // The intent is created on our server at confirm time; these values must match it.
-    const elements = stripe.elements({ mode: 'payment', amount, currency, ...(capture ? {} : { captureMethod: 'manual' }) });
+    const elements = stripe.elements({ mode: 'payment', amount, currency, ...(capture ? {} : { captureMethod: 'manual' }), ...(recurring ? { setupFutureUsage: 'off_session' } : {}) });
     const element = elements.create('payment');
     await new Promise((ready, fail) => {
       element.on('ready', ready);

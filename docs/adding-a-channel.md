@@ -45,6 +45,7 @@ Rules that keep money safe:
 5. **Verify webhook signatures on `raw`,** the exact bytes received, and throw if they do not match.
 6. Set `resendRefunds: false` and pass `retry: false` if the channel ignores idempotency keys on refunds.
 7. Convert amounts with `toDecimal` and `fromDecimal` if the channel uses decimals.
+8. For recurring payments, set `recurring: true` and handle `p.recurring`: after `first`, return a `recurringToken`; for `repeat`, charge that token and never ask the customer anything.
 
 ## 2. Register it
 

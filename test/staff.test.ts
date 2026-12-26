@@ -32,7 +32,7 @@ describe('staff', () => {
   after(() => s.stop());
   beforeEach(async () => {
     for (const t of ['sessions', 'staff', 'sign_in_tries', 'settings']) await s.db.run(`DELETE FROM ${t}`);
-    await s.db.run("DELETE FROM events WHERE type LIKE 'staff.%' OR type LIKE 'settlement.%' OR type IN ('routing.updated', 'channel.updated')");
+    await s.db.run("DELETE FROM events WHERE type LIKE 'staff.%' OR type LIKE 'settlement.%' OR type LIKE 'webhook.%' OR type IN ('routing.updated', 'channel.updated')");
   });
   /** Someone who has set a password, signed in. */
   async function person(email: string, role: string, live = false) {

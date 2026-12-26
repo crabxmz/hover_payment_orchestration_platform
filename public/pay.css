@@ -80,3 +80,5 @@ noscript { display: block; text-align: center; padding: 24px; }
 .no-summary header { display: none; }
 .no-summary section { padding-top: 2px; }
 .embedded #test { border-radius: 6px; }
+
+#agreement { margin: 16px 0; font-size: 14px; line-height: 1.5; }

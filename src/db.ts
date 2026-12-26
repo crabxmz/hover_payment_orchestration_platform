@@ -46,6 +46,9 @@ const SCHEMA = [
     max_installments BIGINT,
     installments BIGINT,
     card TEXT,
+    recurring TEXT,
+    recurring_token TEXT,
+    subscription_id TEXT,
     return_url TEXT,
     client_secret TEXT NOT NULL,
     next_action TEXT,
@@ -169,6 +172,71 @@ const SCHEMA = [
     PRIMARY KEY (settlement_id, number)
   )`,
   `CREATE INDEX IF NOT EXISTS settlement_lines_payment ON settlement_lines (payment_id)`,
+  // `events`: "*", or ",type,type,".  `due`: when to look at a subscription next. `token` is the channel's, never a card number.
+  `CREATE TABLE IF NOT EXISTS webhook_endpoints (
+    id TEXT PRIMARY KEY,
+    livemode BIGINT NOT NULL,
+    url TEXT NOT NULL,
+    description TEXT,
+    events TEXT NOT NULL,
+    secret TEXT NOT NULL,
+    old_secret TEXT,
+    old_until BIGINT,
+    active BIGINT NOT NULL,
+    created BIGINT NOT NULL,
+    updated BIGINT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS webhook_deliveries (
+    id TEXT PRIMARY KEY,
+    endpoint_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    livemode BIGINT NOT NULL,
+    status TEXT NOT NULL,
+    tries BIGINT NOT NULL,
+    next_try BIGINT NOT NULL,
+    http_status BIGINT,
+    error TEXT,
+    ms BIGINT,
+    created BIGINT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS webhook_deliveries_due ON webhook_deliveries (status, next_try)`,
+  `CREATE INDEX IF NOT EXISTS webhook_deliveries_endpoint ON webhook_deliveries (endpoint_id, id)`,
+  `CREATE TABLE IF NOT EXISTS subscriptions (
+    id TEXT PRIMARY KEY,
+    version BIGINT NOT NULL,
+    livemode BIGINT NOT NULL,
+    status TEXT NOT NULL,
+    amount BIGINT NOT NULL,
+    currency TEXT NOT NULL,
+    unit TEXT NOT NULL,
+    unit_count BIGINT NOT NULL,
+    max_charges BIGINT,
+    charges BIGINT NOT NULL,
+    anchor BIGINT,
+    period BIGINT NOT NULL,
+    next_charge BIGINT,
+    due BIGINT,
+    tries BIGINT NOT NULL,
+    attempt BIGINT NOT NULL,
+    open_payment TEXT,
+    latest_payment TEXT,
+    channels TEXT,
+    channel TEXT,
+    token TEXT,
+    own_token BIGINT NOT NULL,
+    cancel_at_end BIGINT NOT NULL,
+    cancel_reason TEXT,
+    last_error TEXT,
+    description TEXT,
+    country TEXT,
+    customer TEXT,
+    metadata TEXT NOT NULL,
+    return_url TEXT,
+    created BIGINT NOT NULL,
+    updated BIGINT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS subscriptions_due ON subscriptions (due)`,
+  `CREATE INDEX IF NOT EXISTS subscriptions_open ON subscriptions (open_payment)`,
   `CREATE TABLE IF NOT EXISTS settings (
     id TEXT PRIMARY KEY,
     value TEXT NOT NULL,
@@ -214,6 +282,9 @@ const LATER = [
   ['payments', 'max_installments', 'BIGINT'],
   ['payments', 'installments', 'BIGINT'],
   ['payments', 'card'],
+  ['payments', 'recurring'],
+  ['payments', 'recurring_token'],
+  ['payments', 'subscription_id'],
   ['events', 'actor'],
   ['events', 'payment_id'],
   ['staff', 'money', 'BIGINT NOT NULL DEFAULT 0'],
@@ -228,6 +299,7 @@ export async function openDb(url: string): Promise<Db> {
     if (!has) await db.run(`ALTER TABLE ${table} ADD COLUMN ${db.kind === 'postgres' ? 'IF NOT EXISTS ' : ''}${column} ${type}`);
   }
   await db.run('CREATE INDEX IF NOT EXISTS events_payment ON events (payment_id)');
+  await db.run('CREATE INDEX IF NOT EXISTS payments_subscription ON payments (subscription_id)');
   return db;
 }
 

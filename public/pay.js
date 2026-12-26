@@ -190,6 +190,8 @@ async function start() {
   $('amount').textContent = money(p.amount, p.currency);
   $('description').textContent = p.description ?? '';
   $('test').hidden = p.livemode;
+  $('agreement').textContent = terms(view);
+  $('agreement').hidden = !view.agreement;
 
   // Back from a redirect, or reloaded while the bank was deciding.
   if (p.status === 'processing' || p.status === 'requires_action') p = await api('/sync', {}).catch(() => p);
@@ -207,6 +209,14 @@ async function start() {
   draw(p === view.payment ? view : await api(''));
   if (p.last_error) showError(p.last_error.message);
   tell('ready', { payment: p.id });
+}
+
+/** What the customer agrees to by paying, when more charges will follow. */
+function terms({ agreement: a, payment: p, merchant }) {
+  if (!a) return '';
+  if (!a.interval) return `By paying, you allow ${merchant} to charge the same card or account again later, as agreed with them.`;
+  const every = a.interval_count === 1 ? `every ${a.interval}` : `every ${a.interval_count} ${a.interval}s`;
+  return `${money(p.amount, p.currency)} ${every}, ${a.max_charges ? `${a.max_charges} payments in all` : 'until you cancel'}. By paying, you allow ${merchant} to charge the same card or account each time.`;
 }
 
 let offered = '';

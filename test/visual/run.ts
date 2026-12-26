@@ -1,5 +1,6 @@
 /// <reference lib="dom" />
 /// <reference lib="dom.iterable" />
+import { createServer } from 'node:http';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import pixelmatch from 'pixelmatch';
 import { chromium, type Page } from 'playwright-core';
@@ -115,7 +116,7 @@ const join = async (page: Page, link: string) => {
   await page.getByText('Set password and sign in').click();
   await page.locator('h1', { hasText: 'Overview' }).waitFor();
 };
-const PAGES = ['Overview', 'Payments', 'Chargebacks', 'Settlements', 'Routing', 'Channels', 'Policy updates', 'Activity', 'Staff'];
+const PAGES = ['Overview', 'Payments', 'Subscriptions', 'Chargebacks', 'Settlements', 'Routing', 'Channels', 'Webhooks', 'Policy updates', 'Activity', 'Staff'];
 const to = async (page: Page, name: string) => {
   const menu = page.locator('.menu');
   if (await menu.isVisible()) await menu.click();
@@ -231,6 +232,50 @@ try {
   await page.getByRole('button', { name: 'Add a person' }).click();
   await look(page, 'add-person');
 
+  await page.getByRole('button', { name: 'Cancel' }).click();
+
+  // -------------------------------------------------------------- subscriptions and webhooks
+  await to(page, 'Subscriptions');
+  await page.getByText('Garden care').click();
+  await page.getByText('The card was reported stolen').waitFor();
+  await look(page, 'subscription-unpaid');
+  await to(page, 'Subscriptions');
+  await page.getByText('Flower box').click();
+  await page.getByRole('button', { name: 'Cancel subscription' }).click();
+  await look(page, 'cancel-subscription');
+  await page.locator('dialog').getByRole('button', { name: 'Cancel subscription' }).click();
+  await page.getByText('Ends', { exact: true }).waitFor();
+  say(true, 'subscription: canceled for the end of the period');
+
+  const got: string[] = [];
+  const server = createServer(async (req, res) => {
+    let body = '';
+    for await (const c of req) body += c;
+    got.push(JSON.parse(body).type);
+    res.end();
+  }).listen(4010, 'localhost');
+  await to(page, 'Webhooks');
+  await page.getByRole('button', { name: 'Add a webhook' }).click();
+  await page.getByLabel('Web address on your server').fill('http://localhost:4010/hooks');
+  await page.getByLabel('Only these').check();
+  await page.locator('dialog').getByRole('button', { name: 'Add webhook' }).click();
+  await page.getByText('Choose at least one event').waitFor();
+  await page.locator('fieldset', { hasText: 'Refunds' }).getByLabel('Succeeded').check();
+  await look(page, 'add-webhook');
+  await page.locator('dialog').getByRole('button', { name: 'Add webhook' }).click();
+  await page.getByText('Your signing secret').waitFor();
+  say(/^whsec_/.test(await page.getByRole('textbox', { name: 'Signing secret' }).inputValue()), 'webhook: the secret is shown once');
+  await page.getByRole('button', { name: 'Close' }).click();
+  await page.getByRole('button', { name: 'Send a test' }).click();
+  await page.getByText('Test message').waitFor();
+  await page.locator('td').getByText('Delivered', { exact: true }).waitFor();
+  say(got.join() === 'webhook.test', `webhook: a test arrives (${got})`);
+  server.close();
+  await to(page, 'Webhooks');
+  await page.getByText('Order system').click();
+  await page.getByText('It answered 503').waitFor();
+  await look(page, 'webhook');
+
   // -------------------------------------------------------------- without permission, and on a phone
   const viewer = await open();
   await join(viewer, shop.viewer);
@@ -282,6 +327,17 @@ try {
   say(done.card.network === 'visa' && done.installments === 6 && done.card.last4 === '1001', `checkout: brand and installments arrive (${JSON.stringify(done.card)}, ${done.installments})`);
   say(!asked.replace(/\s/g, '').includes('4000002500001001'), 'checkout: the card number never left the browser');
   await look(buyer, 'checkout-paid');
+
+  const sub = (await shop.post('/v1/subscriptions', { amount: 1_900, currency: 'EUR', interval: 'month', description: 'Flower box' })).body;
+  const joiner = await open(900, 900);
+  await joiner.goto(here(sub.checkout_url));
+  await joiner.getByLabel('Card number', { exact: true }).last().waitFor();
+  await type(joiner, '4242424242424242');
+  await look(joiner, 'checkout-subscription');
+  await joiner.getByRole('button', { name: /^Pay/ }).click();
+  await joiner.getByText('Payment complete').waitFor();
+  const running = (await shop.get(`/v1/subscriptions/${sub.id}`)).body;
+  say(running.status === 'active' && running.charges === 1, `checkout: the subscription runs (${running.status})`);
 
   const small = await open(390, 844);
   await small.goto(here((await pay({ max_installments: 12 })).checkout_url));

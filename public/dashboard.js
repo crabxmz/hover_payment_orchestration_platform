@@ -137,9 +137,9 @@ function routeInput(route) {
   return box;
 }
 
-function openDialog(title, content, { done, submit, remove, keepOpen }) {
+function openDialog(title, content, { done, submit, remove, keepOpen, back = 'Cancel' }) {
   const error = h('p', { class: 'bad', role: 'alert', hidden: true });
-  const form = h('form', { novalidate: true, onsubmit: async (e) => {
+  const form = h('form', { novalidate: true, oninput: () => (error.hidden = true), onsubmit: async (e) => {
     e.preventDefault();
     if (document.activeElement?.tagName === 'INPUT') document.activeElement.blur(); // takes over a value still being typed
     if (form.querySelector(':invalid')) return form.reportValidity();
@@ -156,7 +156,7 @@ function openDialog(title, content, { done, submit, remove, keepOpen }) {
     }
   } }, h('h2', {}, title), content, error, h('footer', {},
     remove && h('button', { type: 'button', class: 'text', onclick: () => (d.close(), remove()) }, 'Delete rule'),
-    h('button', { type: 'button', class: 'btn plain', onclick: () => d.close() }, keepOpen ? 'Close' : 'Cancel'),
+    h('button', { type: 'button', class: 'btn plain', onclick: () => d.close() }, keepOpen ? 'Close' : back),
     h('button', { class: 'btn' }, 'Done')));
   const d = h('dialog', { 'aria-label': title, onclose: () => d.remove() }, form);
   document.body.append(d);
@@ -551,8 +551,8 @@ const logo = () => {
 };
 const leave = (question) => !dirty() || confirm(question);
 const PAGES = [
-  ['', [['overview', 'Overview'], ['payments', 'Payments'], ['chargebacks', 'Chargebacks'], ['settlements', 'Settlements']]],
-  ['Set up', [['routing', 'Routing'], ['channels', 'Channels']]],
+  ['', [['overview', 'Overview'], ['payments', 'Payments'], ['subscriptions', 'Subscriptions'], ['chargebacks', 'Chargebacks'], ['settlements', 'Settlements']]],
+  ['Set up', [['routing', 'Routing'], ['channels', 'Channels'], ['webhooks', 'Webhooks']]],
   ['Keep up', [['policies', 'Policy updates'], ['activity', 'Activity'], ['staff', 'Staff']]],
 ];
 const allowed = (id) => id !== 'staff' || me.staff.role === 'admin';
@@ -615,7 +615,7 @@ function account() {
 const ROLES = {
   viewer: ['Viewer', 'Sees everything here except staff, without customer names.'],
   editor: ['Editor', 'Also changes routing and channels, and imports settlement files.'],
-  admin: ['Admin', 'Also manages staff.'],
+  admin: ['Admin', 'Also manages staff and webhooks.'],
 };
 const when = (t) => new Date(t * 1000).toLocaleString('en', { dateStyle: 'medium', timeStyle: 'short' });
 
@@ -694,6 +694,8 @@ function describe(e) {
   if (e.type === 'channel.updated') return [`${channelName(d.id)}: ${d.active ? 'on' : 'off'}, ${d.currencies ? d.currencies.join(', ') : 'all currencies'}, ${d.countries ? d.countries.map((c) => regions.of(c)).join(', ') : 'all countries'}`];
   if (e.type === 'settlement.imported') return [`Imported ${d.name} from ${channelName(d.channel)}, ${d.lines} lines`];
   if (e.type === 'settlement.removed') return [`Removed ${d.name} from ${channelName(d.channel)}`];
+  const hook = { 'webhook.added': 'Added the webhook', 'webhook.updated': 'Changed the webhook', 'webhook.removed': 'Removed the webhook', 'webhook.secret_changed': 'Made a new signing secret for' }[e.type];
+  if (hook) return [`${hook} ${d.url}`];
   if (e.type === 'staff.invited') return [`Invited ${d.name}: ${access(d)}`];
   if (e.type === 'staff.link_created') return [`Created a new sign-in link for ${d.name}`];
   if (e.type === 'staff.password_set') return ['Chose a new password'];
@@ -720,7 +722,7 @@ async function drawActivity() {
   await add();
   if (page !== 'activity') return;
   app.replaceChildren(header(), h('main', { class: 'in' },
-    h('div', { class: 'head' }, h('div', {}, h('h1', {}, 'Activity'), h('p', {}, `Who changed routing and channels in ${mode} mode, and who changed staff access.`))),
+    h('div', { class: 'head' }, h('div', {}, h('h1', {}, 'Activity'), h('p', {}, `Who changed routing, channels and webhooks in ${mode} mode, and who changed staff access.`))),
     rows.children.length ? [h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, ['When', 'Who', 'What'].map((t) => h('th', {}, t)))), rows)), h('p', { class: 'more' }, more)] : h('p', { class: 'soft' }, 'Nothing has been changed yet.')), saveNote());
 }
 

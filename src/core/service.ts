@@ -4,6 +4,7 @@ import type { Registry } from '../channels/index.ts';
 import type { CardInfo, Channel, ChannelEvent, ChannelPayment, ChannelRefund, DisputeStatus, Evidence, InstallmentPlan, Mode, PaymentInfo, PaymentMethod, RefundInput } from '../channels/types.ts';
 import type { Db, Row, Stmt } from '../db.ts';
 import type { Actor } from './staff.ts';
+import { deliveries } from './webhooks.ts';
 import { DEFAULT_RULES, describeChanges, isHardDecline, plan, type Facts, type Plan, type Ruleset, type Tally } from './routing.ts';
 import { FIELDS, NO_LIMITS, parseChannelSettings, type ChannelSettings, type RoutingData } from './fields.ts';
 import { ApiError, ChannelError, invalid, toApiError } from '../errors.ts';
@@ -50,6 +51,9 @@ export interface CreateParams {
   metadata: Record<string, string>;
   routing_data?: RoutingData | null;
   max_installments?: number | null;
+  /** `first`: ask the customer to agree to later charges. `repeat`: such a later charge, without the customer. */
+  recurring?: 'first' | 'repeat' | null;
+  subscription_id?: string | null;
   return_url: string | null;
 }
 
@@ -117,6 +121,8 @@ export class Service {
       max_installments: p.max_installments ?? null,
       installments: p.installments ?? null,
       card: parse(p.card ?? null),
+      recurring: p.recurring ?? null,
+      subscription: p.subscription_id ?? null,
       channel: p.channel,
       processor: p.processor,
       reference: p.reference,
@@ -130,14 +136,15 @@ export class Service {
       next_action: parse(p.next_action),
       last_error: parse(p.last_error),
       created: p.created,
-      ...(secret ? { client_secret: p.client_secret, checkout_url: `${this.baseUrl}/pay/${p.id}#${p.client_secret}` } : {}),
+      // Only for the API key, never in events, webhooks, the checkout or the dashboard.
+      ...(secret ? { recurring_token: p.recurring_token ?? null, client_secret: p.client_secret, checkout_url: `${this.baseUrl}/pay/${p.id}#${p.client_secret}` } : {}),
     };
   }
 
   /** `limits` only where installments matter. */
   info(p: Row, own?: ChannelSettings): PaymentInfo {
     return {
-      maxInstallments: p.max_installments ?? own?.installments ?? null,
+      maxInstallments: p.recurring ? 1 : (p.max_installments ?? own?.installments ?? null), // the customer already agrees to further charges
       id: p.id,
       amount: p.amount,
       currency: p.currency,
@@ -145,6 +152,7 @@ export class Service {
       description: p.description ?? p.id,
       country: p.country,
       customer: parse(p.customer),
+      ...(p.recurring ? { recurring: 'first' as const } : {}), // whoever sees the checkout is the customer
       returnUrl: `${this.baseUrl}/pay/${p.id}`,
     };
   }
@@ -163,6 +171,7 @@ export class Service {
   unfit(p: Row, channelId: string, limits: Limits): { message: string; param: string } | null {
     const mode: Mode = p.livemode ? 'live' : 'test';
     const ch = this.registry.get(channelId, mode)!;
+    if (p.recurring && !ch.recurring) return { message: 'cannot take recurring payments', param: 'recurring' };
     // A wallet can do what its acquirer can.
     for (const id of new Set([channelId, ch.processor ?? channelId])) {
       const def = this.registry.definition(id)!;
@@ -195,9 +204,17 @@ export class Service {
     return rest;
   }
 
-  #event(type: string, livemode: number, object: any, by: Actor | null = null): Stmt {
+  /** Called after an event was written, so that webhooks go out at once. */
+  wake = () => {};
+  /** Called when a payment of a subscription changed. */
+  onSubscriptionPayment?: (p: Row) => Promise<void>;
+
+  /** Write down what happened, and queue it for the merchant's webhooks in the same transaction. */
+  event(type: string, livemode: number, object: any, by: Actor | null = null): Stmt[] {
     const paymentId = type.startsWith('payment.') ? object.id : (object?.payment ?? null);
-    return { sql: 'INSERT INTO events (id, livemode, type, data, actor, payment_id, created) VALUES (?, ?, ?, ?, ?, ?, ?)', params: [id('evt'), livemode, type, JSON.stringify(object), json(by), paymentId, now()] };
+    const eventId = id('evt');
+    this.wake();
+    return [{ sql: 'INSERT INTO events (id, livemode, type, data, actor, payment_id, created) VALUES (?, ?, ?, ?, ?, ?, ?)', params: [eventId, livemode, type, JSON.stringify(object), json(by), paymentId, now()] }, ...deliveries(eventId, type, livemode)];
   }
 
   /** Talk to a channel about a payment and write down how long it took and how it ended. */
@@ -240,7 +257,7 @@ export class Service {
       const failed = await this.db.batch([
         { sql: `UPDATE payments SET ${cols.map((c) => `${c} = ?`).join(', ')} WHERE id = ? AND version = ?`, params: [...cols.map((c) => set[c]), p.id, p.version], expect: 1 },
         ...(change.also?.(next) ?? []),
-        ...(change.event ? [this.#event(change.event, p.livemode, this.#snapshot(next), change.by)] : []),
+        ...(change.event ? [...this.event(change.event, p.livemode, this.#snapshot(next), change.by)] : []),
       ]);
       if (failed === -1) return next;
       await new Promise((r) => setTimeout(r, Math.random() * 10));
@@ -274,6 +291,9 @@ export class Service {
       max_installments: c.max_installments ?? null,
       installments: null,
       card: null,
+      recurring: c.recurring ?? null,
+      recurring_token: null,
+      subscription_id: c.subscription_id ?? null,
       return_url: c.return_url,
       client_secret: randomBytes(24).toString('base64url'),
       next_action: null,
@@ -283,19 +303,25 @@ export class Service {
     };
   }
 
-  async createPayment(mode: Mode, c: CreateParams): Promise<Row> {
+  async createPayment(mode: Mode, c: CreateParams): Promise<Row>;
+  /** Null if one of the `also` statements did not get what it expected. */
+  async createPayment(mode: Mode, c: CreateParams, also: (p: Row) => Stmt[]): Promise<Row | null>;
+  async createPayment(mode: Mode, c: CreateParams, also?: (p: Row) => Stmt[]): Promise<Row | null> {
     const p = this.draft(mode, c);
-    await this.db.batch([insert('payments', p), this.#event('payment.created', p.livemode, this.#snapshot(p))]);
-    return p;
+    const failed = await this.db.batch([...(also?.(p) ?? []), insert('payments', p), ...this.event('payment.created', p.livemode, this.#snapshot(p))]);
+    return failed === -1 ? p : null;
   }
 
-  async confirm(paymentId: string, channelId: string, method: PaymentMethod, rule: string | null = null): Promise<Row> {
+  /** `customer`: the customer is at the checkout right now. Decides whether a `repeat` payment may ask them to confirm. */
+  async confirm(paymentId: string, channelId: string, method: PaymentMethod, rule: string | null = null, customer = false): Promise<Row> {
     let [p] = await this.db.all('SELECT * FROM payments WHERE id = ?', [paymentId]);
     const ch = await this.channelFor(p!, channelId);
     assertConfirmable(p!);
     if (method.token === '' && this.registry.definition(channelId)!.flow !== 'redirect') throw invalid(`Channel "${channelId}" needs a payment_method`, 'payment_method');
     const own = (await this.limits(p!.livemode ? 'live' : 'test'))[channelId];
+    const repeat = p!.recurring === 'repeat' && !customer;
     const parts = method.installments ?? 1;
+    if (p!.recurring && parts > 1) throw invalid('A recurring payment cannot also be paid in installments', 'payment_method.installments');
     if (parts > 1) {
       if (!ch.installmentPlans && !ch.cardForm) throw invalid(`Channel "${channelId}" cannot take installments`, 'payment_method.installments');
       const most = this.info(p!, own).maxInstallments ?? 1;
@@ -322,7 +348,13 @@ export class Service {
 
     let result: ChannelPayment;
     try {
-      result = await this.#timed(p!, channelId, 'pay', () => ch.create({ ...this.info(p!, own), attempt: attemptKey(p!), method }));
+      result = await this.#timed(p!, channelId, 'pay', () => ch.create({ ...this.info(p!, own), ...(repeat ? { recurring: 'repeat' as const } : {}), attempt: attemptKey(p!), method }));
+      if (repeat && result.status === 'requires_action') {
+        // Nobody is here to answer the bank. Close it, and let the merchant ask the customer to pay at the checkout.
+        const open = result.reference;
+        await ch.void?.({ reference: open, key: `${attemptKey(p!)}:absent` }).catch(() => {});
+        result = { reference: open, card: result.card, status: 'failed', error: { code: 'authentication_required', message: 'The bank wants the customer to confirm this payment' } };
+      }
     } catch (e) {
       if (!(e instanceof ChannelError)) throw e; // unknown bug: stay in `processing`, sync decides
       // Without a reply we have no page to send the customer to, so nobody can pay on it: that is a plain failure.
@@ -353,14 +385,14 @@ export class Service {
       const write = old === null
         ? { sql: 'INSERT INTO settings (id, value, updated) VALUES (?, ?, ?) ON CONFLICT DO NOTHING', params: [key, value, now()], expect: 1 }
         : { sql: 'UPDATE settings SET value = ?, updated = ? WHERE id = ? AND value = ?', params: [value, now(), key, old], expect: 1 };
-      if ((await this.db.batch([write, this.#event(event, Number(live), next.event, by)])) === -1) return next.value;
+      if ((await this.db.batch([write, ...this.event(event, Number(live), next.event, by)])) === -1) return next.value;
     }
     throw new ApiError(409, 'conflict', 'These settings are being changed by someone else; try again');
   }
 
   /** Put something a person did into the log. */
   async note(type: string, mode: Mode, data: object, by: Actor) {
-    await this.db.batch([this.#event(type, Number(mode === 'live'), data, by)]);
+    await this.db.batch([...this.event(type, Number(mode === 'live'), data, by)]);
   }
 
   async rules(mode: Mode): Promise<Ruleset> {
@@ -381,7 +413,7 @@ export class Service {
   /** Changes that people made, newest first. Accounts are shared by both modes, so their changes show in both. */
   async activity(mode: Mode, before?: string) {
     const rows = await this.db.all(
-      `SELECT * FROM events WHERE (type LIKE 'staff.%' OR (livemode = ? AND type IN ('routing.updated', 'channel.updated', 'settlement.imported', 'settlement.removed'))) ${before ? 'AND id < ?' : ''} ORDER BY id DESC LIMIT 51`,
+      `SELECT * FROM events WHERE (type LIKE 'staff.%' OR (livemode = ? AND type IN ('routing.updated', 'channel.updated', 'settlement.imported', 'settlement.removed', 'webhook.added', 'webhook.updated', 'webhook.removed', 'webhook.secret_changed'))) ${before ? 'AND id < ?' : ''} ORDER BY id DESC LIMIT 51`,
       [mode === 'live', ...(before ? [before] : [])],
     );
     return { object: 'list', data: rows.slice(0, 50).map((r) => this.view('events', r)), has_more: rows.length > 50 };
@@ -471,9 +503,10 @@ export class Service {
    * that another channel may see differently. After an unknown outcome it stops, because a second
    * try could charge the customer twice.
    */
-  async confirmBest(paymentId: string, methods: Record<string, PaymentMethod>, opts: { first?: string; method?: string; cardsOnly?: boolean; afterDecline?: boolean } = {}): Promise<Row> {
+  async confirmBest(paymentId: string, methods: Record<string, PaymentMethod>, opts: { first?: string; method?: string; cardsOnly?: boolean; afterDecline?: boolean; customer?: boolean } = {}): Promise<Row> {
     const [p] = await this.db.all('SELECT * FROM payments WHERE id = ?', [paymentId]);
     assertConfirmable(p!);
+    if (p!.recurring === 'repeat' && !opts.customer) throw invalid('The token works only at the channel that returned it. Name that channel', 'channel');
     const { rule, options, max_attempts } = await this.route(p!, { method: opts.method });
     const usable = (id: string) => {
       const def = this.registry.definition(id)!;
@@ -487,7 +520,7 @@ export class Service {
 
     for (const [i, channel] of order.slice(0, max_attempts).entries()) {
       try {
-        return await this.confirm(paymentId, channel, methods[channel] ?? { token: '' }, rule);
+        return await this.confirm(paymentId, channel, methods[channel] ?? { token: '' }, rule, opts.customer);
       } catch (e) {
         const last = i === Math.min(order.length, max_attempts) - 1;
         if (last || !(e instanceof ApiError) || !this.#worthAnother(e, opts.afterDecline ?? true)) throw e;
@@ -569,6 +602,7 @@ export class Service {
           const named = { card_network: facts.network, card_funding: facts.funding, card_category: facts.category, issuer_country: facts.issuer_country };
           set.routing_data = JSON.stringify({ ...JSON.parse(JSON.stringify(named)), ...parse(p.routing_data) });
         }
+        if (s.recurringToken && p.recurring && (status === 'succeeded' || status === 'authorized')) set.recurring_token = s.recurringToken;
         if (status !== p.status) {
           set.status = status;
           event = `payment.${status === 'requires_payment_method' ? 'failed' : status}`;
@@ -592,6 +626,8 @@ export class Service {
       return Object.keys(set).length ? { set, event, by, also: () => ended } : null;
     });
     for (const e of s.events ?? []) await this.handleEvent(row.processor, row.livemode ? 'live' : 'test', e);
+    // The payment is settled either way. If this fails, the subscription catches up on its next run.
+    if (row.subscription_id) await this.onSubscriptionPayment?.(row).catch((e) => console.error(`subscription ${row.subscription_id}: ${e.message}`));
     return row;
   }
 
@@ -672,6 +708,16 @@ export class Service {
     return p;
   }
 
+  /** Tell the channel that a token is no longer needed. Best effort: a token we have erased cannot be used by us anyway. */
+  async forget(mode: Mode, channelId: string, token: string): Promise<void> {
+    await this.registry.get(channelId, mode)?.forget?.(token).catch((e) => console.error(`forget token at ${channelId}: ${e.message}`));
+  }
+  async forgetToken(p: Row): Promise<Row> {
+    if (!p.recurring_token) throw new ApiError(404, 'not_found', 'This payment has no recurring token');
+    await this.forget(p.livemode ? 'live' : 'test', p.channel, p.recurring_token);
+    return this.#mutate(p.id, () => ({ set: { recurring_token: null } }));
+  }
+
   // ---------------------------------------------------------------- refunds
 
   async refund(p: Row, amount: number | undefined, reason: RefundInput['reason'], by: Actor | null = null): Promise<Row> {
@@ -685,7 +731,7 @@ export class Service {
       if (value <= 0 || value > left) throw new ApiError(400, 'amount_too_large', `Only ${left} of this payment can still be refunded`, { param: 'amount' });
       const t = now();
       refund = { id: id('re'), payment_id: p.id, livemode: p.livemode, amount: value, currency: p.currency, status: 'pending', reason, processor: p.processor, reference: null, last_error: null, created: t, updated: t };
-      return { set: { amount_refunded: p.amount_refunded + value }, also: () => [insert('refunds', refund), this.#event('refund.created', p.livemode, refundView(refund), by)] };
+      return { set: { amount_refunded: p.amount_refunded + value }, also: () => [insert('refunds', refund), ...this.event('refund.created', p.livemode, refundView(refund), by)] };
     });
     return this.#sendRefund(refund!, p.reference);
   }
@@ -715,7 +761,7 @@ export class Service {
       const stmts: Stmt[] = [
         { sql: 'UPDATE refunds SET reference = ?, status = ?, last_error = ?, updated = ? WHERE id = ? AND status = ?', params: [next.reference, next.status, next.last_error, next.updated, next.id, r!.status], expect: 1 },
       ];
-      if (moves) stmts.push(this.#event(`refund.${next.status}`, next.livemode, refundView(next)));
+      if (moves) stmts.push(...this.event(`refund.${next.status}`, next.livemode, refundView(next)));
       // A failed refund gives its reservation back. Plain arithmetic, so it needs no version check, only a new version.
       if (moves && next.status === 'failed')
         stmts.push({ sql: 'UPDATE payments SET amount_refunded = amount_refunded - ?, version = version + 1, updated = ? WHERE id = ?', params: [next.amount, next.updated, next.payment_id], expect: 1 });
@@ -753,7 +799,7 @@ export class Service {
     }
     // What was sent, by whom and when. The files stay with the channel.
     const sent = { ...disputeView(d), evidence: { text: evidence.text ?? null, files: evidence.files.map((f) => ({ name: f.name, category: f.category })) } };
-    await this.db.batch([this.#event(evidence.submit ? 'dispute.evidence_submitted' : 'dispute.evidence_saved', d.livemode, sent, by)]);
+    await this.db.batch([...this.event(evidence.submit ? 'dispute.evidence_submitted' : 'dispute.evidence_saved', d.livemode, sent, by)]);
     return evidence.submit ? this.#settleDispute(d, 'under_review') : d;
   }
 
@@ -765,7 +811,7 @@ export class Service {
     } catch (e) {
       throw e instanceof ChannelError ? toApiError(e) : e;
     }
-    await this.db.batch([this.#event('dispute.accepted', d.livemode, disputeView(d), by)]);
+    await this.db.batch([...this.event('dispute.accepted', d.livemode, disputeView(d), by)]);
     return this.#settleDispute(d, 'lost');
   }
 
@@ -782,7 +828,7 @@ export class Service {
     const type = status === 'won' || status === 'lost' ? 'dispute.closed' : 'dispute.updated';
     const failed = await this.db.batch([
       { sql: 'UPDATE disputes SET status = ?, amount = ?, evidence_due_by = ?, updated = ? WHERE id = ? AND status = ?', params: [status, next.amount, next.evidence_due_by, next.updated, d.id, d.status], expect: 1 },
-      this.#event(type, d.livemode, disputeView(next)),
+      ...this.event(type, d.livemode, disputeView(next)),
     ]);
     if (failed === -1) return next;
     const [fresh] = await this.db.all('SELECT * FROM disputes WHERE id = ?', [d.id]);
@@ -824,7 +870,7 @@ export class Service {
       const failed = await this.db.batch([
         { ...insert('refunds', r, 'ON CONFLICT DO NOTHING'), expect: 1 },
         { sql: 'UPDATE payments SET amount_refunded = amount_refunded + ?, version = version + 1, updated = ? WHERE id = ?', params: [r.amount, t, p.id] },
-        this.#event('refund.created', p.livemode, refundView(r)),
+        ...this.event('refund.created', p.livemode, refundView(r)),
       ]);
       if (failed !== -1) await this.handleEvent(processor, mode, e); // a parallel delivery recorded it first
       return;
@@ -836,7 +882,7 @@ export class Service {
     if (!p) return;
     const t = now();
     const d: Row = { id: id('dp'), payment_id: p.id, livemode: p.livemode, amount: e.amount, currency: e.currency, status: e.status, reason: e.reason ?? null, processor, reference: e.reference, evidence_due_by: e.evidenceDueBy ?? null, created: t, updated: t };
-    const failed = await this.db.batch([{ ...insert('disputes', d, 'ON CONFLICT DO NOTHING'), expect: 1 }, this.#event('dispute.created', p.livemode, disputeView(d))]);
+    const failed = await this.db.batch([{ ...insert('disputes', d, 'ON CONFLICT DO NOTHING'), expect: 1 }, ...this.event('dispute.created', p.livemode, disputeView(d))]);
     if (failed !== -1) await this.handleEvent(processor, mode, e);
   }
 }

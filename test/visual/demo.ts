@@ -70,6 +70,20 @@ export async function demo() {
   }
   await db.run("DELETE FROM events WHERE type = 'routing.updated'");
 
+  // Subscriptions: one that runs, one whose card was stolen, one that has not started. And the shop's own server.
+  const hook = await ask('/v1/webhook_endpoints', { url: 'https://orders.example.com/hover', description: 'Order system', events: ['payment.succeeded', 'refund.succeeded', 'dispute.created', 'subscription.renewed', 'subscription.payment_failed'] });
+  await ask('/v1/webhook_endpoints', { url: 'https://books.example.com/in' });
+  const subscribe = async (body: object, token: string) => {
+    const sub = await ask('/v1/subscriptions', { currency: 'EUR', country: 'FR', interval: 'week', ...body });
+    await ask(`/v1/payments/${sub.latest_payment}/confirm`, { channel: 'simulator', payment_method: { token } });
+  };
+  await at(23, () => subscribe({ amount: 1_900, description: 'Flower box' }, 'sim_success.visa.credit.FR.1001'));
+  await at(8, () => subscribe({ amount: 2_900, description: 'Garden care' }, 'sim_later_stolen.visa.credit.DE.4242'));
+  for (const d of [16, 9, 2, 1]) await at(d, () => s.subscriptions.run());
+  await ask('/v1/subscriptions', { amount: 24_000, currency: 'EUR', interval: 'year', description: 'Winter storage for olive trees' });
+  await db.run("UPDATE webhook_deliveries SET status = 'delivered', tries = 1, http_status = 200, ms = 142, created = ?", [Math.floor(Date.now() / 1000)]);
+  await db.run("UPDATE webhook_deliveries SET status = 'pending', tries = 2, http_status = 503, error = 'It answered 503', next_try = ? WHERE id = (SELECT MAX(id) FROM webhook_deliveries WHERE endpoint_id = ?)", [Math.floor(Date.now() / 1000) + 300, hook.id]);
+
   // Times a real channel would have.
   const calls = await db.all('SELECT id, channel, operation FROM channel_calls ORDER BY id');
   for (const [i, c] of calls.entries()) await db.run('UPDATE channel_calls SET ms = ? WHERE id = ?', [(c.channel === 'mollie' ? 2100 : c.operation === 'pay' ? 640 : 280) + ((i * 37) % 23) * 18, c.id]);
@@ -91,6 +105,7 @@ export async function demo() {
 }
 
 if (process.argv[1] === import.meta.filename) {
-  const { link } = await demo();
+  const { link, background } = await demo();
+  background();
   console.log(`A demo shop with made-up payments is running until you press Ctrl+C.\nOpen this link and choose any password:\n${link}`);
 }

@@ -7,7 +7,9 @@ One small payments API in front of many payment channels. Take a payment, refund
 - **Small:** Node 22 running TypeScript directly, no build step, no web framework, one dependency (`pg`)
 - **Frontend:** one checkout page, as a link or inside your own site with `<hover-checkout>`, and a [dashboard](#dashboard) to follow payments, answer chargebacks, check payouts and route by drag and drop
 - **Card forms** that send the number straight to the channel, with installments and a choice of brand on dual-branded cards
-- **Database:** 14 tables, on Postgres, or on SQLite for testing
+- **Recurring payments** and subscriptions with the token a channel returns; no card is stored
+- **Webhooks** to your own server: signed, retried, with a log
+- **Database:** 17 tables, on Postgres, or on SQLite for testing
 
 ## Start
 
@@ -76,10 +78,12 @@ In Docker, run `node src/staff-cli.ts` with the same arguments inside the contai
 
 - **Overview:** what needs you today, approval rate, payments saved by switching channel, and how fast each channel answers.
 - **Payments:** the full story of each one: every request to a channel and how long it took, every switch and why, captures, refunds, chargebacks and who did what. Refund, capture or release from here.
+- **Subscriptions:** what runs, what was not paid and why. Cancel now or when the paid period ends.
 - **Chargebacks:** the deadline, what helps with this reason, and your answer with documents. Every answer is logged.
 - **Settlements:** import a [settlement file](#settlement-files) and see what does not match.
 - **Routing:** drag rules into order and channels onto them, or use the arrow keys. Split traffic, switch a rule off, set fees and fallback. *Test a payment* shows where a payment would go under the rules on screen, before you save, and why each earlier rule let it pass.
 - **Channels:** switch a channel off for new payments, limit it to some currencies and billing countries, or allow installments. This counts everywhere, also when a request names the channel. Refunds and running payments are not affected.
+- **Webhooks:** [addresses on your server](#webhooks-to-your-server), a test button, and a log of every message.
 - **Policy updates:** [rule changes](#policy-updates) that touch your countries and channels.
 - **Activity:** who changed routing, channels, settlement files or staff access, when, and what changed. Changes made with the API key show as such.
 - **Staff:** add people, change their access, or switch an account off.
@@ -88,12 +92,12 @@ In Docker, run `node src/staff-cli.ts` with the same arguments inside the contai
 | --- | --- |
 | Viewer | Sees every page; can test a payment |
 | Editor | Also changes routing and channels |
-| Admin | Also manages staff |
+| Admin | Also manages staff and webhooks |
 
 Two permissions are separate from the role:
 
 - **Live mode.** Only an admin who has it can give it, or manage someone who has it.
-- **Moving money** (`--money`): refund, capture, release and answer chargebacks. Accounts made before this existed do not have it; an admin can switch it on under *Staff*.
+- **Moving money** (`--money`): refund, capture, release, cancel subscriptions and answer chargebacks. Accounts made before this existed do not have it; an admin can switch it on under *Staff*.
 
 Nobody can charge a customer from the dashboard; that takes the API key. It shows amounts, card brand and last four digits, never the customer's name, email or address.
 
@@ -212,6 +216,12 @@ Send your key as `Authorization: Bearer <key>`. As with Stripe, the key decides 
 | `POST /v1/refunds/:id/sync` | Settle a refund that is still `pending` |
 | `POST /v1/disputes/:id/evidence` | Answer a chargeback: `text`, `files` (PDF). Final once you send `submit: true` |
 | `POST /v1/disputes/:id/accept` | Give up a chargeback |
+| `POST /v1/subscriptions`, `GET`, `GET /:id`, `GET /:id/payments` | [Charges that repeat](#recurring-payments) |
+| `POST /v1/subscriptions/:id/cancel` | Stop now, or with `at_period_end: true` later |
+| `DELETE /v1/payments/:id/recurring_token` | Make a returned token useless |
+| `POST /v1/webhook_endpoints`, `GET`, `PUT /:id`, `DELETE /:id` | [Webhooks](#webhooks-to-your-server): `url`, `events`, `description`, `active` |
+| `POST /v1/webhook_endpoints/:id/{test,roll_secret}`, `GET /:id/deliveries` | Try it, change the secret, see what was sent |
+| `POST /v1/webhook_deliveries/:id/resend` | Send a message again |
 | `GET /v1/settlements`, `/:id`, `DELETE /:id` | Imported settlement files and what does not match |
 | `POST /v1/settlements` | Import one: `channel`, `name`, `content`, optional `mapping`. `dry_run: true` only reads it |
 | `GET /v1/policies` | [Policy updates](#policy-updates), those that touch you first |
@@ -219,7 +229,7 @@ Send your key as `Authorization: Bearer <key>`. As with Stripe, the key decides 
 | `GET /v1/channels` | What is switched on, what it can do, and its webhook URL |
 | `POST /v1/channels/:id/verify` | Check a channel against its sandbox |
 
-Fields for `POST /v1/payments`: `amount`, `currency`, `capture_method` (`automatic` for a sale, `manual` to authorize now and capture later), `max_installments` (at checkout), `channels` (limit the choice at checkout), `description`, `country`, `customer` (`email`, `first_name`, `last_name`, `document`), `metadata`, `routing_data`, `return_url`.
+Fields for `POST /v1/payments`: `amount`, `currency`, `capture_method` (`automatic` for a sale, `manual` to authorize now and capture later), `max_installments` (at checkout), `recurring` (`first` or `repeat`), `channels` (limit the choice at checkout), `description`, `country`, `customer` (`email`, `first_name`, `last_name`, `document`), `metadata`, `routing_data`, `return_url`.
 
 **Status:** `requires_payment_method`, `processing`, `requires_action`, `authorized`, `succeeded`, `canceled`. A decline answers HTTP 402 and puts the payment back to `requires_payment_method`, so the customer can try again. Refunds show in `amount_refunded`, which includes pending ones.
 
@@ -248,6 +258,60 @@ curl localhost:8080/v1/payments/$ID/capture -H "Authorization: Bearer $TEST_API_
 ```
 
 Repeat it for each delivery; the last one without `final`, or release the rest with `void`. Works with Stripe (for accounts that have multicapture), Checkout.com, Klarna and the simulator. Channels that allow one capture say so and leave the payment as it was. What has been captured can be refunded, in full or in part, while the rest is on hold.
+
+## Recurring payments
+
+**No card is saved here.** The channel keeps the card and returns a token after the first payment. Later charges use that token, which works only at that channel and with your keys. Works with Stripe and the simulator so far.
+
+**You decide when to charge.** Take the first payment with `"recurring": "first"`. The checkout tells the customer that more charges will follow. Then read the payment: it has a `recurring_token`.
+
+```sh
+curl localhost:8080/v1/payments -H "Authorization: Bearer $TEST_API_KEY" -d '{
+  "amount": 900, "currency": "EUR", "recurring": "repeat",
+  "channel": "stripe", "payment_method": {"token": "<recurring_token>"}}'
+```
+
+If the bank wants the customer to confirm, the charge fails with `authentication_required`. Send the customer the payment's `checkout_url`; there they can confirm it or use another card.
+
+**Or let the platform charge on a schedule:**
+
+```sh
+curl localhost:8080/v1/subscriptions -H "Authorization: Bearer $TEST_API_KEY" -d '{
+  "amount": 1900, "currency": "EUR", "interval": "month", "description": "Flower box"}'
+```
+
+Send the customer to the `checkout_url` in the answer. Or start at once from a token you already have, with `channel` and `payment_method`. Also: `interval_count`, `max_charges`, `customer`, `country`, `metadata`, `return_url`.
+
+- **Dates** count from the first payment, in UTC. January 31 is followed by the last day of February, then March 31.
+- **Too little money:** tried again after 1, 3 and 5 more days, then canceled. The events are `subscription.payment_failed` and `subscription.canceled`.
+- **Stolen card, or the bank wants the customer:** not tried again. The customer has 9 days to pay with another card at the `checkout_url` of `latest_payment`, and the new card is used from then on.
+- **The channel is down or switched off:** tried again every hour, and not counted against the customer.
+- **After an outage** of ours, each subscription is charged once, not once for every missed period.
+- **When it ends,** the token is erased here and at the channel.
+
+The token is shown only to your API key, never in events, webhooks or the dashboard. Many countries also want you to announce renewals and offer an easy way to cancel; that part is yours.
+
+## Webhooks to your server
+
+Add your address under *Webhooks* in the dashboard, or with `POST /v1/webhook_endpoints`. Choose all events or only some. The answer holds a signing secret, shown once. Check it on every message:
+
+```js
+import { createHmac, timingSafeEqual } from 'node:crypto';
+
+// `body` is the raw request body, before any JSON parsing.
+function fromHover(header, body, secret) {
+  const parts = header.split(',').map((p) => p.split('='));
+  const time = parts.find(([k]) => k === 't')?.[1];
+  const good = createHmac('sha256', secret).update(`${time}.${body}`).digest();
+  return Math.abs(Date.now() / 1000 - time) < 300 && parts.some(([k, v]) => k === 'v1' && v.length === 64 && timingSafeEqual(Buffer.from(v, 'hex'), good));
+}
+// fromHover(req.headers['hover-signature'], body, process.env.HOVER_WEBHOOK_SECRET)
+```
+
+- **Answer with a 2xx status within 10 seconds,** then do the work. Anything else is tried again for about three days, with growing pauses.
+- **A message can come twice or out of order.** Remember the event `id`, and read the payment from the API when the order matters.
+- **New secret:** for 24 hours messages carry both signatures, so you can switch without losing any.
+- **Addresses** must use `https://` and be on the public internet. On your own computer, `http://localhost` works too, as long as `BASE_URL` is on localhost.
 
 ## Settlement files
 
@@ -296,7 +360,7 @@ It runs against the channel's real sandbox. Where the channel has test tokens (S
 
 "Login only" means the real server refused a made-up key as expected. The payment calls were tested against stand-ins of our own (`test/providers.ts`), so run `npm run verify` with your keys before you rely on a channel.
 
-**Newer and not yet run against any real account:** Stripe's new card form with brand choice and installments, captures in parts at every channel, and the card forms of Checkout.com and Mercado Pago. They were built from the channels' documentation and tested with stand-ins and the simulator.
+**Newer and not yet run against any real account:** recurring payments at Stripe, Stripe's new card form with brand choice and installments, captures in parts at every channel, and the card forms of Checkout.com and Mercado Pago. They were built from the channels' documentation and tested with stand-ins and the simulator.
 
 The checkout hides a channel that does not take the payment's currency, lacks a field it needs, or cannot capture later when you ask for that. `GET /v1/channels` lists these limits.
 
@@ -328,13 +392,13 @@ Set `LIVE_API_KEY`, a Postgres `DATABASE_URL` and an `https://` `BASE_URL`; the 
 - Pass `npm run verify` for each channel, then take one payment through the checkout page and refund it.
 - Put a proxy with TLS and rate limiting in front.
 - Call `sync` regularly on payments and refunds that stay open for more than a few minutes.
-- Read new events with `GET /v1/events?ending_before=<last event you saw>`, and re-read the last minute each time, since parallel requests can finish out of order. The platform does not send webhooks of its own yet.
+- Add a [webhook](#webhooks-to-your-server) for your order system. To catch up on anything missed, read `GET /v1/events?ending_before=<last event you saw>`.
 
 ## How it works
 
 ```
 src/channels/   one file per channel; types.ts is the contract
-src/core/       payments, refunds, disputes, webhooks: the rules, once; routing.ts decides where payments go, fields.ts lists what rules can look at, staff.ts is the dashboard's accounts, insights.ts the numbers and stories behind it, settlements.ts reads settlement files
+src/core/       payments, refunds, disputes, webhooks: the rules, once; routing.ts decides where payments go, fields.ts lists what rules can look at, staff.ts is the dashboard's accounts, insights.ts the numbers and stories behind it, settlements.ts reads settlement files, subscriptions.ts charges on schedule, webhooks.ts tells your server
 src/app.ts      HTTP API and checkout endpoints
 src/db.ts       SQLite and Postgres
 public/         the checkout page and the dashboard; channels/ holds plugins, one shared by all hosted pages

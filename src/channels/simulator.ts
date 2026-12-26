@@ -6,6 +6,8 @@ import type { CardInfo, ChannelDefinition, ChannelPayment } from './types.ts';
  * A pretend channel for local development and automated tests. Test mode only.
  *   sim_success  sim_decline  sim_3ds  sim_dispute
  *   sim_timeout  the charge goes through but the reply is lost
+ * After a first recurring payment it returns a token such as simr_success. To see later charges fail, pay the first
+ * one with sim_later_decline (no money), sim_later_stolen or sim_later_3ds (the bank wants the customer).
  * The card form on our checkout makes tokens such as sim_success.visa.credit.FR.1001: an outcome and what a real
  * channel would tell us about the card. The number stays in the browser.
  * State lives in memory. After a restart, old payments can still be captured and refunded.
@@ -37,14 +39,26 @@ export const simulator: ChannelDefinition = {
         const reference = `sim_${p.attempt.replace(':', '_')}`;
         const { outcome: token, card: read } = readToken(p.method.type ? 'sim_success' : String(p.method.token));
         const card = read && { ...read, network: p.method.network ?? read.network };
+        // Like a real channel: a card token works once, a recurring token works again and again but only without the customer.
+        if (token.startsWith('simr_') !== (p.recurring === 'repeat')) throw new ChannelError('invalid', 'bad_token', p.recurring === 'repeat' ? 'A repeat payment needs the recurring_token of an earlier payment' : 'A recurring token works only for repeat payments');
         attempts.set(p.attempt, reference);
-        const paid: ChannelPayment = p.capture ? { reference, card, status: 'succeeded', captured: p.amount } : { reference, card, status: 'authorized' };
+        const rest = String(p.method.token).split('.').slice(1);
+        const recurringToken = p.recurring === 'first' ? [`simr_${/^sim_later_(\w+)$/.exec(token)?.[1] ?? 'success'}`, ...rest].join('.') : undefined;
+        const paid: ChannelPayment = p.capture ? { reference, card, recurringToken, status: 'succeeded', captured: p.amount } : { reference, card, recurringToken, status: 'authorized' };
         switch (token) {
           case 'sim_success':
+          case 'simr_success':
+          case 'sim_later_decline':
+          case 'sim_later_stolen':
+          case 'sim_later_3ds':
             return save(paid);
+          case 'simr_stolen':
+            return save({ reference, card, status: 'failed', error: { code: 'stolen_card', message: 'The card was reported stolen' } });
           case 'sim_decline':
+          case 'simr_decline':
             return save({ reference, card, status: 'failed', error: { code: 'insufficient_funds', message: 'The card has insufficient funds' } });
           case 'sim_3ds':
+          case 'simr_3ds':
             return save({ reference, card, status: 'requires_action', nextAction: { type: 'sdk' } });
           case 'sim_dispute':
             save(paid);
@@ -68,6 +82,8 @@ export const simulator: ChannelDefinition = {
       capture: async ({ reference, amount, final, before }) => save({ reference, status: final ? 'succeeded' : 'authorized', captured: before + amount }),
       release: async ({ reference, captured }) => save({ reference, status: 'succeeded', captured }),
       cardForm: true,
+      recurring: true,
+      forget: async () => {},
       // Interest-free up to 6 parts, 10% on top after that, for credit cards.
       installmentPlans: async ({ payment, method }) =>
         readToken(String(method.token)).card?.funding === 'credit'

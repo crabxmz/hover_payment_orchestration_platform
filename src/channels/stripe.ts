@@ -47,7 +47,11 @@ function toCard(c: any): CardInfo | undefined {
 function toPayment(pi: any): ChannelPayment {
   const currency = pi.currency.toUpperCase();
   const e = pi.last_payment_error;
-  const base = { reference: pi.id as string, card: toCard(pi.latest_charge?.payment_method_details?.card ?? e?.payment_method?.card) };
+  // Some bank methods, such as iDEAL, hand out a direct debit for later charges instead of themselves.
+  const paidWith = pi.latest_charge?.payment_method_details;
+  const again = paidWith?.[paidWith.type]?.generated_sepa_debit ?? (typeof pi.payment_method === 'string' ? pi.payment_method : pi.payment_method?.id);
+  const recurringToken = pi.setup_future_usage === 'off_session' && pi.customer && again ? `${pi.customer}/${again}` : undefined;
+  const base = { reference: pi.id as string, recurringToken, card: toCard(pi.latest_charge?.payment_method_details?.card ?? e?.payment_method?.card) };
   switch (pi.status) {
     case 'succeeded':
       return { ...base, status: 'succeeded', captured: fromStripe(pi.amount_received, currency) };
@@ -154,6 +158,17 @@ export const stripe: ChannelDefinition = {
           const token = String(p.method.token);
           method = token.startsWith('ctoken_') ? { confirmation_token: token } : { payment_method: token };
         }
+        let recurring: Record<string, unknown> = {};
+        if (p.recurring === 'repeat') {
+          const [, customer, saved] = /^(cus_\w+)\/(pm_\w+)$/.exec(String(p.method.token)) ?? [];
+          if (!customer) throw new ChannelError('invalid', 'bad_token', 'A repeat payment needs the recurring_token of an earlier payment');
+          method = { payment_method: saved };
+          recurring = { customer, off_session: true };
+        } else if (p.recurring === 'first') {
+          // Stripe charges a card again only through a customer. We give it no name or email.
+          const customer = await post('/customers', { metadata: { hover_payment: p.id } }, `${p.attempt}:customer`);
+          recurring = { customer: customer.id, setup_future_usage: 'off_session' };
+        }
         const parts = p.method.installments ?? 1;
         const { status, body } = await send(
           '/payment_intents',
@@ -164,7 +179,7 @@ export const stripe: ChannelDefinition = {
             capture_method: p.capture ? undefined : 'manual',
             ...(parts > 1 ? { payment_method_types: ['card'] } : { automatic_payment_methods: { enabled: true } }),
             payment_method_options: {
-              ...(parts > 1 ? {} : { wechat_pay: { client: 'web' } }), // WeChat Pay fails without it
+              ...(parts > 1 || p.recurring ? {} : { wechat_pay: { client: 'web' } }), // WeChat Pay fails without it
               card: {
                 network: p.method.network,
                 request_multicapture: p.capture ? undefined : 'if_available',
@@ -176,6 +191,7 @@ export const stripe: ChannelDefinition = {
             return_url: p.returnUrl,
             metadata: { hover_payment: p.id, hover_attempt: p.attempt },
             ...method,
+            ...recurring,
           },
           p.attempt,
         );
@@ -215,6 +231,12 @@ export const stripe: ChannelDefinition = {
         return plans.filter((x) => x.type === 'fixed_count' && x.interval === 'month').map((x) => ({ count: x.count }));
       },
       cardForm: true,
+      recurring: true,
+      async forget(token) {
+        // Without its customer the card cannot be charged by anyone.
+        const customer = /^cus_\w+/.exec(token)?.[0];
+        if (customer) await call('Stripe', `${API}/customers/${customer}`, { method: 'DELETE', headers });
+      },
 
       async void({ reference, key }) {
         return toPayment(await post(`/payment_intents/${reference}/cancel`, {}, key));
@@ -286,6 +308,7 @@ export const stripe: ChannelDefinition = {
         amount: toStripe(p.amount, p.currency),
         currency: p.currency.toLowerCase(),
         capture: p.capture,
+        recurring: Boolean(p.recurring),
       }),
     };
   },

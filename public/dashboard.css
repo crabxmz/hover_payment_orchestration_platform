@@ -301,3 +301,13 @@ input[type=file] { padding: 8px 10px !important; }
   /* Other tables scroll, with their buttons always in reach. */
   tr:not(.click) > td:last-child:has(button) { position: sticky; right: 0; padding-left: 12px; background: #fff; }
 }
+
+.long { overflow-wrap: anywhere; }
+td.long .text { text-align: left; }
+.notice { margin: 0 0 32px; padding: 16px 20px; border: 2px solid var(--stop); border-radius: 4px; max-width: 760px; }
+.eventpick { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 16px 24px; margin-top: 16px; }
+.eventpick[hidden] { display: none; }
+.eventpick fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+.eventpick legend { padding: 0 0 6px; font-weight: 700; }
+.eventpick label { display: flex; align-items: center; gap: 8px; padding: 3px 0; }
+.eventpick input { width: auto; }

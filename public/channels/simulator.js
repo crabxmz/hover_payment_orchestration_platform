@@ -9,6 +9,7 @@ const CARDS = {
   4000000000009995: ['sim_decline', ['visa'], 'credit', 'US', 'Declined: insufficient funds'],
   4000002760003184: ['sim_3ds', ['visa'], 'credit', 'DE', 'The bank asks for confirmation'],
   4000000000000259: ['sim_dispute', ['visa'], 'credit', 'US', 'Approved, then a chargeback'],
+  4000000000000341: ['sim_later_decline', ['visa'], 'credit', 'US', 'Approved now, later recurring charges decline'],
   4000000000000119: ['sim_timeout', ['visa'], 'credit', 'US', 'Approved, but the answer gets lost'],
 };
 const digits = (s) => s.replace(/\D/g, '');
