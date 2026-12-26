@@ -13,6 +13,7 @@ function toRefund(r: any): ChannelRefund {
 export const flutterwave: ChannelDefinition = {
   id: 'flutterwave',
   name: 'Flutterwave',
+  cards: true,
   flow: 'redirect',
   needs: ['customer.email'],
   currencies: ['NGN', 'GHS', 'KES', 'UGX', 'TZS', 'ZAR', 'RWF', 'ZMW', 'XAF', 'XOF', 'EGP', 'USD', 'EUR', 'GBP'],

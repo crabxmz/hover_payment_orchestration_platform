@@ -3,9 +3,10 @@
 One small payments API in front of many payment channels. Take a payment, refund it, void it and handle chargebacks with the same calls, whichever channel moves the money.
 
 - **20 channels:** Stripe, Yuno, PayPal, Adyen, Checkout.com, Airwallex, Square, Klarna, Mollie, Worldpay, Rapyd, Alipay, Razorpay, Xendit, Mercado Pago, dLocal, Paystack, Flutterwave, Apple Pay and Google Pay, plus a built-in simulator that needs no account
+- **Smart routing:** rules, traffic splits, automatic choice by approval rate and cost, and fallback to the next channel
 - **Small:** Node 22 running TypeScript directly, no build step, no web framework, one dependency (`pg`)
 - **Frontend:** one checkout page, as a link or inside your own site with `<hover-checkout>`
-- **Database:** five tables, on Postgres, or on SQLite for testing
+- **Database:** seven tables, on Postgres, or on SQLite for testing
 
 ## Start
 
@@ -62,6 +63,66 @@ It is a standard custom element without dependencies, so it works in plain HTML,
 
 `examples/shop.ts` is a complete shop in one file: start the platform with `EMBED_ORIGINS=http://localhost:4000 npm start`, then run `npm run example`.
 
+## Smart routing
+
+Leave out the channel, or send `"channel": "auto"`, and the platform picks one:
+
+```sh
+curl localhost:8080/v1/payments -H "Authorization: Bearer $TEST_API_KEY" \
+  -d '{"amount": 4200, "currency": "USD", "country": "US", "channel": "auto"}'
+```
+
+Set your rules with `PUT /v1/routing`. The first rule that matches decides:
+
+```json
+{
+  "rules": [
+    { "name": "Brazil goes local", "when": { "country": ["BR"], "currency": ["BRL"] }, "route": ["mercado_pago", "dlocal"] },
+    { "name": "Large orders", "when": { "currency": ["USD"], "amount": { "gte": 100000 } }, "route": ["stripe", "adyen"] },
+    { "name": "Test Adyen in Germany", "when": { "country": ["DE"] },
+      "split": [{ "route": ["stripe", "adyen"], "weight": 80 }, { "route": ["adyen", "stripe"], "weight": 20 }] }
+  ],
+  "default": { "strategy": "smart" },
+  "costs": { "stripe": { "percent": 2.9, "fixed": { "USD": 30 } }, "paypal": { "percent": 3.49, "fixed": { "USD": 49 } } }
+}
+```
+
+| Field | |
+| --- | --- |
+| `when` | `currency`, `country`, `capture_method`, `metadata` (lists of values) and `amount` (`gte`, `lt`; needs one `currency`). All must match |
+| `route` | Channels to try, in order |
+| `split` | Divides payments between routes by `weight`. A payment always stays in its group |
+| `strategy` | `order` (as written) or `smart` |
+| `costs` | What each channel charges; used by `smart` |
+| `max_attempts` | Channels to try per payment, default 3 |
+| `explore` | Percentage of `smart` payments sent to another healthy channel to keep its numbers current, default 5 |
+| `checkout` | `best`: the customer sees one card option, chosen by routing, next to PayPal, wallets and so on. `all`: every channel. Before you save rules it is `all`, afterwards `best` |
+
+**`smart`** ranks channels by the share of the amount you can expect to receive: approval rate × (1 − cost). The rate comes from your last 30 days, for the same currency and country where there is enough data and from broader numbers where there is not. New channels start at 80%.
+
+**When a channel fails**, the next one is tried after an outage, a refused request, or a decline that another bank connection may see differently (`do_not_honor`, for example). It stops after:
+
+- a **hard decline**: stolen or expired card, wrong CVC, insufficient funds, failed 3D Secure. Another channel would only repeat it.
+- an **unknown outcome**, such as a timeout during a charge. A second try could charge the customer twice.
+
+A channel with three or more failures of its own in five minutes, making up at least half its tries, goes to the end of the line until it has been quiet for five minutes.
+
+**What fallback can do depends on the token.** Card tokens work only at the channel that made them, and this platform never sees card numbers. So:
+
+- **Hosted pages** fall back by themselves when a page cannot be opened.
+- **At checkout**, a declined customer is offered the next card processor and enters the card again there.
+- **From your server**, send a token for each channel you hold one for. Then fallback needs no customer: `"payment_methods": {"stripe": {"token": "pm_..."}, "adyen": {"token": "..."}}`.
+
+Retrying the same card elsewhere without asking again, as Primer does, needs a card vault that stores card numbers, and with it a PCI DSS assessment. That is deliberately not included. For the same reason, rules cannot look at the card's brand, bank or issuing country.
+
+| Call | |
+| --- | --- |
+| `GET`, `PUT /v1/routing` | Read or replace the rules. Test and live mode have their own |
+| `POST /v1/routing/simulate` | Where would a payment with these fields go, and why? Creates nothing |
+| `GET /v1/routing/stats?days=30` | Results per channel, currency and country |
+| `GET /v1/payments/:id/attempts` | Every try of a payment, with rule, result and reason |
+| `GET /v1/payments/:id/route` | Where this payment would go now |
+
 ## API
 
 Send your key as `Authorization: Bearer <key>`. As with Stripe, the key decides the mode: a test key only ever reaches sandboxes and test data. Amounts are whole numbers in the currency's smallest unit (`1050` is $10.50; `1050` JPY is ¥1050).
@@ -69,7 +130,7 @@ Send your key as `Authorization: Bearer <key>`. As with Stripe, the key decides 
 | Call | What it does |
 | --- | --- |
 | `POST /v1/payments` | Create a payment. Add `channel` and `payment_method` to pay at once |
-| `POST /v1/payments/:id/confirm` | Pay with `channel`. Channels with a hosted page answer with `next_action.url`; the others need `payment_method: {token, session?}` |
+| `POST /v1/payments/:id/confirm` | Pay with `channel`, or let [routing](#smart-routing) choose. Channels with a hosted page answer with `next_action.url`; the others need `payment_method: {token, session?}` |
 | `POST /v1/payments/:id/capture` | Collect an authorized payment, in full or `amount` |
 | `POST /v1/payments/:id/void` | Cancel a payment that has not been captured |
 | `POST /v1/payments/:id/sync` | Ask the channel for the current state |
@@ -97,7 +158,7 @@ npm run verify -- yuno --country CO --currency COP --amount 500000
 npm run verify -- stripe --live      # credentials only, never moves money
 ```
 
-It runs against the channel's real sandbox. Where the channel has test tokens (Stripe, Yuno, Adyen, Square), that means a purchase, a partial refund, the remaining refund, authorize and capture, authorize and void, and a decline. Channels with a hosted page get a page opened, read and closed; then pay once by hand through the checkout. It exits with an error if a step fails and writes nothing to your database.
+It runs against the channel's real sandbox. Where the channel has test tokens (Stripe, PayPal, Yuno, Adyen, Square), that means a purchase, a partial refund, the remaining refund, authorize and capture, authorize and void, and a decline. Channels with a hosted page get a page opened, read and closed; then pay once by hand through the checkout. It exits with an error if a step fails and writes nothing to your database.
 
 ## Channels
 
@@ -105,7 +166,7 @@ It runs against the channel's real sandbox. Where the channel has test tokens (S
 | --- | --- | --- | --- | --- | --- |
 | Stripe | our checkout | | yes | yes | **payments, 3D Secure, refunds, chargeback**; also Bancontact, EPS, KakaoPay, Naver Pay, PAYCO, Samsung Pay and WeChat Pay |
 | Yuno | our checkout | `country` | yes | yes | login only |
-| PayPal | its page | | | yes | login only |
+| PayPal | its page | | | yes | **payments, refunds, declines** with PayPal's test card; its page opens, but no buyer has paid on it yet |
 | Adyen | its page | | yes | yes | login only |
 | Checkout.com | its page | `country` | yes | yes | login only |
 | Airwallex | its page | | | yes | not yet: its firewall blocked our server |
@@ -161,7 +222,7 @@ Set `LIVE_API_KEY`, a Postgres `DATABASE_URL` and an `https://` `BASE_URL`; the 
 
 ```
 src/channels/   one file per channel; types.ts is the contract
-src/core/       payments, refunds, disputes, webhooks: the rules, once
+src/core/       payments, refunds, disputes, webhooks: the rules, once; routing.ts decides where payments go
 src/app.ts      HTTP API and checkout endpoints
 src/db.ts       SQLite and Postgres
 public/         the checkout page; channels/ holds plugins, one shared by all hosted pages

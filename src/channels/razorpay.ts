@@ -19,6 +19,7 @@ const DISPUTE: Record<string, DisputeStatus> = { open: 'needs_response', action_
 export const razorpay: ChannelDefinition = {
   id: 'razorpay',
   name: 'Razorpay',
+  cards: true,
   flow: 'redirect',
   currencies: ['INR', 'MYR', 'SGD', 'USD'],
   config: [

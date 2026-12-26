@@ -22,6 +22,7 @@ function toPayment(l: any): ChannelPayment {
 export const airwallex: ChannelDefinition = {
   id: 'airwallex',
   name: 'Airwallex',
+  cards: true,
   flow: 'redirect',
   config: [
     { name: 'client_id', required: true, help: 'Client ID from Account > Developer > API keys' },

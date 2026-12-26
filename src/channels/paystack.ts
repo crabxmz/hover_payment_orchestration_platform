@@ -14,6 +14,7 @@ function toDispute(d: any): DisputeStatus {
 export const paystack: ChannelDefinition = {
   id: 'paystack',
   name: 'Paystack',
+  cards: true,
   flow: 'redirect',
   needs: ['customer.email'],
   currencies: ['NGN', 'GHS', 'ZAR', 'KES', 'XOF', 'USD'],

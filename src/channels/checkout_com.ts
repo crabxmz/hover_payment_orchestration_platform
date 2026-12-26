@@ -44,6 +44,7 @@ const DISPUTE: Record<string, DisputeStatus> = {
 export const checkoutCom: ChannelDefinition = {
   id: 'checkout_com',
   name: 'Checkout.com',
+  cards: true,
   flow: 'redirect',
   needs: ['country'],
   config: [

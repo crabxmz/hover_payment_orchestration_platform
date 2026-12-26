@@ -18,6 +18,7 @@ const isLink = (reference: string) => reference.startsWith('PL');
 export const adyen: ChannelDefinition = {
   id: 'adyen',
   name: 'Adyen',
+  cards: true,
   flow: 'redirect',
   config: [
     { name: 'api_key', required: true, help: 'API key of your API credential' },

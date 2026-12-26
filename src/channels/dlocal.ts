@@ -26,6 +26,7 @@ function toRefund(r: any): ChannelRefund {
 export const dlocal: ChannelDefinition = {
   id: 'dlocal',
   name: 'dLocal',
+  cards: true,
   flow: 'redirect',
   needs: ['country', 'customer.first_name', 'customer.last_name', 'customer.email', 'customer.document'],
   config: [

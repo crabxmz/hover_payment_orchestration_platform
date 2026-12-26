@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import type { Registry } from '../channels/index.ts';
 import type { Channel, ChannelEvent, ChannelPayment, ChannelRefund, DisputeStatus, Evidence, Mode, PaymentInfo, PaymentMethod, RefundInput } from '../channels/types.ts';
 import type { Db, Row, Stmt } from '../db.ts';
+import { DEFAULT_RULES, isHardDecline, plan, type Facts, type Plan, type Ruleset, type Tally } from './routing.ts';
 import { ApiError, ChannelError, invalid, toApiError } from '../errors.ts';
 
 /**
@@ -33,6 +34,13 @@ const OP_STALE = 120;
 const ATTEMPT_LOST = 15 * 60;
 /** Channels forget idempotency keys after about a day; past this, re-sending a refund could pay twice. */
 const REFUND_RESEND = 23 * 3600;
+
+/** A channel counts as unhealthy when this many recent tries hit trouble on its side, and at least half of all. */
+const TROUBLE = { seconds: 300, errors: 3 };
+const TRACK_RECORD = 30 * 86400;
+
+/** How one try to pay ended. `error`: the channel's trouble. `rejected`: our request was wrong. */
+type Outcome = 'approved' | 'declined' | 'error' | 'rejected' | 'abandoned';
 
 export interface CreateParams {
   amount: number;
@@ -204,9 +212,10 @@ export class Service {
     throw new ApiError(409, 'conflict', 'The payment is being changed by other requests; try again');
   }
 
-  async createPayment(mode: Mode, c: CreateParams): Promise<Row> {
+  /** A payment that is not stored yet. */
+  draft(mode: Mode, c: CreateParams): Row {
     const t = now();
-    const p: Row = {
+    return {
       id: id('pay'),
       version: 1,
       livemode: Number(mode === 'live'),
@@ -232,11 +241,15 @@ export class Service {
       created: t,
       updated: t,
     };
+  }
+
+  async createPayment(mode: Mode, c: CreateParams): Promise<Row> {
+    const p = this.draft(mode, c);
     await this.db.batch([insert('payments', p), this.#event('payment.created', p.livemode, this.#snapshot(p))]);
     return p;
   }
 
-  async confirm(paymentId: string, channelId: string, method: PaymentMethod): Promise<Row> {
+  async confirm(paymentId: string, channelId: string, method: PaymentMethod, rule: string | null = null): Promise<Row> {
     let [p] = await this.db.all('SELECT * FROM payments WHERE id = ?', [paymentId]);
     const ch = this.channelFor(p!, channelId);
     assertConfirmable(p!);
@@ -254,7 +267,9 @@ export class Service {
     p = await this.#mutate(paymentId, (p) => {
       assertConfirmable(p);
       if (p.attempt !== before) throw new ApiError(409, 'conflict', 'Another attempt to pay just started');
-      return { set: { status: 'processing', attempt: p.attempt + 1, channel: channelId, processor: ch.processor ?? channelId, reference: null, next_action: null, last_error: null } };
+      return { set: { status: 'processing', attempt: p.attempt + 1, channel: channelId, processor: ch.processor ?? channelId, reference: null, next_action: null, last_error: null }, also: (next) => [
+          insert('attempts', { id: attemptKey(next), payment_id: p.id, number: next.attempt, livemode: p.livemode, channel: channelId, currency: p.currency, country: p.country, amount: p.amount, rule, status: 'open', code: null, message: null, created: now(), updated: now() }),
+        ] };
     });
     const attempt = p!.attempt;
 
@@ -265,12 +280,131 @@ export class Service {
       if (!(e instanceof ChannelError)) throw e; // unknown bug: stay in `processing`, sync decides
       // Without a reply we have no page to send the customer to, so nobody can pay on it: that is a plain failure.
       if (e.ambiguous && !hosted) return (await this.db.all('SELECT * FROM payments WHERE id = ?', [paymentId]))[0]!;
-      const row = await this.#apply(paymentId, attempt, { reference: '', status: 'failed', error: { code: e.code, message: e.message } }, false, e.kind !== 'declined');
+      const row = await this.#apply(paymentId, attempt, { reference: '', status: 'failed', error: { code: e.code, message: e.message } }, false, e.kind === 'declined' ? 'declined' : e.kind === 'invalid' ? 'rejected' : 'error');
       throw toApiError(e, { payment: this.payment(row, false) });
     }
     const row = await this.#apply(paymentId, attempt, result);
     if (result.status === 'failed') throw new ApiError(402, 'declined', result.error?.message ?? 'The payment was declined', { channel_code: result.error?.code, payment: this.payment(row, false) });
     return row;
+  }
+
+  // ---------------------------------------------------------------- routing
+
+  /** How long the track record may be reused, in seconds. */
+  tallyAge = 60;
+  #tallies = new Map<number, { at: number; rows: Promise<Tally[]> }>();
+
+  async rules(mode: Mode): Promise<Ruleset> {
+    const [row] = await this.db.all('SELECT value FROM settings WHERE id = ?', [`routing:${mode}`]);
+    return row ? JSON.parse(row.value) : DEFAULT_RULES;
+  }
+  async saveRules(mode: Mode, rules: Ruleset): Promise<void> {
+    await this.db.batch([
+      { sql: 'INSERT INTO settings (id, value, updated) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET value = excluded.value, updated = excluded.updated', params: [`routing:${mode}`, JSON.stringify(rules), now()] },
+      this.#event('routing.updated', Number(mode === 'live'), rules),
+    ]);
+  }
+
+  #trackRecord(live: number): Promise<Tally[]> {
+    const known = this.#tallies.get(live);
+    if (known && Date.now() - known.at < this.tallyAge * 1000) return known.rows;
+    const rows = this.db
+      .all(
+        `SELECT channel, currency, country, SUM(CASE WHEN status = 'approved' THEN 1 ELSE 0 END) AS approved, SUM(CASE WHEN status = 'declined' THEN 1 ELSE 0 END) AS declined
+         FROM attempts WHERE livemode = ? AND updated > ? AND status IN ('approved', 'declined') GROUP BY channel, currency, country`,
+        [live, now() - TRACK_RECORD],
+      )
+      .then((r) => r.map((t) => ({ ...t, approved: Number(t.approved), declined: Number(t.declined) }) as Tally));
+    rows.catch(() => this.#tallies.delete(live));
+    this.#tallies.set(live, { at: Date.now(), rows });
+    return rows;
+  }
+  async #unhealthy(live: number): Promise<Set<string>> {
+    const rows = await this.db.all(
+      `SELECT channel, COUNT(*) AS total, SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS errors FROM attempts WHERE livemode = ? AND updated > ? GROUP BY channel`,
+      [live, now() - TROUBLE.seconds],
+    );
+    return new Set(rows.filter((r) => Number(r.errors) >= TROUBLE.errors && Number(r.errors) * 2 >= Number(r.total)).map((r) => r.channel));
+  }
+
+  /** Which channels should take this payment, best first, and why. */
+  async route(p: Row): Promise<Plan> {
+    const mode: Mode = p.livemode ? 'live' : 'test';
+    const allowed: string[] | null = parse(p.channels);
+    const facts: Facts = { id: p.id, amount: p.amount, currency: p.currency, country: p.country, capture_method: p.capture_method, metadata: parse(p.metadata) };
+    const [rules, tallies, unhealthy, before] = await Promise.all([
+      this.rules(mode),
+      this.#trackRecord(p.livemode),
+      this.#unhealthy(p.livemode),
+      this.db.all('SELECT channel, status, code, message FROM attempts WHERE payment_id = ?', [p.id]),
+    ]);
+    // A wrong card number says nothing about the channel, so a hard decline does not count against it.
+    const failed = new Set(before.filter((a) => a.status === 'error' || a.status === 'rejected' || (a.status === 'declined' && !isHardDecline(a.code, a.message))).map((a) => a.channel));
+    return plan(rules, facts, {
+      channels: this.registry.enabled(mode).map((d) => d.id),
+      unfit: (id) => (allowed && !allowed.includes(id) ? 'is not allowed for this payment' : (this.unfit(p, id)?.message ?? null)),
+      tallies,
+      unhealthy,
+      failed,
+    });
+  }
+
+  /**
+   * Pay through the best channel, and through the next best one if that fails.
+   *
+   * Goes on only after a definite "no": the channel was down, refused our request, or sent a decline
+   * that another channel may see differently. After an unknown outcome it stops, because a second
+   * try could charge the customer twice.
+   */
+  async confirmBest(paymentId: string, methods: Record<string, PaymentMethod>, opts: { first?: string; cardsOnly?: boolean; afterDecline?: boolean } = {}): Promise<Row> {
+    const [p] = await this.db.all('SELECT * FROM payments WHERE id = ?', [paymentId]);
+    assertConfirmable(p!);
+    const { rule, options, max_attempts } = await this.route(p!);
+    const usable = (id: string) => {
+      const def = this.registry.definition(id)!;
+      return (methods[id] || def.flow === 'redirect') && (!opts.cardsOnly || def.cards);
+    };
+    let order = options.map((o) => o.channel).filter(usable);
+    // Someone who comes back to an open payment page belongs on that page, not on a new one.
+    const first = opts.first ?? (p!.status === 'requires_action' ? p!.channel : undefined);
+    if (first && (order.includes(first) || opts.first)) order = [first, ...order.filter((c) => c !== first)];
+    if (!order.length) throw new ApiError(400, 'no_route', 'No channel can take this payment. Channels without a hosted page need a token in payment_methods', { rule });
+
+    for (const [i, channel] of order.slice(0, max_attempts).entries()) {
+      try {
+        return await this.confirm(paymentId, channel, methods[channel] ?? { token: '' }, rule);
+      } catch (e) {
+        const last = i === Math.min(order.length, max_attempts) - 1;
+        if (last || !(e instanceof ApiError) || !this.#worthAnother(e, opts.afterDecline ?? true)) throw e;
+      }
+    }
+    throw new Error('unreachable');
+  }
+  #worthAnother(e: ApiError, afterDecline: boolean): boolean {
+    if (e.code === 'declined') return afterDecline && !isHardDecline(e.extra.channel_code, e.message);
+    return ['channel_unavailable', 'channel_auth_failed', 'channel_rejected_request'].includes(e.code);
+  }
+
+  async attempts(paymentId: string) {
+    const rows = await this.db.all('SELECT * FROM attempts WHERE payment_id = ? ORDER BY number', [paymentId]);
+    return { object: 'list', data: rows.map((a) => ({ object: 'attempt', number: a.number, channel: a.channel, status: a.status, code: a.code, message: a.message, rule: a.rule, created: a.created })), has_more: false };
+  }
+
+  async routingStats(mode: Mode, days: number) {
+    const live = Number(mode === 'live');
+    const [rows, unhealthy] = await Promise.all([
+      this.db.all('SELECT channel, currency, country, status, COUNT(*) AS n FROM attempts WHERE livemode = ? AND updated > ? GROUP BY channel, currency, country, status', [live, now() - days * 86400]),
+      this.#unhealthy(live),
+    ]);
+    const groups = new Map<string, any>();
+    for (const r of rows) {
+      const key = JSON.stringify([r.channel, r.currency, r.country]);
+      const g = groups.get(key) ?? { channel: r.channel, currency: r.currency, country: r.country, approved: 0, declined: 0, error: 0, rejected: 0, abandoned: 0, open: 0 };
+      g[r.status] = Number(r.n);
+      groups.set(key, g);
+    }
+    const data = [...groups.values()].map((g) => ({ ...g, approval_rate: g.approved + g.declined ? Math.round((g.approved / (g.approved + g.declined)) * 1e4) / 1e4 : null, healthy: !unhealthy.has(g.channel) }));
+    return { object: 'routing_stats', days, data: data.sort((a, b) => a.channel.localeCompare(b.channel) || b.approved - a.approved) };
   }
 
   /** Make sure an earlier attempt can no longer be paid before starting a new one. */
@@ -279,7 +413,7 @@ export class Service {
     // Close the attempt here first. Otherwise the "canceled" webhook we are about
     // to cause would cancel the payment itself (see #apply).
     await this.#mutate(p.id, (now) =>
-      now.attempt === p.attempt && now.status === 'requires_action' && !now.pending_op ? { set: { status: 'requires_payment_method', next_action: null } } : null,
+      now.attempt === p.attempt && now.status === 'requires_action' && !now.pending_op ? { set: { status: 'requires_payment_method', next_action: null }, also: () => [outcome(p, 'abandoned')] } : null,
     );
     let state: ChannelPayment | null = null;
     try {
@@ -287,6 +421,8 @@ export class Service {
     } catch {}
     if (state?.status !== 'canceled') {
       state = await ch.retrieve(p.reference).catch((e) => {
+        // The channel already said that this attempt failed. Tidying up is a courtesy then, not a condition.
+        if (p.status === 'requires_payment_method' && e instanceof ChannelError) return null;
         throw e instanceof ChannelError ? toApiError(e) : e;
       });
     }
@@ -296,11 +432,12 @@ export class Service {
   }
 
   /** Bring a payment in line with what the channel reports. Safe to call repeatedly and out of order. */
-  async #apply(paymentId: string, attempt: number, s: ChannelPayment, endOp = false, internal = false): Promise<Row> {
+  async #apply(paymentId: string, attempt: number, s: ChannelPayment, endOp = false, why?: Outcome): Promise<Row> {
     const row = await this.#mutate(paymentId, (p) => {
       if (p.attempt !== attempt) return null; // news about an attempt we already gave up on
       const set: Row = {};
       let event: string | undefined;
+      let ended: Stmt[] = [];
       const settled = p.status === 'succeeded' || p.status === 'canceled';
       const status: PaymentStatus =
         s.status === 'failed' ? 'requires_payment_method' : s.status === 'approved' ? (p.capture_method === 'manual' ? 'authorized' : 'succeeded') : s.status;
@@ -314,12 +451,17 @@ export class Service {
           set.status = status;
           event = `payment.${status === 'requires_payment_method' ? 'failed' : status}`;
           if (status === 'succeeded') set.amount_captured = s.captured ?? p.amount;
-          if (s.status === 'failed') set.last_error = json({ type: internal ? 'channel_error' : 'declined', ...s.error });
+          if (s.status === 'failed') {
+            why ??= /expired|cancell?ed/i.test(s.error?.code ?? '') && s.error?.code !== 'expired_card' ? 'abandoned' : s.error?.code === 'attempt_lost' ? 'error' : 'declined';
+            set.last_error = json({ type: why === 'error' || why === 'rejected' ? 'channel_error' : 'declined', ...s.error });
+            ended = [outcome(p, why, s.error)];
+          } else if (status === 'succeeded' || status === 'authorized') ended = [outcome(p, 'approved')];
+          else if (status === 'canceled') ended = [outcome(p, 'abandoned')];
         }
       }
       const finished = settled || status === 'succeeded' || status === 'canceled';
       if (p.pending_op && (endOp || (finished && !abandoned) || p.op_started < now() - OP_STALE)) Object.assign(set, { pending_op: null, op_started: null });
-      return Object.keys(set).length ? { set, event } : null;
+      return Object.keys(set).length ? { set, event, also: () => ended } : null;
     });
     for (const e of s.events ?? []) await this.handleEvent(row.processor, row.livemode ? 'live' : 'test', e);
     return row;
@@ -547,6 +689,12 @@ function insert(table: string, row: Row, tail = ''): Stmt {
   const cols = Object.keys(row);
   return { sql: `INSERT INTO ${table} (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')}) ${tail}`, params: Object.values(row) };
 }
+
+/** Close an attempt. An approval always counts, even if we had given up on the attempt. */
+const outcome = (p: Row, status: Outcome, error?: { code: string; message: string }): Stmt => ({
+  sql: `UPDATE attempts SET status = ?, code = ?, message = ?, updated = ? WHERE id = ?${status === 'approved' ? '' : " AND status = 'open'"}`,
+  params: [status, error?.code ?? null, error?.message ?? null, now(), attemptKey(p)],
+});
 
 function assertConfirmable(p: Row) {
   if (p.pending_op) throw new ApiError(409, 'operation_in_progress', `A ${p.pending_op} of this payment is still running`);

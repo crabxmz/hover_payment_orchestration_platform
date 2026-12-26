@@ -11,6 +11,7 @@ function toRefund(r: any): ChannelRefund {
 export const mercadoPago: ChannelDefinition = {
   id: 'mercado_pago',
   name: 'Mercado Pago',
+  cards: true,
   flow: 'redirect',
   currencies: ['ARS', 'BRL', 'CLP', 'COP', 'MXN', 'PEN', 'UYU'],
   config: [

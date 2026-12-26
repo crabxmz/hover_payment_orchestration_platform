@@ -11,7 +11,7 @@ If the channel can host the payment page, set `flow: 'redirect'`. `create()` ope
 - Implement `void` if the channel can close a page. Without it, customers cannot switch channel.
 - Add a stand-in to `test/providers.ts`. The scenario suite then runs by itself, and fails until you do.
 
-Limits go into `needs` and `currencies`.
+Limits go into `needs` and `currencies`. Set `cards: true` if customers see it as "pay by card"; routing may then swap it with other card channels at checkout. Pass the bank's own decline code and message on, because routing reads them to tell a hard decline from a soft one.
 
 ## 1. The adapter: `src/channels/acme.ts`
 

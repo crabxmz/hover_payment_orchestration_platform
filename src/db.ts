@@ -93,6 +93,30 @@ const SCHEMA = [
     created BIGINT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS events_created ON events (livemode, created, id)`,
+  // Every try to pay, also the failed ones. Routing learns from these.
+  `CREATE TABLE IF NOT EXISTS attempts (
+    id TEXT PRIMARY KEY,
+    payment_id TEXT NOT NULL REFERENCES payments (id),
+    number BIGINT NOT NULL,
+    livemode BIGINT NOT NULL,
+    channel TEXT NOT NULL,
+    currency TEXT NOT NULL,
+    country TEXT,
+    amount BIGINT NOT NULL,
+    rule TEXT,
+    status TEXT NOT NULL,
+    code TEXT,
+    message TEXT,
+    created BIGINT NOT NULL,
+    updated BIGINT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS attempts_payment ON attempts (payment_id)`,
+  `CREATE INDEX IF NOT EXISTS attempts_updated ON attempts (livemode, updated)`,
+  `CREATE TABLE IF NOT EXISTS settings (
+    id TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated BIGINT NOT NULL
+  )`,
   `CREATE TABLE IF NOT EXISTS idempotency_keys (
     id TEXT PRIMARY KEY,
     hash TEXT NOT NULL,

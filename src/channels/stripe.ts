@@ -83,6 +83,7 @@ const DISPUTE: Record<string, DisputeStatus> = {
 export const stripe: ChannelDefinition = {
   id: 'stripe',
   name: 'Card and more',
+  cards: true,
   config: [
     { name: 'secret_key', required: true, help: 'API secret key', pattern: { test: /^(sk|rk)_test_/, live: /^(sk|rk)_live_/ } },
     { name: 'publishable_key', required: true, help: 'Publishable key, used by the checkout page', pattern: { test: /^pk_test_/, live: /^pk_live_/ } },

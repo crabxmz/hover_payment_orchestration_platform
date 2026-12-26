@@ -7,6 +7,7 @@ import type { Registry } from './channels/index.ts';
 import { EVIDENCE_CATEGORIES, type Evidence, type Mode, type PaymentMethod } from './channels/types.ts';
 import type { Config } from './config.ts';
 import { Service, type CreateParams } from './core/service.ts';
+import { parseRuleset } from './core/routing.ts';
 import type { Db, Row } from './db.ts';
 import { ApiError, ChannelError, invalid, toApiError } from './errors.ts';
 import { verifyChannel } from './verify.ts';
@@ -41,19 +42,43 @@ export function createApp(config: Config, db: Db, registry: Registry) {
 
   api('POST', '/v1/payments', async (r) => {
     const params = createParams(r.body, registry, r.mode);
-    const now = r.body.payment_method !== undefined || r.body.channel !== undefined;
-    const confirm = now ? confirmParams(r.body) : null; // validate everything before creating anything
+    const now = ['payment_method', 'payment_methods', 'channel'].some((k) => r.body[k] !== undefined);
+    const confirm = now ? merchantConfirm(r.body) : null; // validate everything before creating anything
     let p = await service.createPayment(r.mode, params);
-    if (confirm) p = await service.confirm(p.id, confirm.channel, confirm.method);
+    if (confirm) p = await confirm(p.id);
     return ok(service.payment(p), 201);
   });
   api('GET', '/v1/payments', async (r) => ok(await service.list('payments', r.mode, page(r))));
   api('GET', '/v1/payments/:id', async (r) => ok(service.payment(await service.find('payments', r.params[0]!, r.mode))));
   api('POST', '/v1/payments/:id/confirm', async (r) => {
     const p = await service.find('payments', r.params[0]!, r.mode);
-    const c = confirmParams(r.body);
-    return ok(service.payment(await service.confirm(p.id, c.channel, c.method)));
+    return ok(service.payment(await merchantConfirm(r.body)(p.id)));
   });
+  /** With a channel: that one. Without, or with "auto": routing decides. */
+  function merchantConfirm(b: Record<string, any>): (id: string) => Promise<Row> {
+    if (b.channel !== undefined && b.channel !== 'auto') {
+      if (b.payment_methods !== undefined) throw invalid('payment_methods is for routing; with a channel, send payment_method', 'payment_methods');
+      const c = confirmParams(b);
+      return (id) => service.confirm(id, c.channel, c.method);
+    }
+    if (b.payment_method !== undefined) throw invalid('A token works at one channel only. Name the channel, or send payment_methods: {"<channel>": {"token": ...}}', 'payment_method');
+    const m = b.payment_methods ?? {};
+    if (typeof m !== 'object' || Array.isArray(m)) throw invalid('payment_methods must be an object with a method for each channel', 'payment_methods');
+    const methods = Object.fromEntries(Object.entries(m).map(([channel, payment_method]) => [channel, confirmParams({ channel, payment_method }).method]));
+    return (id) => service.confirmBest(id, methods);
+  }
+  api('GET', '/v1/payments/:id/attempts', async (r) => ok(await service.attempts((await service.find('payments', r.params[0]!, r.mode)).id)));
+  api('GET', '/v1/payments/:id/route', async (r) => ok({ object: 'route', ...(await service.route(await service.find('payments', r.params[0]!, r.mode))) }));
+
+  api('GET', '/v1/routing', async (r) => ok({ object: 'routing', livemode: r.mode === 'live', ...(await service.rules(r.mode)) }));
+  api('PUT', '/v1/routing', async (r) => {
+    const rules = parseRuleset(r.body, registry.enabled(r.mode).map((d) => d.id));
+    await service.saveRules(r.mode, rules);
+    return ok({ object: 'routing', livemode: r.mode === 'live', ...rules });
+  });
+  /** What would happen to such a payment? Creates nothing. */
+  api('POST', '/v1/routing/simulate', async (r) => ok({ object: 'route', ...(await service.route(service.draft(r.mode, createParams(r.body, registry, r.mode)))) }));
+  api('GET', '/v1/routing/stats', async (r) => ok(await service.routingStats(r.mode, int(r.query.get('days') ?? 30, 'days', 1, 365))));
   api('POST', '/v1/payments/:id/capture', async (r) => {
     const p = await service.find('payments', r.params[0]!, r.mode);
     return ok(service.payment(await service.capture(p, optionalAmount(r.body))));
@@ -162,16 +187,32 @@ export function createApp(config: Config, db: Db, registry: Registry) {
     }
   }
 
+  async function cardChoice(p: Row): Promise<{ best: boolean; card?: string }> {
+    const mode: Mode = p.livemode ? 'live' : 'test';
+    if ((await service.rules(mode)).checkout !== 'best') return { best: false };
+    const isCard = (id: string) => Boolean(registry.definition(id)!.cards);
+    // An open payment page stays the choice; a new one elsewhere could be paid as well.
+    if (p.status === 'requires_action' && isCard(p.channel)) return { best: true, card: p.channel };
+    const { options } = await service.route(p);
+    // A route without any card channel must not take the card option away from the customer.
+    const card = options.find((o) => isCard(o.channel))?.channel ?? registry.enabled(mode).find((d) => d.cards && !service.unfit(p, d.id))?.id;
+    return { best: true, card };
+  }
+
   open('GET', '/checkout/:id', async (r) => {
     const p = await checkoutPayment(r);
     const mode: Mode = p.livemode ? 'live' : 'test';
     const allowed: string[] | null = p.channels ? JSON.parse(p.channels) : null;
     const info = service.info(p);
+    const { best, card } = await cardChoice(p);
     const channels = registry
       .enabled(mode)
+      // With routing, the customer sees one card option instead of a list of processors.
+      .filter((d) => !best || !d.cards || d.id === card)
+      .sort((a, b) => (best ? Number(b.cards ?? false) - Number(a.cards ?? false) : 0)) // it keeps its place when the processor changes
       .filter((d) => !allowed || allowed.includes(d.id))
       .filter((d) => !service.unfit(p, d.id))
-      .map((d) => ({ id: d.id, name: d.name, flow: d.flow ?? 'token', config: registry.get(d.id, mode)!.clientConfig?.(info) ?? {} }));
+      .map((d) => ({ id: d.id, name: best && d.cards ? 'Card and more' : d.name, page: d.name, flow: d.flow ?? 'token', config: registry.get(d.id, mode)!.clientConfig?.(info) ?? {} }));
     return ok({ merchant: config.merchantName, payment: customerView(p), channels });
   });
   open('POST', '/checkout/:id/session', async (r) => {
@@ -183,7 +224,12 @@ export function createApp(config: Config, db: Db, registry: Registry) {
   open('POST', '/checkout/:id/confirm', async (r) => {
     const p = await checkoutPayment(r);
     const c = confirmParams(r.body);
-    return ok(customerView(await forCustomer(service.confirm(p.id, c.channel, c.method))));
+    // If the chosen card processor is down, move on to the next one with a page of its own.
+    // Not after a decline: then the customer should hear about it and decide.
+    const swap = registry.definition(c.channel)?.cards && (await service.rules(p.livemode ? 'live' : 'test')).checkout === 'best';
+    if (swap) service.channelFor(p, c.channel);
+    const work = swap ? service.confirmBest(p.id, { [c.channel]: c.method }, { first: c.channel, cardsOnly: true, afterDecline: false }) : service.confirm(p.id, c.channel, c.method);
+    return ok(customerView(await forCustomer(work)));
   });
   open('POST', '/checkout/:id/sync', async (r) => ok(customerView(await forCustomer(service.sync(await checkoutPayment(r))))));
 

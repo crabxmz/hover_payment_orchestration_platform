@@ -8,11 +8,27 @@ const digits = (c: string) => (c === 'HUF' || c === 'TWD' ? 0 : exponent(c));
 const money = (amount: number, c: string) => ({ currency_code: c, value: (rescale(amount, exponent(c), digits(c)) / 10 ** digits(c)).toFixed(digits(c)) });
 const minor = (m: any) => fromDecimal(Number(m.value), m.currency_code);
 
+// PayPal's sandbox card and the cardholder names that trigger a result. Lets the sandbox check run without a buyer.
+const TEST_HOLDERS: Record<string, string> = { paypal_test_success: 'Test Buyer', paypal_test_decline: 'CCREJECT-REFUSED' };
+
+// The bank's answer, where it helps the customer or tells routing not to bother.
+const REASONS: Record<string, string> = {
+  '5120': 'The card has insufficient funds',
+  '5400': 'The card has expired',
+  '5180': 'Invalid card number',
+  '00N7': 'The security code (CVC) is wrong',
+  '9500': 'The payment was declined as suspected fraud',
+  '9520': 'The payment was declined: lost or stolen card',
+};
+
 function toPayment(order: any): ChannelPayment {
   const capture = order.purchase_units?.[0]?.payments?.captures?.at(-1);
   if (capture) {
     if (capture.status === 'PENDING') return { reference: order.id, status: 'processing' };
-    if (capture.status === 'DECLINED' || capture.status === 'FAILED') return { reference: order.id, status: 'failed', error: { code: capture.status.toLowerCase(), message: 'PayPal declined the payment' } };
+    if (capture.status === 'DECLINED' || capture.status === 'FAILED') {
+      const code = capture.processor_response?.response_code;
+      return { reference: order.id, status: 'failed', error: { code: code ?? 'declined', message: REASONS[code] ?? 'PayPal declined the payment' } };
+    }
     return { reference: capture.id, status: 'succeeded', captured: minor(capture.amount) };
   }
   if (order.status === 'VOIDED') return { reference: order.id, status: 'canceled' };
@@ -35,6 +51,7 @@ export const paypal: ChannelDefinition = {
   id: 'paypal',
   name: 'PayPal',
   flow: 'redirect',
+  testMethods: { success: { token: 'paypal_test_success' }, decline: { token: 'paypal_test_decline' } },
   config: [
     { name: 'client_id', required: true, help: 'Client ID of your REST app' },
     { name: 'client_secret', required: true, help: 'Secret of the same app' },
@@ -62,6 +79,7 @@ export const paypal: ChannelDefinition = {
       ping: async () => void (await token()),
 
       async create(p) {
+        const card = mode === 'test' ? TEST_HOLDERS[String(p.method.token)] : undefined;
         return toPayment(
           await send(
             'POST',
@@ -69,16 +87,22 @@ export const paypal: ChannelDefinition = {
             {
               intent: 'CAPTURE',
               purchase_units: [{ reference_id: 'default', custom_id: p.attempt, description: p.description.slice(0, 127), amount: money(p.amount, p.currency) }],
-              payment_source: { paypal: { experience_context: { return_url: p.returnUrl, cancel_url: p.returnUrl, user_action: 'PAY_NOW', shipping_preference: 'NO_SHIPPING' } } },
+              payment_source: card
+                ? { card: { number: '4111111111111111', expiry: '2030-12', security_code: '123', name: card, billing_address: { country_code: 'US', postal_code: '95131' } } }
+                : { paypal: { experience_context: { return_url: p.returnUrl, cancel_url: p.returnUrl, user_action: 'PAY_NOW', shipping_preference: 'NO_SHIPPING' } } },
             },
-            key(p.attempt),
+            { headers: { 'paypal-request-id': p.attempt, prefer: 'return=representation' } },
           ),
         );
       },
 
       async retrieve(reference) {
         const order = await send('GET', `/v2/checkout/orders/${reference}`);
-        if (!order) return null;
+        if (!order) {
+          // Once paid, we keep the id of the capture instead.
+          const c = await send('GET', `/v2/payments/captures/${reference}`);
+          return c && toPayment({ id: reference, purchase_units: [{ payments: { captures: [c] } }] });
+        }
         if (order.status !== 'APPROVED' || order.purchase_units?.[0]?.payments?.captures?.length) return toPayment(order);
         // The customer said yes on PayPal's page. The money only moves when we collect it.
         try {

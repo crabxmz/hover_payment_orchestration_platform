@@ -11,6 +11,7 @@ const PAGES = 'application/vnd.worldpay.payment_pages-v1.hal+json';
 export const worldpay: ChannelDefinition = {
   id: 'worldpay',
   name: 'Worldpay',
+  cards: true,
   flow: 'redirect',
   config: [
     { name: 'username', required: true, help: 'API username' },

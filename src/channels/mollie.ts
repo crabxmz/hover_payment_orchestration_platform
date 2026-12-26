@@ -27,6 +27,7 @@ function toRefund(r: any): ChannelRefund {
 export const mollie: ChannelDefinition = {
   id: 'mollie',
   name: 'Mollie',
+  cards: true,
   flow: 'redirect',
   config: [{ name: 'api_key', required: true, help: 'API key', pattern: { test: /^test_/, live: /^live_/ } }],
   create(config, { webhookUrl }) {

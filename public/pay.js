@@ -133,7 +133,7 @@ async function select(channel, view, panel) {
     const ctx = {
       payment: view.payment,
       merchant: view.merchant,
-      name: channel.name,
+      name: channel.page,
       config: channel.config,
       session: () => api('/session', { channel: channel.id }),
       confirm: (payment_method) => api('/confirm', { channel: channel.id, payment_method }),
@@ -163,7 +163,8 @@ $('submit').addEventListener('click', async () => {
   try {
     await plugins.get(selected).submit();
   } catch (e) {
-    showError(e.message);
+    const moved = await reoffer();
+    showError(moved ? `${e.message} You can try again below; we will use another bank connection.` : e.message);
     tell('failed', { payment: id, message: e.message });
   }
   setBusy(false);
@@ -194,26 +195,45 @@ async function start() {
   if (!p || settle(p)) return;
   // The embedded checkout sent the tab here on its way to a bank page (see embed.js).
   if (query.has('continue') && p.next_action?.type === 'redirect') return location.assign(p.next_action.url);
-  if (p.last_error) showError(p.last_error.message);
 
   $('loading').hidden = true;
   $('submit').textContent = `Pay ${money(p.amount, p.currency)}`;
+  // Coming back unpaid can change what routing recommends, so ask again.
+  draw(p === view.payment ? view : await api(''));
+  if (p.last_error) showError(p.last_error.message);
+  tell('ready', { payment: p.id });
+}
+
+let offered = '';
+function draw(view, prefer) {
+  offered = view.channels.map((c) => c.id).join();
+  plugins.clear();
+  for (const el of document.querySelectorAll('.channel')) el.remove();
+  $('channels').hidden = !view.channels.length;
+  $('submit').hidden = true;
+  $('pay').setAttribute('aria-busy', 'false');
   if (!view.channels.length) return showError('No way to pay is set up for this payment. Please contact the shop.');
-  view.channels.forEach((channel, i) => {
+  const first = view.channels.find((c) => c.id === prefer) ?? view.channels[0];
+  for (const channel of view.channels) {
     const box = document.createElement('div');
     box.className = 'channel';
     const label = document.createElement('label');
-    const radio = Object.assign(document.createElement('input'), { type: 'radio', name: 'channel', value: channel.id, checked: i === 0 });
-    const panel = Object.assign(document.createElement('div'), { className: 'panel', hidden: i !== 0 });
+    const radio = Object.assign(document.createElement('input'), { type: 'radio', name: 'channel', value: channel.id, checked: channel === first });
+    const panel = Object.assign(document.createElement('div'), { className: 'panel', hidden: channel !== first });
     label.append(radio, channel.name);
     box.append(label, panel);
     $('channels').append(box);
     radio.addEventListener('change', () => select(channel, view, panel));
-    if (i === 0) select(channel, view, panel);
-  });
-  $('channels').hidden = false;
-  tell('ready', { payment: p.id });
-  $('pay').setAttribute('aria-busy', 'false');
+    if (channel === first) select(channel, view, panel);
+  }
+}
+
+/** After a failed try, routing may offer another card processor in place of the one that said no. */
+async function reoffer() {
+  const view = await api('').catch(() => null);
+  if (!view || view.channels.map((c) => c.id).join() === offered) return false;
+  draw(view, view.channels.find((c) => !offered.split(',').includes(c.id))?.id);
+  return true;
 }
 
 start().catch((e) => {

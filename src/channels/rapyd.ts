@@ -13,6 +13,7 @@ const DISPUTE: Record<string, DisputeStatus> = { ACT: 'needs_response', RVW: 'un
 export const rapyd: ChannelDefinition = {
   id: 'rapyd',
   name: 'Rapyd',
+  cards: true,
   flow: 'redirect',
   needs: ['country'],
   config: [

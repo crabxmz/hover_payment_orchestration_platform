@@ -19,6 +19,7 @@ const toDispute = (state: string): DisputeStatus =>
 export const square: ChannelDefinition = {
   id: 'square',
   name: 'Square',
+  cards: true,
   flow: 'redirect',
   config: [
     { name: 'access_token', required: true, help: 'Access token of your application' },

@@ -89,6 +89,7 @@ function toDispute(t: any): DisputeStatus {
 export const yuno: ChannelDefinition = {
   id: 'yuno',
   name: 'Yuno',
+  cards: true,
   needs: ['country'], // Yuno routes by country
   config: [
     { name: 'public_api_key', required: true, help: 'public-api-key from Dashboard > Developers > Credentials', pattern: { test: /^(?!prod_)/, live: /^prod_/ } },

@@ -34,6 +34,7 @@ export async function start(env: Record<string, string> = {}, { key = KEY } = {}
   }
   const get = (path: string, headers?: Record<string, string>) => req('GET', path, undefined, headers);
   const post = (path: string, body: unknown = {}, headers?: Record<string, string>) => req('POST', path, body, headers);
+  const put = (path: string, body: unknown) => req('PUT', path, body);
   /** Create and pay in one call. */
   const pay = async (token: string, more: Record<string, unknown> = {}, channel = 'simulator') =>
     (await post('/v1/payments', { amount: 1000, currency: 'usd', channel, payment_method: { token }, ...more })).body;
@@ -42,7 +43,7 @@ export async function start(env: Record<string, string> = {}, { key = KEY } = {}
     await new Promise((r) => server.close(r));
     await db.close();
   };
-  return { url, db, service, registry, get, post, pay, stop };
+  return { url, db, service, registry, get, post, put, pay, stop };
 }
 
 const realFetch = globalThis.fetch;

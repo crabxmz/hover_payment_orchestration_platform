@@ -134,6 +134,8 @@ export interface ChannelDefinition {
   modes?: Mode[];
   /** `redirect`: the customer pays on the channel's hosted page. No token and no plugin needed. Default: `token`. */
   flow?: 'token' | 'redirect';
+  /** The customer sees "a card form", not a brand. Routing may swap such channels for one another at checkout. */
+  cards?: true;
   /** Fields the channel cannot do without. It is hidden for payments that lack them. */
   needs?: ('country' | 'customer.email' | 'customer.first_name' | 'customer.last_name' | 'customer.document')[];
   /** Leave out if the channel takes most currencies. */

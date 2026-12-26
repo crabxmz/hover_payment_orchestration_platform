@@ -16,6 +16,7 @@ function toRefund(r: any): ChannelRefund {
 export const xendit: ChannelDefinition = {
   id: 'xendit',
   name: 'Xendit',
+  cards: true,
   flow: 'redirect',
   currencies: ['IDR', 'PHP', 'THB', 'VND', 'MYR', 'SGD', 'USD'],
   config: [
