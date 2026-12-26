@@ -225,3 +225,28 @@ test('verify: passes on a healthy sandbox, reports a broken one, never charges i
   assert.equal((await verifyChannel(live, 'stripe', 'live')).ok, true);
   assert.deepEqual(api.calls.map((c) => c.method), ['GET']);
 });
+
+test('airwallex: capture later, and a repeated request is not a failure', async () => {
+  let session: any;
+  const s = await boot({ AIRWALLEX_TEST_CLIENT_ID: 'a', AIRWALLEX_TEST_API_KEY: 'b' }, (c) => {
+    const p = c.url.pathname;
+    if (p.endsWith('/login')) return { body: { token: 't' } };
+    if (p.endsWith('/account')) return { body: { id: 'acct_1' } };
+    const body = c.body ? JSON.parse(c.body) : {};
+    // The first answer got lost; the retry is told that the session exists.
+    if (p.endsWith('/checkout_sessions/create')) return ((session = body), { status: 400, body: { code: 'duplicate_request_id', message: 'x', details: { id: 'bco_1' } } });
+    if (p.endsWith('/bco_1')) return { body: { id: 'bco_1', status: session.paid ? 'COMPLETED' : 'ACTIVE', url: 'https://x.test/', payment_intent_id: 'int_1' } };
+    const intent = { id: 'int_1', currency: 'USD' };
+    if (p.endsWith('/capture')) return { body: { ...intent, status: 'SUCCEEDED', captured_amount: body.amount } };
+    return { body: { ...intent, status: 'REQUIRES_CAPTURE', captured_amount: 0 } };
+  });
+  const p = (await s.post('/v1/payments', { amount: 4200, currency: 'USD', capture_method: 'manual', channel: 'airwallex' })).body;
+  assert.equal(p.status, 'requires_action', JSON.stringify(p));
+  assert.equal(session.payment_options.auto_capture, false);
+  assert.deepEqual([session.account_id, session.line_items[0].price.unit_amount, session.payment_intent_data.merchant_order_id], ['acct_1', 42, `${p.id}:1`]);
+  session.paid = true;
+  const held = (await s.post(`/v1/payments/${p.id}/sync`)).body;
+  assert.deepEqual([held.status, held.amount_captured, held.reference], ['authorized', 0, 'int_1']);
+  const done = (await s.post(`/v1/payments/${p.id}/capture`, { amount: 3000 })).body;
+  assert.deepEqual([done.status, done.amount_captured], ['succeeded', 3000]);
+});

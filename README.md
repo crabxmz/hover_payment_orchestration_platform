@@ -169,7 +169,7 @@ It runs against the channel's real sandbox. Where the channel has test tokens (S
 | PayPal | its page | | | yes | **payments, refunds, declines** with PayPal's test card; its page opens, but no buyer has paid on it yet |
 | Adyen | its page | | yes | yes | login only |
 | Checkout.com | its page | `country` | yes | yes | login only |
-| Airwallex | its page | | | yes | not yet: its firewall blocked our server |
+| Airwallex | its page | | yes | yes | **payments, 3D Secure, declines, capture later, void, refunds** |
 | Square | its page | | | yes | login only |
 | Klarna | its page | `country` | | | login only |
 | Mollie | its page | | | | login only |
@@ -193,7 +193,7 @@ Good to know:
 
 - **PayPal** money moves only when we collect it after the customer's approval. That happens when they come back, on the webhook, or on `sync`.
 - **Adyen** reports results only by webhook, so set it up first..
-- **Airwallex** payment links do not send the customer back to the shop.
+- **Airwallex** uses its Checkout Sessions. Refunds stay `pending` until Airwallex has settled them. Subscribe the webhook to `checkout_session.*`, `payment_intent.*`, `refund.*` and `payment_dispute.*`.
 - **Checkout.com, Worldpay, Rapyd, dLocal, Paystack, Flutterwave:** an open payment page cannot be closed from outside. Until it is paid or expires, the customer cannot switch to another channel for that payment. This prevents double charges.
 - **Razorpay, Worldpay, Paystack, Flutterwave** cannot tell a repeated refund request from a new one. If the reply to a refund is lost, we do not send it again; check their dashboard.
 

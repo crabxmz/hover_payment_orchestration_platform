@@ -27,6 +27,8 @@ export class ChannelError extends Error {
   kind: ChannelErrorKind;
   code: string;
   ambiguous: boolean;
+  /** The channel's own extra data, for the adapter to look at. */
+  details?: any;
   constructor(kind: ChannelErrorKind, code: string, message: string, ambiguous = false) {
     super(message);
     this.kind = kind;

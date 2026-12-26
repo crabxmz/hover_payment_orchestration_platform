@@ -69,7 +69,7 @@ export function rest(
   name: string,
   base: string,
   headers: (method: string, path: string, body: string) => Record<string, string> | Promise<Record<string, string>>,
-  explain: (body: any) => { code?: unknown; message?: unknown; declined?: boolean } | undefined,
+  explain: (body: any) => { code?: unknown; message?: unknown; declined?: boolean; details?: unknown } | undefined,
 ): Send {
   return async (method, path, data, opts = {}) => {
     const body = data === undefined ? '' : JSON.stringify(data);
@@ -83,7 +83,9 @@ export function rest(
     if (r.status < 300) return r.body;
     if (r.status === 404 && method === 'GET') return null;
     const e = explain(r.body);
-    throw new ChannelError(e?.declined ? 'declined' : 'invalid', String(e?.code ?? r.status), String(e?.message ?? `${name} returned HTTP ${r.status}`));
+    const error = new ChannelError(e?.declined ? 'declined' : 'invalid', String(e?.code ?? r.status), String(e?.message ?? `${name} returned HTTP ${r.status}`));
+    error.details = e?.details;
+    throw error;
   };
 }
 

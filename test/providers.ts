@@ -167,16 +167,28 @@ export const providers: Provider[] = [
       closes: true,
       answer(c, s) {
         const p = c.url.pathname;
-        const link = () => ({ id: s.page, url: 'https://pay-demo.airwallex.com/x', active: !s.closed && !s.ended && !s.paid, latest_successful_payment_intent_id: s.paid ? s.pay : undefined });
         if (p.endsWith('/login')) return { status: 201, body: { token: 't' } };
-        if (p.endsWith('/payment_links/create')) return open(s, j(c).reference, j(c).amount, j(c).currency), { status: 201, body: link() };
-        if (p.endsWith('/deactivate')) return (s.closed = true), { body: link() };
-        if (p.endsWith(s.page)) return { body: link() };
-        if (p.endsWith('/refunds/create')) return { status: 201, body: { id: back(s, j(c).amount, j(c).request_id).id, status: 'RECEIVED' } };
+        if (p.endsWith('/account')) return { body: { id: 'acct_1' } };
+        const session = () => ({ id: s.page, status: s.paid ? 'COMPLETED' : s.ended ? 'EXPIRED' : s.closed ? 'CANCELLED' : 'ACTIVE', url: 'https://checkout.sandbox.airwallex.com/c', payment_intent_id: s.paid ? s.pay : undefined });
+        if (p.endsWith('/checkout_sessions/create')) {
+          open(s, j(c).payment_intent_data.merchant_order_id, j(c).line_items[0].price.unit_amount, j(c).currency);
+          s.pay = `int_${s.pay}`;
+          return { status: 201, body: session() };
+        }
+        if (p.endsWith('/cancel')) return (s.closed = true), { body: {} };
+        if (p.endsWith(s.page)) return { body: session() };
+        if (p.endsWith(s.pay)) return { body: { id: s.pay, status: 'SUCCEEDED', captured_amount: s.amount, currency: s.currency } };
+        if (p.endsWith('/refunds/create')) {
+          // The real one does not repeat its answer; it refuses.
+          const before = s.refunds.find((r) => r.ours === j(c).request_id);
+          if (before) return { status: 400, body: { code: 'duplicate_request', message: 'duplicate', details: {} } };
+          return { status: 201, body: { id: back(s, j(c).amount, j(c).request_id).id, status: 'RECEIVED' } };
+        }
+        if (p.endsWith('/pa/refunds')) return { body: { items: s.refunds.map((r) => ({ id: r.id, status: 'ACCEPTED', metadata: { hover_refund: r.ours } })) } };
         const r = s.refunds.find((r) => p.endsWith(r.id));
         return r ? { body: { id: r.id, status: r.done ? 'SETTLED' : 'ACCEPTED' } } : no;
       },
-      paidHook: (s) => hook('payment_link.paid', { id: s.page, metadata: { hover_attempt: s.attempt } }),
+      paidHook: (s) => hook('checkout_session.completed', { id: s.page, metadata: { hover_attempt: s.attempt } }),
       refundHook: (s, r) => hook('refund.settled', { id: r.id, status: 'SETTLED', amount: r.amount, currency: s.currency, payment_intent_id: s.pay, metadata: { hover_refund: r.ours } }),
       disputeHook: (s, st) => hook('payment_dispute.x', { id: `dst_${s.pay}`, payment_intent_id: s.pay, amount: s.amount, currency: s.currency, status: { open: 'REQUIRES_RESPONSE', won: 'WON', lost: 'LOST' }[st] }),
     } satisfies Provider;

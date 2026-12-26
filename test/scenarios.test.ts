@@ -179,7 +179,11 @@ function run(p: Provider) {
     if (def.resendRefunds === false) {
       assert.equal(again.body.error.code, 'manual_check_needed');
       assert.equal(s.refunds.length, 1, 'sent once only');
-    } else assert.equal(again.status, 200);
+    } else {
+      assert.equal(again.status, 200, JSON.stringify(again.body));
+      assert.notEqual(again.body.status, 'failed');
+      assert.equal((await read(c.id)).amount_refunded, 5000, 'still reserved');
+    }
   });
 
   test('chargeback: opened, then won; an old message does not reopen it', { skip: !p.disputeHook && 'not reported by this adapter' }, async () => {
