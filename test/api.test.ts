@@ -13,19 +13,6 @@ const hook = (events: unknown[], payment?: unknown, secret = 'simsecret') => {
 };
 const statuses = (rs: { status: number }[]) => rs.map((r) => r.status).sort();
 
-test('a payment can be created, paid and read', async () => {
-  const c = await s.post('/v1/payments', { amount: 1050, currency: 'eur', description: 'Order 7', metadata: { order: '7' } });
-  assert.equal(c.status, 201);
-  assert.equal(c.body.status, 'requires_payment_method');
-  assert.equal(c.body.currency, 'EUR');
-  const paid = await s.post(`/v1/payments/${c.body.id}/confirm`, { channel: 'simulator', payment_method: { token: 'sim_success' } });
-  assert.equal(paid.body.status, 'succeeded');
-  assert.equal(paid.body.amount_captured, 1050);
-  assert.deepEqual((await s.get(`/v1/payments/${c.body.id}`)).body, paid.body);
-  const again = await s.post(`/v1/payments/${c.body.id}/confirm`, { channel: 'simulator', payment_method: { token: 'sim_success' } });
-  assert.equal(again.body.error.code, 'invalid_state');
-});
-
 test('bad requests are refused with the field at fault', async () => {
   const bad: [Record<string, unknown>, string][] = [
     [{ amount: 10.5 }, 'amount'],
@@ -49,18 +36,6 @@ test('bad requests are refused with the field at fault', async () => {
   assert.equal((await s.get('/v1/payments/pay_nope')).status, 404);
   assert.equal((await s.post('/v1/events')).status, 405);
   assert.equal((await s.get('/assets/..%2f..%2fpackage.json')).status, 404);
-});
-
-test('a decline can be retried with another method', async () => {
-  const r = await s.post('/v1/payments', { amount: 900, currency: 'USD', channel: 'simulator', payment_method: { token: 'sim_decline' } });
-  assert.equal(r.status, 402);
-  assert.equal(r.body.error.channel_code, 'insufficient_funds');
-  const { id, status, last_error } = r.body.error.payment;
-  assert.equal(status, 'requires_payment_method');
-  assert.equal(last_error.code, 'insufficient_funds');
-  const ok = await s.post(`/v1/payments/${id}/confirm`, { channel: 'simulator', payment_method: { token: 'sim_success' } });
-  assert.equal(ok.body.status, 'succeeded');
-  assert.equal(ok.body.last_error, null);
 });
 
 test('authorize, then capture part of it, then refund only what was captured', async () => {

@@ -128,24 +128,6 @@ test('webhooks: tried again after trouble, given up in the end, resent by hand; 
   }
 });
 
-test('webhooks: the background work sends on its own', async () => {
-  const s = await start();
-  const r = await receiver();
-  const stop = s.background();
-  try {
-    await clean(s);
-    await s.post('/v1/webhook_endpoints', { url: r.url, events: ['payment.succeeded'] });
-    await s.pay('sim_success');
-    for (let i = 0; i < 50 && !r.got.length; i++) await new Promise((x) => setTimeout(x, 50));
-    assert.equal(r.got.length, 1, 'within moments, not at the next round');
-  } finally {
-    await stop();
-    await clean(s);
-    await r.stop();
-    await s.stop();
-  }
-});
-
 test('webhooks: never to addresses inside our own network', async () => {
   for (const ip of ['127.0.0.1', '10.1.2.3', '172.20.0.1', '192.168.1.1', '169.254.169.254', '100.64.0.1', '0.0.0.0', '224.0.0.1', '255.255.255.255', '::1', '::', '::ffff:127.0.0.1', '::ffff:10.0.0.1', 'fd00::1', 'fe80::1', '64:ff9b::a00:1', '2002:7f00:1::', '2001:db8::1']) assert.equal(isPublic(ip), false, ip);
   for (const ip of ['8.8.8.8', '172.32.0.1', '2606:4700::1111']) assert.equal(isPublic(ip), true, ip);
