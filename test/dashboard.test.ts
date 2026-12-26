@@ -109,7 +109,7 @@ test('channel limits hold for rules, for a channel named directly and at checkou
     assert.equal(await why(), undefined);
 
     const shown = (await s.get('/v1/channels')).body.data;
-    assert.deepEqual(shown.find((c: any) => c.id === 'simulator').settings, { active: true, currencies: null, countries: null });
+    assert.deepEqual(shown.find((c: any) => c.id === 'simulator').settings, { active: true, currencies: null, countries: null, installments: null });
     assert.equal(shown.find((c: any) => c.id === 'adyen').settings, null);
     for (const [path, body, status] of [['simulator', { countries: ['UK'] }, 400], ['simulator', { countries: [] }, 400], ['simulator', { active: 'no' }, 400], ['simulator', { country: ['US'] }, 400], ['mollie', { currencies: ['KWD'] }, 200], ['adyen', { active: false }, 404]] as const)
       assert.equal((await s.put(`/v1/channels/${path}`, body)).status, status, `${path} ${JSON.stringify(body)}`);

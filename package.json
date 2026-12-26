@@ -4,16 +4,30 @@
   "private": true,
   "type": "module",
   "description": "One small payments API in front of many payment channels.",
-  "engines": { "node": ">=22.18" },
+  "engines": {
+    "node": ">=22.18"
+  },
   "scripts": {
     "start": "node --env-file-if-exists=.env src/server.ts",
     "dev": "node --env-file-if-exists=.env --watch src/server.ts",
     "verify": "node --env-file-if-exists=.env src/verify-cli.ts",
     "staff": "node --env-file-if-exists=.env src/staff-cli.ts",
+    "test:visual": "node test/visual/run.ts",
+    "demo": "node test/visual/demo.ts",
     "example": "node --env-file-if-exists=.env examples/shop.ts",
     "typecheck": "tsc",
     "test": "node --test --test-concurrency=1 'test/*.test.ts'"
   },
-  "dependencies": { "pg": "^8.23.1" },
-  "devDependencies": { "@types/node": "^22.0.0", "@types/pg": "^8.0.0", "typescript": "^7.1.2" }
+  "dependencies": {
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/pg": "^8.0.0",
+    "@types/pngjs": "^6.0.5",
+    "pixelmatch": "^8.0.0",
+    "playwright-core": "^1.66.1",
+    "pngjs": "^7.0.0",
+    "typescript": "^7.1.2"
+  }
 }

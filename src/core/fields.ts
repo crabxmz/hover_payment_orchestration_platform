@@ -120,8 +120,10 @@ export interface ChannelSettings {
   active: boolean;
   currencies: string[] | null;
   countries: string[] | null;
+  /** Offer up to this many monthly parts. Null: do not offer. */
+  installments: number | null;
 }
-export const NO_LIMITS: ChannelSettings = { active: true, currencies: null, countries: null };
+export const NO_LIMITS: ChannelSettings = { active: true, currencies: null, countries: null, installments: null };
 
 export function parseChannelSettings(b: Record<string, unknown>, now: ChannelSettings, takes: string[] | undefined): ChannelSettings {
   const out = { ...now };
@@ -135,7 +137,10 @@ export function parseChannelSettings(b: Record<string, unknown>, now: ChannelSet
       out[k] = v && [...new Set((v as unknown[]).map((x, i) => fieldValue(f, x, `${k}[${i}]`)))].sort();
       const alien = k === 'currencies' && takes && out.currencies?.find((c) => !takes.includes(c));
       if (alien) throw invalid(`This channel does not take ${alien}. It takes ${takes.join(', ')}`, k);
-    } else throw invalid(`Unknown field "${k}". Known: active, currencies, countries`, k);
+    } else if (k === 'installments') {
+      if (v !== null && (!Number.isInteger(v) || (v as number) < 2 || (v as number) > 48)) throw invalid('installments must be a whole number from 2 to 48, or null for none', k);
+      out.installments = v as number | null;
+    } else throw invalid(`Unknown field "${k}". Known: active, currencies, countries, installments`, k);
   }
   return out;
 }

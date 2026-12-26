@@ -68,6 +68,9 @@ function finish(title, text, link) {
   }
 }
 
+// What was wrong is being put right.
+$('channels').addEventListener('input', () => showError());
+
 /** Show the payment's state. Returns true when the customer is done here. */
 function settle(p) {
   if (p.status === 'succeeded' || p.status === 'authorized') {
@@ -135,6 +138,8 @@ async function select(channel, view, panel) {
       merchant: view.merchant,
       name: channel.page,
       config: channel.config,
+      maxInstallments: channel.max_installments,
+      plans: async (payment_method) => (await api('/installments', { channel: channel.id, payment_method })).data,
       session: () => api('/session', { channel: channel.id }),
       confirm: (payment_method) => api('/confirm', { channel: channel.id, payment_method }),
       follow,

@@ -6,8 +6,11 @@ import { safeEqual } from './channels/http.ts';
 import type { Registry } from './channels/index.ts';
 import { EVIDENCE_CATEGORIES, type Evidence, type Mode, type PaymentMethod } from './channels/types.ts';
 import type { Config } from './config.ts';
-import { catalog, NO_LIMITS, parseRoutingData, type RoutingData } from './core/fields.ts';
+import { catalog, FIELDS, NO_LIMITS, parseRoutingData, type RoutingData } from './core/fields.ts';
 import { Service, type CreateParams } from './core/service.ts';
+import { Insights } from './core/insights.ts';
+import { policies } from './core/policies.ts';
+import { MAPPED, Settlements, type Mapping } from './core/settlements.ts';
 import { parseRuleset, type Ruleset } from './core/routing.ts';
 import { actorOf, allows, Staff, type Actor, type Role } from './core/staff.ts';
 import type { Db, Row } from './db.ts';
@@ -43,6 +46,8 @@ export function createApp(config: Config, db: Db, registry: Registry) {
   const edit = add('editor');
   const admin = add('admin');
   const staff = new Staff(db);
+  const insights = new Insights(service);
+  const settlements = new Settlements(db);
   const by = (r: Req): Actor => (r.staff ? actorOf(r.staff) : { type: 'api_key' });
   const open = add('open');
   const ok = (body: unknown, status = 200): Result => ({ status, body });
@@ -108,7 +113,13 @@ export function createApp(config: Config, db: Db, registry: Registry) {
   view('GET', '/v1/routing/stats', async (r) => ok(await service.routingStats(r.mode, int(r.query.get('days') ?? 30, 'days', 1, 365))));
   api('POST', '/v1/payments/:id/capture', async (r) => {
     const p = await service.find('payments', r.params[0]!, r.mode);
-    return ok(service.payment(await service.capture(p, optionalAmount(r.body))));
+    return ok(service.payment(await service.capture(p, optionalAmount(r.body), bool(r.body.final ?? true, 'final'))));
+  });
+  api('GET', '/v1/payments/:id/captures', async (r) => ok(await service.captures((await service.find('payments', r.params[0]!, r.mode)).id)));
+  api('POST', '/v1/payments/:id/installments', async (r) => {
+    const p = await service.find('payments', r.params[0]!, r.mode);
+    const c = confirmParams(r.body);
+    return ok({ object: 'list', data: await service.installmentPlans(p, c.channel, c.method), has_more: false });
   });
   api('POST', '/v1/payments/:id/void', async (r) => ok(service.payment(await service.void(await service.find('payments', r.params[0]!, r.mode)))));
   api('POST', '/v1/payments/:id/sync', async (r) => ok(service.payment(await service.sync(await service.find('payments', r.params[0]!, r.mode)))));
@@ -116,7 +127,7 @@ export function createApp(config: Config, db: Db, registry: Registry) {
   api('POST', '/v1/refunds', async (r) => {
     const p = await service.find('payments', str(r.body.payment, 'payment', 64), r.mode);
     const reason = oneOf(r.body.reason ?? 'requested_by_customer', 'reason', ['duplicate', 'fraudulent', 'requested_by_customer'] as const);
-    return ok(service.view('refunds', await service.refund(p, optionalAmount(r.body), reason)), 201);
+    return ok(service.view('refunds', await service.refund(p, optionalAmount(r.body), reason, by(r))), 201);
   });
   api('GET', '/v1/refunds', async (r) => ok(await service.list('refunds', r.mode, page(r))));
   api('GET', '/v1/refunds/:id', async (r) => ok(service.view('refunds', await service.find('refunds', r.params[0]!, r.mode))));
@@ -129,6 +140,29 @@ export function createApp(config: Config, db: Db, registry: Registry) {
     return ok(service.view('disputes', await service.submitEvidence(d, evidenceParams(r.body))));
   }, 8 * 1024 * KB);
   api('POST', '/v1/disputes/:id/accept', async (r) => ok(service.view('disputes', await service.acceptDispute(await service.find('disputes', r.params[0]!, r.mode)))));
+
+  // Settlement files, as downloaded from the channel.
+  view('GET', '/v1/settlements', async (r) => ok(await settlements.list(r.mode)));
+  view('GET', '/v1/settlements/:id', async (r) => ok(await settlements.get(r.mode, r.params[0]!)));
+  edit('POST', '/v1/settlements', async (r) => {
+    const channel = str(r.body.channel, 'channel', 64);
+    if (!registry.get(channel, r.mode)) throw invalid(`Channel "${channel}" is not connected in ${r.mode} mode`, 'channel');
+    const mapping = optional(r.body.mapping, (v) => {
+      const m = object(v, 'mapping');
+      for (const k of Object.keys(m)) if (!(MAPPED as readonly string[]).includes(k)) throw invalid(`mapping has an unknown field "${k}". Known: ${MAPPED.join(', ')}`, 'mapping');
+      for (const k of ['reference', 'currency', 'gross']) str(m[k], `mapping.${k}`, 200);
+      return m as Mapping;
+    });
+    const added: any = await settlements.add(r.mode, { channel, name: str(r.body.name, 'name', 200), content: str(r.body.content, 'content', 20 * 1024 * KB), mapping: mapping ?? undefined, dryRun: bool(r.body.dry_run ?? false, 'dry_run') });
+    if (added.object === 'settlement') await service.note('settlement.imported', r.mode, { id: added.id, name: added.name, channel, lines: added.lines }, by(r));
+    return ok(added, added.object === 'settlement' ? 201 : 200);
+  }, 24 * 1024 * KB);
+  edit('DELETE', '/v1/settlements/:id', async (r) => {
+    const s = await settlements.remove(r.mode, r.params[0]!);
+    await service.note('settlement.removed', r.mode, { id: s.id, name: s.name, channel: s.channel, lines: s.lines }, by(r));
+    return ok({ id: s.id, object: 'settlement', deleted: true });
+  });
+  view('GET', '/v1/policies', async (r) => ok(await policies(service, r.mode, config.policyUrl)));
 
   api('GET', '/v1/events', async (r) => ok(await service.list('events', r.mode, page(r))));
   api('GET', '/v1/events/:id', async (r) => ok(service.view('events', await service.find('events', r.params[0]!, r.mode))));
@@ -154,7 +188,7 @@ export function createApp(config: Config, db: Db, registry: Registry) {
           enabled: Boolean(ch),
           settings: ch ? (limits[d.id] ?? NO_LIMITS) : null,
           processor: ch ? (ch.processor ?? d.id) : null,
-          capabilities: mover ? { capture: !!mover.capture, void: !!mover.void, refund: !!mover.refund, dispute_evidence: !!mover.submitEvidence, dispute_accept: !!mover.acceptDispute } : null,
+          capabilities: mover ? { capture: !!mover.capture, multiple_captures: !!mover.multiCapture, installments: !!(mover.installmentPlans || ch!.cardForm && d.id === 'mercado_pago'), card_form: !!ch!.cardForm, void: !!mover.void, refund: !!mover.refund, dispute_evidence: !!mover.submitEvidence, dispute_accept: !!mover.acceptDispute } : null,
           webhook_url: ch && !ch.processor ? `${config.baseUrl}/webhooks/${r.mode}/${d.id}` : null,
         };
       }),
@@ -237,7 +271,6 @@ export function createApp(config: Config, db: Db, registry: Registry) {
     const p = await checkoutPayment(r);
     const mode: Mode = p.livemode ? 'live' : 'test';
     const allowed: string[] | null = p.channels ? JSON.parse(p.channels) : null;
-    const info = service.info(p);
     const { best, card } = await cardChoice(p);
     const limits = await service.limits(mode);
     const channels = registry
@@ -247,7 +280,12 @@ export function createApp(config: Config, db: Db, registry: Registry) {
       .sort((a, b) => (best ? Number(b.cards ?? false) - Number(a.cards ?? false) : 0)) // it keeps its place when the processor changes
       .filter((d) => !allowed || allowed.includes(d.id))
       .filter((d) => !service.unfit(p, d.id, limits))
-      .map((d) => ({ id: d.id, name: best && d.cards ? 'Card and more' : d.name, page: d.name, flow: d.flow ?? 'token', config: registry.get(d.id, mode)!.clientConfig?.(info) ?? {} }));
+      .map((d) => {
+        const ch = registry.get(d.id, mode)!;
+        const own = service.info(p, limits[d.id]);
+        // `cardForm`: the customer types the card here, in fields that belong to the channel.
+        return { id: d.id, name: best && d.cards && d.id !== 'stripe' ? 'Card' : d.name, page: d.name, flow: ch.cardForm ? 'token' : (d.flow ?? 'token'), max_installments: own.maxInstallments ?? 1, config: ch.clientConfig?.(own) ?? {} };
+      });
     return ok({ merchant: config.merchantName, payment: customerView(p), channels });
   });
   open('POST', '/checkout/:id/session', async (r) => {
@@ -255,6 +293,11 @@ export function createApp(config: Config, db: Db, registry: Registry) {
     const ch = await service.channelFor(p, str(r.body.channel, 'channel', 64));
     if (!ch.clientSession) throw invalid('This channel has no client session', 'channel');
     return ok(await forCustomer(ch.clientSession(service.info(p))));
+  });
+  open('POST', '/checkout/:id/installments', async (r) => {
+    const p = await checkoutPayment(r);
+    const c = confirmParams(r.body);
+    return ok({ data: await forCustomer(service.installmentPlans(p, c.channel, c.method)) });
   });
   open('POST', '/checkout/:id/confirm', async (r) => {
     const p = await checkoutPayment(r);
@@ -337,6 +380,30 @@ export function createApp(config: Config, db: Db, registry: Registry) {
     return ok({ name, email });
   });
   view('POST', '/dashboard/password', async (r) => signedIn(await staff.changePassword(r.staff!, r.mode, r.body.current, r.body.password)));
+  const days = (r: Req) => int(r.query.get('days') ?? 30, 'days', 1, 365);
+  view('GET', '/dashboard/overview', async (r) => ok(await insights.overview(r.mode, days(r))));
+  view('GET', '/dashboard/disputes', async (r) => ok(await insights.disputes(r.mode)));
+  view('GET', '/dashboard/payments', async (r) => {
+    const q = (k: string) => r.query.get(k)?.trim() || undefined;
+    return ok(await insights.payments(r.mode, { status: q('status'), channel: q('channel'), search: q('search'), before: q('before') }));
+  });
+  view('GET', '/dashboard/payments/:id', async (r) => ok(await insights.payment(r.mode, r.params[0]!)));
+
+  // Moving money from the dashboard is a permission of its own, whatever the role.
+  const move = (path: string, run: (r: Req, by: Actor) => Promise<unknown>, limit?: number) =>
+    view('POST', path, async (r) => {
+      if (!r.staff!.money) throw new ApiError(403, 'forbidden', 'Your account may not move money. Ask an admin who may');
+      await run(r, by(r));
+      return ok({ done: true });
+    }, limit);
+  const payment = (r: Req) => service.find('payments', r.params[0]!, r.mode);
+  const dispute = (r: Req) => service.find('disputes', r.params[0]!, r.mode);
+  move('/dashboard/payments/:id/refund', async (r, by) => service.refund(await payment(r), optionalAmount(r.body), oneOf(r.body.reason, 'reason', ['duplicate', 'fraudulent', 'requested_by_customer'] as const), by));
+  move('/dashboard/payments/:id/capture', async (r, by) => service.capture(await payment(r), optionalAmount(r.body), bool(r.body.final ?? true, 'final'), by));
+  move('/dashboard/payments/:id/void', async (r, by) => service.void(await payment(r), by));
+  move('/dashboard/disputes/:id/evidence', async (r, by) => service.submitEvidence(await dispute(r), evidenceParams(r.body), by), 8 * 1024 * KB);
+  move('/dashboard/disputes/:id/accept', async (r, by) => service.acceptDispute(await dispute(r), by));
+
   view('GET', '/dashboard/activity', async (r) => ok(await service.activity(r.mode, r.query.get('before') ?? undefined)));
 
   const link = ({ token, ...rest }: { token: string }) => ({ ...rest, link: `${config.baseUrl}/dashboard#invite=${token}` });
@@ -418,9 +485,12 @@ export function createApp(config: Config, db: Db, registry: Registry) {
         throw invalid('The request body is not valid JSON');
       }
       if (typeof body !== 'object' || body === null || Array.isArray(body)) throw invalid('The request body must be a JSON object');
+      refuseCardData(body);
     }
     const r: Req = { params: route.pattern.exec(url.pathname)!.slice(1), query: url.searchParams, headers: req.headers, raw, body, ...auth };
-    return route.kind !== 'open' && !auth.staff && route.method === 'POST' ? idempotent(route, url.pathname, r) : route.run(r);
+    // Answers with sign-in links or sessions must not be kept for replay.
+    const keep = !auth.staff || /^\/dashboard\/(payments|disputes)\//.test(url.pathname);
+    return route.kind !== 'open' && keep && route.method === 'POST' ? idempotent(route, url.pathname, r) : route.run(r);
   }
 
   const handler = async (req: IncomingMessage, res: ServerResponse) => {
@@ -465,6 +535,10 @@ async function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
 
 function str(v: unknown, param: string, max: number): string {
   if (typeof v !== 'string' || !v.trim() || v.length > max) throw invalid(`${param} must be text of 1 to ${max} characters`, param);
+  return v;
+}
+function bool(v: unknown, param: string): boolean {
+  if (typeof v !== 'boolean') throw invalid(`${param} must be true or false`, param);
   return v;
 }
 function object(v: unknown, param: string): Record<string, any> {
@@ -524,20 +598,32 @@ function createParams(b: Record<string, any>, registry: Registry, mode: Mode): C
     }),
     metadata,
     routing_data: optional(b.routing_data, parseRoutingData),
+    max_installments: optional(b.max_installments, (v) => int(v, 'max_installments', 1, 48)),
     return_url: optional(b.return_url, (v) => webUrl(v, 'return_url')),
   };
 }
 
+const NETWORKS = FIELDS.find((f) => f.id === 'card_network')!.values!;
 function confirmParams(b: Record<string, any>): { channel: string; method: PaymentMethod } {
   const channel = str(b.channel, 'channel', 64);
   const m = b.payment_method;
   // Channels with a hosted page need none; the core rejects a missing token for the others.
   if (m === undefined) return { channel, method: { token: '' } };
   if (typeof m !== 'object' || m === null) throw invalid('payment_method must be an object with a token', 'payment_method');
+  const more = { installments: optional(m.installments, (v) => int(v, 'payment_method.installments', 1, 48)) ?? undefined, network: optional(m.network, (v) => oneOf(v, 'payment_method.network', NETWORKS)) ?? undefined };
   if (m.card !== undefined || m.number !== undefined || (typeof m.token === 'string' && looksLikeCard(m.token)))
     throw invalid('Never send card numbers here. Send the token made by the channel in the browser', 'payment_method');
   if (typeof m.token !== 'object' || m.token === null) str(m.token, 'payment_method.token', 20_000);
-  return { channel, method: { token: m.token, session: optional(m.session, (v) => str(v, 'payment_method.session', 255)) ?? undefined } };
+  return { channel, method: { token: m.token, session: optional(m.session, (v) => str(v, 'payment_method.session', 255)) ?? undefined, ...more } };
+}
+
+/** Card details have no business here under any name. Refuse them before anything is stored or logged. */
+function refuseCardData(v: unknown): void {
+  if (typeof v !== 'object' || v === null) return;
+  for (const [k, x] of Object.entries(v)) {
+    if (/^(card_?number|pan|cvc2?|cvv2?|card_?security_?code)$/i.test(k)) throw invalid(`Never send card details here ("${k}"). Send the token made by the channel in the browser`, k);
+    refuseCardData(x);
+  }
 }
 
 export function looksLikeCard(s: string): boolean {

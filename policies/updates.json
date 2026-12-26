@@ -1,0 +1,141 @@
+{
+  "reviewed": "2026-12-26",
+  "updates": [
+    {
+      "id": "visa-vamp-150",
+      "title": "Visa flags merchants from a 1.5% fraud and dispute ratio",
+      "summary": "The limit fell from 2.2% to 1.5% in the US, Canada, the EU and Asia-Pacific. It counts fraud reports plus disputes on online payments, and applies from 1,500 of them a month.",
+      "action": "Watch the ratio on the Chargebacks page. Refund clear mistakes before they become disputes.",
+      "topic": "chargebacks",
+      "effective": "2026-04-01",
+      "countries": ["US", "CA", "EEA", "AU", "NZ", "JP", "SG", "HK", "IN", "MY", "TH", "PH", "ID", "KR", "TW", "VN"],
+      "networks": ["visa"],
+      "sources": [{ "name": "Chargeflow", "url": "https://www.chargeflow.io/blog/what-are-visas-new-vamp-rules-a-2025-guide-for-merchants", "official": false }, { "name": "Dispute Ops Desk", "url": "https://disputeopsdesk.pro/guides/visa-vamp-2026", "official": false }]
+    },
+    {
+      "id": "visa-ce3-other-merchants",
+      "title": "Visa accepts purchases at other merchants as proof in fraud disputes",
+      "summary": "For online fraud disputes (reason 10.4), earlier undisputed purchases may now come from other merchants too. Before, only purchases at your own shop counted.",
+      "action": "Keep the IP address, device and account of every order. They are what links a disputed purchase to earlier ones.",
+      "topic": "chargebacks",
+      "effective": "2026-10-24",
+      "networks": ["visa"],
+      "sources": [{ "name": "Sift", "url": "https://sift.com/blog/visa-dispute-chargeback-evidence/", "official": false }, { "name": "PaymentBrief", "url": "https://paymentbrief.com/articles/visa-vcr-mastercard-chargeback-rules-2026/", "official": false }]
+    },
+    {
+      "id": "visa-cavv-reuse",
+      "title": "No reuse of 3-D Secure proof for split shipments in the US",
+      "summary": "Visa no longer lets US online merchants use one 3-D Secure proof again for later parts of a split shipment.",
+      "action": "If you capture in several parts, ask your channel whether later captures keep the fraud protection of the first.",
+      "topic": "captures",
+      "effective": "2026-07-25",
+      "countries": ["US"],
+      "networks": ["visa"],
+      "sources": [{ "name": "Chargeflow", "url": "https://www.chargeflow.io/blog/chargeback-news", "official": false }]
+    },
+    {
+      "id": "eu-psr",
+      "title": "EU: PSD3 and the Payment Services Regulation are adopted",
+      "summary": "Parliament gave its final approval on 15 December 2026. Publication is expected in early 2027. The rules start 20 days later, and most apply about 21 months after that, so likely from late 2028.",
+      "action": "Nothing changes at checkout yet. Plan a review of strong customer authentication and refund duties for 2028.",
+      "topic": "authentication",
+      "effective": null,
+      "expected": "Late 2028",
+      "countries": ["EEA"],
+      "sources": [{ "name": "Houthoff", "url": "https://www.houthoff.com/insights/news/psd3-and-psr-adopted-what-changes-for-the-payments-market/", "official": false }, { "name": "Adyen", "url": "https://www.adyen.com/knowledge-hub/psd3", "official": false }]
+    },
+    {
+      "id": "eu-ccd2",
+      "title": "EU: most pay-later and interest-free installments are now consumer credit",
+      "summary": "The second Consumer Credit Directive applies. Plans from a third party, such as Klarna, need credit checks, standard information and a 14-day right to withdraw. Several countries are late in writing it into national law.",
+      "action": "Check with your provider how it must be shown at checkout and in advertising in each country you sell to.",
+      "topic": "installments",
+      "effective": "2026-11-20",
+      "countries": ["EEA"],
+      "channels": ["klarna", "paypal"],
+      "sources": [{ "name": "Vixio", "url": "https://www.vixio.com/articles/bnpl-regulation", "official": false }, { "name": "ShopAppy", "url": "https://shopappy.com/payments/bnpl/eu-bnpl-credit-law-november-20", "official": false }]
+    },
+    {
+      "id": "uk-bnpl",
+      "title": "UK: buy now, pay later is regulated by the FCA",
+      "summary": "Interest-free credit from a third party is now regulated. Lenders need authorization, must check whether customers can afford it, and customers can go to the Financial Ombudsman.",
+      "action": "Offer pay-later only through a lender the FCA has authorized, and expect some customers to be turned down.",
+      "topic": "installments",
+      "effective": "2026-07-15",
+      "countries": ["GB"],
+      "channels": ["klarna", "paypal"],
+      "sources": [{ "name": "Payment Expert", "url": "https://paymentexpert.com/2026/09/07/bnpl-regulation-uk-what-is-changing/", "official": false }, { "name": "Vixio", "url": "https://www.vixio.com/articles/bnpl-regulation", "official": false }]
+    },
+    {
+      "id": "au-surcharge",
+      "title": "Australia: no more card surcharges",
+      "summary": "Shops can no longer add a fee for paying with eftpos, Visa or Mastercard; Amex and UnionPay follow the same date. The cap on what banks charge for consumer credit cards fell from 0.8% to 0.3%.",
+      "action": "Remove any card fee at checkout. Compare your fees on the Settlements page before and after October to see whether your channel passed the lower cost on.",
+      "topic": "fees",
+      "effective": "2026-10-01",
+      "countries": ["AU"],
+      "sources": [{ "name": "National Australia Bank", "url": "https://www.nab.com.au/business/payments-and-merchants/merchant-support-centre/rba-surcharging-changes", "official": false }, { "name": "CommBank", "url": "https://www.commbank.com.au/business/articles/rba-surcharging-impact-on-small-businesses.html", "official": false }]
+    },
+    {
+      "id": "in-two-factor",
+      "title": "India: two factors for every domestic digital payment",
+      "summary": "The central bank requires two different proofs per payment, one of them made fresh for it. From October 2026, card issuers must also be able to check one-off online payments abroad when the foreign shop asks.",
+      "action": "Send cards from India through a channel that supports 3-D Secure there.",
+      "topic": "authentication",
+      "effective": "2026-04-01",
+      "countries": ["IN"],
+      "sources": [{ "name": "KPMG", "url": "https://kpmg.com/in/en/insights/2025/12/reserve-bank-of-india-rbi-authentication-mechanisms-for-digital-payment-transactions-directions-2025.html", "official": false }, { "name": "All India Radio (government)", "url": "https://www.newsonair.gov.in/reserve-bank-of-india-enhances-digital-payment-security-with-new-guidelines/", "official": true }]
+    },
+    {
+      "id": "eu-cobadged",
+      "title": "Europe: let customers choose the brand of a dual-branded card",
+      "summary": "A card with two brands, such as Cartes Bancaires and Visa, must let its holder pick one. Visa's rules ask for a clear choice at checkout since May 2024.",
+      "action": "Our card form shows the choice by itself. If you built your own form, send the customer's pick as payment_method.network.",
+      "topic": "cards",
+      "effective": "2024-05-01",
+      "countries": ["EEA"],
+      "sources": [{ "name": "Checkout.com", "url": "https://www.checkout.com/merchant-communications/reminder-on-consumer-choice-in-europe", "official": false }]
+    },
+    {
+      "id": "pci-saq-a",
+      "title": "Card data security: protect the page around the card fields",
+      "summary": "Shops that embed a provider's card fields can still use the short PCI form (SAQ A), but must confirm that their page is safe from script attacks: with their own controls, or a written confirmation from the provider.",
+      "action": "Keep other scripts off the checkout page. Ask each channel for the confirmation the PCI Council describes in FAQ 1588.",
+      "topic": "cards",
+      "effective": "2025-03-31",
+      "sources": [{ "name": "PCI Security Standards Council", "url": "https://blog.pcisecuritystandards.org/faq-clarifies-new-saq-a-eligibility-criteria-for-e-commerce-merchants", "official": true }]
+    },
+    {
+      "id": "mx-installments",
+      "title": "Mexico: who can offer meses sin intereses through Stripe",
+      "summary": "Stripe offers these installments only to Stripe accounts in Mexico, in pesos, for consumer credit cards issued there. Each one costs an extra fee.",
+      "action": "Turn installments on for Stripe under Channels if your account is Mexican.",
+      "topic": "installments",
+      "effective": null,
+      "countries": ["MX"],
+      "channels": ["stripe"],
+      "sources": [{ "name": "Stripe", "url": "https://docs.stripe.com/payments/mx-installments", "official": true }]
+    },
+    {
+      "id": "jp-installments",
+      "title": "Japan: card installments through Stripe",
+      "summary": "Stripe accounts in Japan can take installments in yen on credit cards issued in Japan. Debit and prepaid cards are excluded.",
+      "action": "Turn installments on for Stripe under Channels if your account is Japanese.",
+      "topic": "installments",
+      "effective": null,
+      "countries": ["JP"],
+      "channels": ["stripe"],
+      "sources": [{ "name": "Stripe", "url": "https://docs.stripe.com/payments/jp-installments", "official": true }]
+    },
+    {
+      "id": "stripe-multicapture",
+      "title": "Several captures per payment need a feature on your Stripe account",
+      "summary": "Stripe allows up to 50 partial captures and one last one, for card payments on its IC+ price plan. Other accounts can ask support for it. Not every card allows it.",
+      "action": "Ask Stripe support before you promise split shipments. Tell customers about each shipment and its amount.",
+      "topic": "captures",
+      "effective": null,
+      "channels": ["stripe"],
+      "sources": [{ "name": "Stripe", "url": "https://docs.stripe.com/payments/multicapture", "official": true }]
+    }
+  ]
+}

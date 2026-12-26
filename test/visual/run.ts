@@ -1,0 +1,301 @@
+/// <reference lib="dom" />
+/// <reference lib="dom.iterable" />
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import pixelmatch from 'pixelmatch';
+import { chromium, type Page } from 'playwright-core';
+import { PNG } from 'pngjs';
+
+/**
+ * Uses the dashboard and the checkout like a person, in a real browser, and looks at every page:
+ *   1. checks that hold on any computer: nothing overflows, is cut off, is too pale to read, or lacks a name
+ *   2. a comparison with the pictures in ./baseline, to notice what changed
+ * `npm run test:visual -- --update` accepts what the pages look like now.
+ * Fonts differ between systems, so without a baseline for this one (see `system`) only step 1 can fail.
+ */
+const update = process.argv.includes('--update');
+const system = process.env.VISUAL_BASELINE ?? process.platform;
+const dir = new URL(`./baseline/${system}/`, import.meta.url).pathname;
+const out = new URL('./output/', import.meta.url).pathname;
+mkdirSync(out, { recursive: true });
+const problems: string[] = [];
+const say = (ok: boolean, text: string) => (console.log(`${ok ? 'ok  ' : 'FAIL'} ${text}`), ok || problems.push(text));
+
+/** Runs in the page. Returns what is wrong with its layout, in words. */
+function inspect(): string[] {
+  const bad: string[] = [];
+  const name = (e: Element) => `<${e.tagName.toLowerCase()}${e.className && typeof e.className === 'string' ? ` class="${e.className}"` : ''}> "${(e.textContent ?? '').trim().slice(0, 40)}"`;
+  const root = document.querySelector('dialog[open]') ?? document.body;
+  const visible = (e: Element) => e.checkVisibility({ opacityProperty: true, visibilityProperty: true }) && e.getBoundingClientRect().width > 0;
+  if (document.documentElement.scrollWidth > innerWidth) bad.push(`the page is wider than the window by ${document.documentElement.scrollWidth - innerWidth}px`);
+  const rgb = (c: string) => (/rgba?\(([^)]+)\)/.exec(c)?.[1] ?? '0,0,0,0').split(/[ ,/]+/).map(Number);
+  const light = ([r, g, b]: number[]) => [r!, g!, b!].map((v) => ((v /= 255) <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)).reduce((n, v, i) => n + v * [0.2126, 0.7152, 0.0722][i]!, 0);
+  for (const e of root.querySelectorAll('*')) {
+    if (!visible(e) || e.closest('svg, noscript, [aria-hidden=true], .ghost')) continue;
+    const style = getComputedStyle(e);
+    const own = [...e.childNodes].some((n) => n.nodeType === 3 && n.textContent!.trim());
+    if (own && !['SELECT', 'OPTION', 'SCRIPT', 'STYLE'].includes(e.tagName)) {
+      if (e.scrollWidth > e.clientWidth + 1 && style.overflowX !== 'visible' && style.overflowX !== 'auto' && style.display !== 'inline') bad.push(`text is cut off: ${name(e)}`);
+      if (!e.closest(':disabled, .off, label:has(:disabled), fieldset:disabled')) {
+        let back: Element | null = e;
+        while (back && (rgb(getComputedStyle(back).backgroundColor)[3] ?? 1) < 0.99) back = back.parentElement;
+        const [a, b] = [light(rgb(style.color)), light(back ? rgb(getComputedStyle(back).backgroundColor) : [255, 255, 255])];
+        const ratio = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+        const large = parseFloat(style.fontSize) >= 24 || (parseFloat(style.fontSize) >= 18.6 && Number(style.fontWeight) >= 700);
+        if (ratio < (large ? 3 : 4.5)) bad.push(`text is hard to read (contrast ${ratio.toFixed(1)}): ${name(e)}`);
+      }
+      if (parseFloat(style.fontSize) < 14) bad.push(`text is smaller than 14px: ${name(e)}`);
+    }
+    if (e.matches('button, a[href], input, select, textarea')) {
+      const label = e.getAttribute('aria-label') || (e as HTMLInputElement).labels?.[0]?.textContent || e.textContent || e.getAttribute('title');
+      if (!label?.trim()) bad.push(`has no name for a screen reader: ${name(e)}`);
+    }
+  }
+  // Two things to click must not lie on top of each other.
+  const targets = [...root.querySelectorAll('button, a[href], input:not([type=hidden]), select, textarea')].filter((e) => visible(e) && !e.closest('.save, .side, p')); // links in running text wrap, so their boxes may touch
+  for (const [i, a] of targets.entries())
+    for (const b of targets.slice(i + 1)) {
+      if (a.contains(b) || b.contains(a)) continue;
+      const [x, y] = [a.getBoundingClientRect(), b.getBoundingClientRect()];
+      const [w, h] = [Math.min(x.right, y.right) - Math.max(x.left, y.left), Math.min(x.bottom, y.bottom) - Math.max(x.top, y.top)];
+      if (w > 3 && h > 3) bad.push(`overlap: ${name(a)} and ${name(b)}`);
+    }
+  return [...new Set(bad)];
+}
+
+async function look(page: Page, name: string) {
+  // Times and ids differ on every run; the rest may not.
+  await page.evaluate(() => {
+    for (const e of document.querySelectorAll('[data-time]')) e.textContent = '12:00';
+    for (const e of document.querySelectorAll('[data-id]')) e.textContent = 'id';
+    (document.activeElement as HTMLElement)?.blur?.();
+    document.getElementById('toast')?.replaceChildren();
+  });
+  await page.evaluate(() => document.fonts.ready);
+  await page.waitForTimeout(150);
+  const bad = await page.evaluate(inspect);
+  say(!bad.length, `${name}: layout${bad.length ? `\n       ${bad.slice(0, 8).join('\n       ')}` : ''}`);
+  const dialog = await page.locator('dialog[open]').count();
+  const shot = await page.screenshot({ fullPage: !dialog, animations: 'disabled', caret: 'hide' });
+  writeFileSync(`${out}${name}.png`, shot);
+  const file = `${dir}${name}.png`;
+  if (update) return mkdirSync(dir, { recursive: true }), writeFileSync(file, shot);
+  if (!existsSync(file)) return console.log(`     ${name}: no picture to compare with for ${system}`);
+  const [a, b] = [PNG.sync.read(readFileSync(file)), PNG.sync.read(shot)];
+  if (a.width !== b.width || a.height !== b.height) return say(false, `${name}: was ${a.width}x${a.height}, is ${b.width}x${b.height}. See test/visual/output/${name}.png`);
+  const diff = new PNG({ width: a.width, height: a.height });
+  const share = pixelmatch(a.data, b.data, diff.data, a.width, a.height, { threshold: 0.2 }) / (a.width * a.height);
+  if (share > 0.001) writeFileSync(`${out}${name}.diff.png`, PNG.sync.write(diff));
+  say(share <= 0.001, `${name}: looks as before${share > 0.001 ? `; no, ${(share * 100).toFixed(2)}% is different. See test/visual/output/${name}.diff.png` : ''}`);
+}
+
+// Always the same day, or "recent" and "soon" would change the pictures. It is the day the policy list was reviewed.
+const RealDate = Date;
+const shift = RealDate.parse('2026-12-26T12:00:00Z') - RealDate.now();
+globalThis.Date = class extends RealDate {
+  constructor(...a: any[]) {
+    super(...((a.length ? a : [Date.now()]) as [number]));
+  }
+  static override now = () => RealDate.now() + shift;
+} as DateConstructor;
+const { demo } = await import('./demo.ts');
+const shop = await demo();
+const browser = await chromium.launch({ ...(process.env.CHROME ? { executablePath: process.env.CHROME } : { channel: 'chrome' }), args: ['--no-sandbox', '--no-proxy-server', '--font-render-hinting=none', '--disable-lcd-text'] });
+const open = async (width = 1360, height = 900) => {
+  const context = await browser.newContext({ viewport: { width, height }, locale: 'en-US', timezoneId: 'UTC', hasTouch: width < 600 });
+  await context.clock.install({ time: Date.now() });
+  const page = await context.newPage();
+  page.setDefaultTimeout(8000);
+  page.on('pageerror', (e) => say(false, `script error: ${e.message}`));
+  page.on('console', (m) => m.type() === 'error' && !/status of 4/.test(m.text()) && say(false, `console: ${m.text()}`));
+  return page;
+};
+const join = async (page: Page, link: string) => {
+  await page.goto(link);
+  await page.getByLabel(/^Password/).fill('olive tree by the window');
+  await page.getByText('Set password and sign in').click();
+  await page.locator('h1', { hasText: 'Overview' }).waitFor();
+};
+const PAGES = ['Overview', 'Payments', 'Chargebacks', 'Settlements', 'Routing', 'Channels', 'Policy updates', 'Activity', 'Staff'];
+const to = async (page: Page, name: string) => {
+  const menu = page.locator('.menu');
+  if (await menu.isVisible()) await menu.click();
+  await page.locator('nav').getByRole('button', { name }).click();
+  await page.locator('h1', { hasText: name }).waitFor();
+};
+const slug = (s: string) => s.toLowerCase().replace(/\W+/g, '-');
+/** Drag from the middle of one thing to a point in another, slowly enough to be a drag. */
+async function drag(page: Page, from: ReturnType<Page['locator']>, target: ReturnType<Page['locator']>, at: { x: number; y: number }) {
+  await from.scrollIntoViewIfNeeded();
+  const [a, b] = [(await from.boundingBox())!, (await target.boundingBox())!];
+  await page.mouse.move(a.x + Math.min(a.width / 2, 20), a.y + a.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(a.x + 40, a.y + a.height / 2 + 6, { steps: 3 });
+  await page.mouse.move(b.x + b.width * at.x, b.y + b.height * at.y, { steps: 8 });
+}
+
+try {
+  // -------------------------------------------------------------- dashboard, as an admin
+  const page = await open();
+  await page.goto(shop.link);
+  await page.getByText('Welcome, Ana Silva').waitFor();
+  await look(page, 'sign-in');
+  await join(page, shop.link);
+  for (const name of PAGES) {
+    await to(page, name);
+    await look(page, slug(name));
+  }
+
+  await to(page, 'Payments');
+  await page.getByText('Six lemon trees').click();
+  await page.locator('.timeline').waitFor();
+  const story = await page.locator('.timeline li strong').allTextContents();
+  say(story[0] === 'Payment created' && story.filter((x) => x === 'Captured in part').length === 2, `payment: the story is in order (${story.join(' > ')})`);
+  await look(page, 'payment');
+  await page.getByRole('button', { name: 'Capture', exact: true }).click();
+  await look(page, 'capture');
+  await page.getByLabel(/^Amount/).fill('60');
+  await page.getByLabel('Keep it on hold').check();
+  await page.locator('dialog').getByRole('button', { name: 'Capture', exact: true }).click();
+  await page.getByText('€380.00', { exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Refund', exact: true }).click();
+  await page.getByLabel(/^Amount/).fill('999');
+  await page.locator('dialog .btn:not(.plain)').click();
+  say(await page.locator('dialog').isVisible(), 'refund: more than was collected is refused');
+  await page.getByLabel(/^Amount/).fill('340');
+  await page.locator('dialog .btn:not(.plain)').click();
+  await page.getByText('€380.00', { exact: true }).nth(1).waitFor();
+  say(true, 'payment: captured another part, then refunded everything collected');
+
+  await to(page, 'Chargebacks');
+  await page.getByRole('button', { name: 'Answer', exact: true }).click();
+  await page.getByLabel('Your side of the story').fill('Delivered and signed for.');
+  await page.locator('dialog input[type=file]').setInputFiles({ name: 'proof.pdf', mimeType: 'application/pdf', buffer: Buffer.from('%PDF-1.4 proof') });
+  await page.getByText('proof.pdf').waitFor();
+  await look(page, 'answer-chargeback');
+  await page.locator('dialog').getByRole('button', { name: 'Send' }).click();
+  await page.getByText('Under review').waitFor();
+  say((await page.locator('.defence').first().textContent())!.includes('by Ana Silva'), 'chargeback: the answer is logged with a name');
+
+  await to(page, 'Settlements');
+  await page.getByText('payout-week-2.csv').click();
+  await page.getByText('Not one of ours').waitFor();
+  await look(page, 'settlement');
+  await to(page, 'Settlements');
+  await page.locator('.dropfile input').setInputFiles({ name: 'other.csv', mimeType: 'text/csv', buffer: Buffer.from('Ref;Kind;Total;Cur\nabc;sale;5,00;EUR\n') });
+  await page.getByLabel('Channel it came from').selectOption('simulator');
+  await page.locator('dialog').getByRole('button', { name: 'Import' }).click();
+  await page.getByText('We do not know this layout').waitFor();
+  await page.getByLabel('Payment reference').selectOption('Ref');
+  await page.getByLabel(/^Amount/).selectOption('Total');
+  await page.getByLabel(/^Currency/).selectOption('Cur');
+  await page.getByLabel(/^Kind/).selectOption('Kind');
+  await look(page, 'settlement-columns');
+  await page.locator('dialog').getByRole('button', { name: 'Import' }).click();
+  await page.locator('h1', { hasText: 'other.csv' }).waitFor();
+  say(true, 'settlement: a file with an unknown layout is imported after naming the columns');
+
+  // -------------------------------------------------------------- drag and drop
+  await to(page, 'Routing');
+  const rules = () => page.locator('.stop h2').allTextContents();
+  const route = async (n: number) => (await page.locator('.track .path').nth(n).locator('.chan').allTextContents()).map((t) => t.replace('×', ''));
+  await drag(page, page.locator('.handle').nth(1), page.locator('.stop').nth(1), { x: 0.3, y: 0.1 });
+  await look(page, 'dragging-a-rule');
+  await page.mouse.up();
+  say((await rules())[0] === 'Large commercial cards', `drag: a rule moves to the top (${(await rules()).join(', ')})`);
+  await drag(page, page.locator('.tray .chan', { hasText: 'Klarna' }), page.locator('.track .path').nth(0), { x: 0.02, y: 0.5 });
+  await page.mouse.up();
+  say((await route(0)).join() === 'Klarna,Adyen,Simulator', `drag: a channel lands where it is dropped (${await route(0)})`);
+  await drag(page, page.locator('.track .path').nth(0).locator('.chan').nth(2), page.locator('.track .path').nth(0).locator('.chan').nth(1), { x: 0.1, y: 0.5 });
+  await page.mouse.up();
+  say((await route(0)).join() === 'Klarna,Simulator,Adyen', `drag: channels change places (${await route(0)})`);
+  await drag(page, page.locator('.track .path').nth(0).locator('.chan').nth(0), page.locator('.tester'), { x: 0.5, y: 0.9 });
+  await page.mouse.up();
+  say((await route(0)).join() === 'Simulator,Adyen', `drag: letting go outside removes it (${await route(0)})`);
+  await page.locator('.handle').nth(0).focus();
+  await page.keyboard.press('ArrowDown');
+  say((await rules())[1] === 'Large commercial cards', 'keyboard: the arrow keys move a rule too');
+  await look(page, 'routing-changed');
+  await page.getByRole('button', { name: 'Edit France and Germany' }).click();
+  await look(page, 'edit-rule');
+  await page.getByRole('button', { name: 'Cancel' }).click();
+  await page.getByText('Save routing').click();
+  await page.getByText('Routing saved').waitFor();
+  const saved = (await shop.get('/v1/routing')).body.rules.map((r: any) => [r.name, r.route?.join()]);
+  say(JSON.stringify(saved[1]) === '["Large commercial cards","simulator,adyen"]', `drag: saved on the server (${JSON.stringify(saved)})`);
+
+  await to(page, 'Channels');
+  await page.getByRole('button', { name: 'Edit Simulator' }).click();
+  await look(page, 'edit-channel');
+  await page.getByRole('button', { name: 'Cancel' }).click();
+  await to(page, 'Staff');
+  await page.getByRole('button', { name: 'Add a person' }).click();
+  await look(page, 'add-person');
+
+  // -------------------------------------------------------------- without permission, and on a phone
+  const viewer = await open();
+  await join(viewer, shop.viewer);
+  await to(viewer, 'Payments');
+  await viewer.locator('tr.click').first().click();
+  await viewer.locator('.timeline').waitFor();
+  say(!(await viewer.getByRole('button', { name: 'Refund', exact: true }).count()), 'viewer: no refund button');
+  await to(viewer, 'Routing');
+  say(!(await viewer.locator('.tray, .handle').count()), 'viewer: nothing to drag');
+
+  const phone = await open(390, 844);
+  await phone.context().addCookies((await page.context().cookies()).map((c) => c));
+  await phone.goto(`${shop.url}/dashboard`);
+  await phone.locator('h1', { hasText: 'Overview' }).waitFor();
+  await phone.locator('.menu').click();
+  await look(phone, 'phone-menu');
+  await phone.locator('.menu').click();
+  for (const name of PAGES) {
+    await to(phone, name);
+    await look(phone, `phone-${slug(name)}`);
+  }
+
+  // -------------------------------------------------------------- checkout
+  const pay = async (more: object) => (await shop.post('/v1/payments', { amount: 34_000, currency: 'EUR', country: 'FR', description: 'Oak table', channels: ['simulator'], ...more })).body;
+  const here = (url: string) => shop.url + url.slice(url.indexOf('/pay/'));
+  const buyer = await open(900, 900);
+  let asked = '';
+  buyer.on('request', (r) => (asked += `${r.url()} ${r.postData() ?? ''}\n`));
+  const p = await pay({ max_installments: 12 });
+  await buyer.goto(here(p.checkout_url));
+  await buyer.getByLabel('Card number', { exact: true }).last().waitFor();
+  await look(buyer, 'checkout-empty');
+  await buyer.getByRole('button', { name: /^Pay/ }).click();
+  await buyer.getByText('Enter your card number.').waitFor();
+  const type = async (page: Page, number: string) => {
+    await page.locator('.card-form input').nth(0).pressSequentially(number);
+    await page.locator('.card-form input').nth(1).pressSequentially('1234');
+    await page.locator('.card-form input').nth(2).pressSequentially('123');
+  };
+  await type(buyer, '4000002500001001');
+  await buyer.getByText('Your card has two brands').waitFor();
+  say(!(await buyer.getByText('Enter your card number.').isVisible()), 'checkout: the message goes away once it is put right');
+  await buyer.getByLabel('How to pay').selectOption('6');
+  await look(buyer, 'checkout-two-brands');
+  await buyer.getByLabel('Visa').check();
+  await buyer.getByRole('button', { name: /^Pay/ }).click();
+  await buyer.getByText('Payment complete').waitFor();
+  const done = (await shop.get(`/v1/payments/${p.id}`)).body;
+  say(done.card.network === 'visa' && done.installments === 6 && done.card.last4 === '1001', `checkout: brand and installments arrive (${JSON.stringify(done.card)}, ${done.installments})`);
+  say(!asked.replace(/\s/g, '').includes('4000002500001001'), 'checkout: the card number never left the browser');
+  await look(buyer, 'checkout-paid');
+
+  const small = await open(390, 844);
+  await small.goto(here((await pay({ max_installments: 12 })).checkout_url));
+  await small.getByLabel('Card number', { exact: true }).last().waitFor();
+  await type(small, '4000000000009995');
+  await look(small, 'phone-checkout');
+  await small.getByRole('button', { name: /^Pay/ }).click();
+  await small.getByText('The card has insufficient funds').waitFor();
+  await look(small, 'phone-checkout-declined');
+} catch (e: any) {
+  say(false, `stopped: ${e.message}`);
+} finally {
+  await browser.close();
+  await shop.stop();
+}
+console.log(problems.length ? `\n${problems.length} problems` : '\nEverything looks right');
+process.exit(problems.length ? 1 : 0);

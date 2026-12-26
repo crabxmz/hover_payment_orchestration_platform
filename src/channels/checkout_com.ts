@@ -1,18 +1,31 @@
 import { exponent, rescale } from '../money.ts';
 import { header, hmac, rest, safeEqual } from './http.ts';
-import type { ChannelDefinition, ChannelEvent, ChannelPayment, DisputeStatus } from './types.ts';
+import type { CardInfo, ChannelDefinition, ChannelEvent, ChannelPayment, DisputeStatus } from './types.ts';
 
 const digits = (c: string) => (c === 'CLP' ? 2 : exponent(c));
 const toCko = (amount: number, c: string) => rescale(amount, exponent(c), digits(c));
 const fromCko = (amount: number, c: string) => rescale(amount, digits(c), exponent(c));
 
+function toCard(s: any): CardInfo | undefined {
+  if (!s?.last4) return undefined;
+  return { network: s.scheme?.toLowerCase().replace(/[\s-]+/g, '_'), funding: s.card_type?.toLowerCase(), category: s.card_category?.toLowerCase(), issuer_country: s.issuer_country, last4: s.last4 };
+}
+
 function toPayment(p: any): ChannelPayment {
+  const s = state(p);
+  return { ...s, card: toCard(p.source) };
+}
+function state(p: any): ChannelPayment {
   const reference = p.id;
+  if (p.status === 'Partially Captured' && p.balances?.available_to_capture > 0) return { reference, status: 'authorized', captured: fromCko(p.balances.total_captured, p.currency) };
   switch (p.status) {
     case 'Authorized':
       return { reference, status: 'approved' };
-    case 'Captured':
+    case 'Pending':
+      if (p._links?.redirect) return { reference, status: 'requires_action', nextAction: { type: 'redirect', url: p._links.redirect.href } };
+      return { reference, status: 'processing' };
     case 'Partially Captured':
+    case 'Captured':
     case 'Paid':
     case 'Refunded':
     case 'Partially Refunded':
@@ -50,9 +63,11 @@ export const checkoutCom: ChannelDefinition = {
   config: [
     { name: 'secret_key', required: true, help: 'Secret API key', pattern: { test: /^sk_sbox_/, live: /^sk_(?!sbox_)/ } },
     { name: 'processing_channel_id', required: true, help: 'Processing channel (pc_...)' },
+    { name: 'public_key', help: 'Public API key. With it, customers type their card on our checkout instead of a page at Checkout.com', pattern: { test: /^pk_sbox_/, live: /^pk_(?!sbox_)/ } },
     { name: 'prefix', help: 'The first part of your own API address, from Dashboard > Settings' },
     { name: 'webhook_secret', help: 'Signature key of the webhook' },
   ],
+  csp: { script: ['https://cdn.checkout.com', 'https://js.checkout.com'], frame: ['https://js.checkout.com'], connect: ['https://*.checkout.com'], img: ['https://*.checkout.com'] },
   create(config, { mode }) {
     const host = mode === 'live' ? 'api.checkout.com' : 'api.sandbox.checkout.com';
     const send = rest('Checkout.com', `https://${config.prefix ? `${config.prefix}.` : ''}${host}`, () => ({ authorization: `Bearer ${config.secret_key}` }), (b) => ({
@@ -64,7 +79,33 @@ export const checkoutCom: ChannelDefinition = {
     return {
       ping: async () => void (await send('GET', '/payments?reference=hover-credentials-check')),
 
+      ...(config.public_key ? { cardForm: true as const, clientConfig: () => ({ public_key: config.public_key }) } : {}),
+
       async create(p) {
+        if (p.method.token !== '') {
+          return toPayment({
+            currency: p.currency,
+            ...(await send(
+              'POST',
+              '/payments',
+              {
+                source: { type: 'token', token: String(p.method.token), billing_address: { country: p.country } },
+                amount: toCko(p.amount, p.currency),
+                currency: p.currency,
+                reference: p.attempt,
+                description: p.description.slice(0, 100),
+                capture: p.capture,
+                processing_channel_id: config.processing_channel_id,
+                processing: p.method.network ? { preferred_scheme: p.method.network } : undefined,
+                customer: p.customer?.email ? { email: p.customer.email } : undefined,
+                '3ds': { enabled: true },
+                success_url: p.returnUrl,
+                failure_url: p.returnUrl,
+              },
+              key(p.attempt),
+            )),
+          });
+        }
         const h = await send(
           'POST',
           '/hosted-payments',
@@ -100,8 +141,9 @@ export const checkoutCom: ChannelDefinition = {
       },
 
       // All three are accepted first and confirmed by webhook.
-      async capture({ reference, amount, currency, key: k }) {
-        await send('POST', `/payments/${reference}/captures`, { amount: toCko(amount, currency), capture_type: 'Final' }, key(k));
+      multiCapture: true,
+      async capture({ reference, amount, currency, key: k, final }) {
+        await send('POST', `/payments/${reference}/captures`, { amount: toCko(amount, currency), capture_type: final ? 'Final' : 'NonFinal' }, key(k));
         return { reference, status: 'processing' };
       },
       async void({ reference, key: k }) {

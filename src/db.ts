@@ -43,6 +43,9 @@ const SCHEMA = [
     customer TEXT,
     metadata TEXT NOT NULL,
     routing_data TEXT,
+    max_installments BIGINT,
+    installments BIGINT,
+    card TEXT,
     return_url TEXT,
     client_secret TEXT NOT NULL,
     next_action TEXT,
@@ -92,6 +95,7 @@ const SCHEMA = [
     type TEXT NOT NULL,
     data TEXT NOT NULL,
     actor TEXT,
+    payment_id TEXT,
     created BIGINT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS events_created ON events (livemode, created, id)`,
@@ -114,6 +118,57 @@ const SCHEMA = [
   )`,
   `CREATE INDEX IF NOT EXISTS attempts_payment ON attempts (payment_id)`,
   `CREATE INDEX IF NOT EXISTS attempts_updated ON attempts (livemode, updated)`,
+  // Money collected, one row per capture. A direct charge has one.
+  `CREATE TABLE IF NOT EXISTS captures (
+    id TEXT PRIMARY KEY,
+    payment_id TEXT NOT NULL REFERENCES payments (id),
+    amount BIGINT NOT NULL,
+    created BIGINT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS captures_payment ON captures (payment_id)`,
+  // Every request to a channel about a payment: what for, how long it took, how it ended. Kept for 90 days. `at` in milliseconds.
+  `CREATE TABLE IF NOT EXISTS channel_calls (
+    id TEXT PRIMARY KEY,
+    payment_id TEXT NOT NULL,
+    livemode BIGINT NOT NULL,
+    channel TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    code TEXT,
+    ms BIGINT NOT NULL,
+    at BIGINT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS channel_calls_payment ON channel_calls (payment_id)`,
+  `CREATE INDEX IF NOT EXISTS channel_calls_at ON channel_calls (livemode, at)`,
+  // What channels say they paid out. Amounts in minor units, seen from the merchant: refunds and fees taken are negative.
+  `CREATE TABLE IF NOT EXISTS settlements (
+    id TEXT PRIMARY KEY,
+    livemode BIGINT NOT NULL,
+    channel TEXT NOT NULL,
+    name TEXT NOT NULL,
+    format TEXT NOT NULL,
+    hash TEXT NOT NULL,
+    lines BIGINT NOT NULL,
+    first_date BIGINT,
+    last_date BIGINT,
+    created BIGINT NOT NULL,
+    UNIQUE (livemode, channel, hash)
+  )`,
+  `CREATE TABLE IF NOT EXISTS settlement_lines (
+    settlement_id TEXT NOT NULL REFERENCES settlements (id),
+    number BIGINT NOT NULL,
+    kind TEXT NOT NULL,
+    reference TEXT,
+    payment_id TEXT,
+    currency TEXT NOT NULL,
+    gross BIGINT NOT NULL,
+    fee BIGINT NOT NULL,
+    net BIGINT NOT NULL,
+    net_currency TEXT NOT NULL,
+    date BIGINT,
+    PRIMARY KEY (settlement_id, number)
+  )`,
+  `CREATE INDEX IF NOT EXISTS settlement_lines_payment ON settlement_lines (payment_id)`,
   `CREATE TABLE IF NOT EXISTS settings (
     id TEXT PRIMARY KEY,
     value TEXT NOT NULL,
@@ -131,6 +186,7 @@ const SCHEMA = [
     invite TEXT UNIQUE,
     invite_until BIGINT,
     last_sign_in BIGINT,
+    money BIGINT NOT NULL DEFAULT 0,
     created BIGINT NOT NULL,
     updated BIGINT NOT NULL
   )`,
@@ -153,14 +209,25 @@ const SCHEMA = [
   )`,
 ];
 
+const LATER = [
+  ['payments', 'routing_data'],
+  ['payments', 'max_installments', 'BIGINT'],
+  ['payments', 'installments', 'BIGINT'],
+  ['payments', 'card'],
+  ['events', 'actor'],
+  ['events', 'payment_id'],
+  ['staff', 'money', 'BIGINT NOT NULL DEFAULT 0'],
+];
+
 export async function openDb(url: string): Promise<Db> {
   const db = /^postgres(ql)?:/.test(url) ? await postgres(url) : sqlite(url.replace(/^sqlite:/, ''));
   for (const sql of SCHEMA) await db.run(sql);
   // Columns that came later. Only Postgres knows ADD COLUMN IF NOT EXISTS, and only there can two servers start at once.
-  for (const [table, column] of [['payments', 'routing_data'], ['events', 'actor']]) {
+  for (const [table, column, type = 'TEXT'] of LATER) {
     const has = await db.all(`SELECT ${column} FROM ${table} LIMIT 1`).then(() => true, () => false);
-    if (!has) await db.run(`ALTER TABLE ${table} ADD COLUMN ${db.kind === 'postgres' ? 'IF NOT EXISTS ' : ''}${column} TEXT`);
+    if (!has) await db.run(`ALTER TABLE ${table} ADD COLUMN ${db.kind === 'postgres' ? 'IF NOT EXISTS ' : ''}${column} ${type}`);
   }
+  await db.run('CREATE INDEX IF NOT EXISTS events_payment ON events (payment_id)');
   return db;
 }
 

@@ -1,7 +1,7 @@
 import { ChannelError } from '../errors.ts';
 import { exponent, rescale } from '../money.ts';
 import { call, header, hmac, safeEqual } from './http.ts';
-import type { ChannelDefinition, ChannelEvent, ChannelPayment, ChannelRefund, DisputeStatus, Evidence } from './types.ts';
+import type { CardInfo, ChannelDefinition, ChannelEvent, ChannelPayment, ChannelRefund, DisputeStatus, Evidence } from './types.ts';
 
 const API = 'https://api.stripe.com/v1';
 const VERSION = '2025-03-31.basil';
@@ -39,15 +39,20 @@ function customerMessage(e: any): string {
   return 'The payment was declined. Try again or pay another way.';
 }
 
+function toCard(c: any): CardInfo | undefined {
+  if (!c) return undefined;
+  return { network: c.network ?? c.brand, funding: c.funding, issuer_country: c.country ?? undefined, last4: c.last4 };
+}
+
 function toPayment(pi: any): ChannelPayment {
   const currency = pi.currency.toUpperCase();
   const e = pi.last_payment_error;
-  const base = { reference: pi.id as string };
+  const base = { reference: pi.id as string, card: toCard(pi.latest_charge?.payment_method_details?.card ?? e?.payment_method?.card) };
   switch (pi.status) {
     case 'succeeded':
       return { ...base, status: 'succeeded', captured: fromStripe(pi.amount_received, currency) };
     case 'requires_capture':
-      return { ...base, status: 'authorized' };
+      return { ...base, status: 'authorized', captured: fromStripe(pi.amount_received ?? 0, currency) };
     case 'requires_action': {
       const a = pi.next_action;
       if (a?.redirect_to_url) return { ...base, status: 'requires_action', nextAction: { type: 'redirect', url: a.redirect_to_url.url } };
@@ -149,6 +154,7 @@ export const stripe: ChannelDefinition = {
           const token = String(p.method.token);
           method = token.startsWith('ctoken_') ? { confirmation_token: token } : { payment_method: token };
         }
+        const parts = p.method.installments ?? 1;
         const { status, body } = await send(
           '/payment_intents',
           {
@@ -156,8 +162,16 @@ export const stripe: ChannelDefinition = {
             currency: p.currency.toLowerCase(),
             confirm: true,
             capture_method: p.capture ? undefined : 'manual',
-            automatic_payment_methods: { enabled: true },
-            payment_method_options: { wechat_pay: { client: 'web' } }, // WeChat Pay fails without it
+            ...(parts > 1 ? { payment_method_types: ['card'] } : { automatic_payment_methods: { enabled: true } }),
+            payment_method_options: {
+              ...(parts > 1 ? {} : { wechat_pay: { client: 'web' } }), // WeChat Pay fails without it
+              card: {
+                network: p.method.network,
+                request_multicapture: p.capture ? undefined : 'if_available',
+                installments: parts > 1 ? { enabled: true, plan: { type: 'fixed_count', interval: 'month', count: parts } } : undefined,
+              },
+            },
+            expand: ['latest_charge'],
             description: p.description,
             return_url: p.returnUrl,
             metadata: { hover_payment: p.id, hover_attempt: p.attempt },
@@ -173,7 +187,7 @@ export const stripe: ChannelDefinition = {
       },
 
       async retrieve(reference) {
-        const pi = await get(`/payment_intents/${encodeURIComponent(reference)}`);
+        const pi = await get(`/payment_intents/${encodeURIComponent(reference)}?expand[]=latest_charge`);
         return pi && toPayment(pi);
       },
 
@@ -183,9 +197,24 @@ export const stripe: ChannelDefinition = {
         return found?.data?.[0] ? toPayment(found.data[0]) : null;
       },
 
-      async capture({ reference, amount, currency, key }) {
-        return toPayment(await post(`/payment_intents/${reference}/capture`, { amount_to_capture: toStripe(amount, currency) }, key));
+      // Several captures need the feature on the Stripe account and a card that allows it; otherwise Stripe says no.
+      multiCapture: true,
+      async capture({ reference, amount, currency, key, final }) {
+        return toPayment(await post(`/payment_intents/${reference}/capture`, { amount_to_capture: toStripe(amount, currency), final_capture: final ? undefined : false }, key));
       },
+      async release({ reference, key }) {
+        return toPayment(await post(`/payment_intents/${reference}/capture`, { amount_to_capture: 0, final_capture: true }, key));
+      },
+
+      /** Stripe names the plans only on a payment, so make one, read them and throw it away. */
+      async installmentPlans({ payment: p, method }) {
+        if (p.currency !== 'MXN' && p.currency !== 'JPY') return [];
+        const pi = await post('/payment_intents', { amount: toStripe(p.amount, p.currency), currency: p.currency.toLowerCase(), payment_method: String(method.token), payment_method_types: ['card'], payment_method_options: { card: { installments: { enabled: true } } }, metadata: { hover_lookup: p.id } }, `${p.id}:plans:${method.token}`);
+        await post(`/payment_intents/${pi.id}/cancel`, {}, `${pi.id}:cancel`).catch(() => {});
+        const plans: any[] = pi.payment_method_options?.card?.installments?.available_plans ?? [];
+        return plans.filter((x) => x.type === 'fixed_count' && x.interval === 'month').map((x) => ({ count: x.count }));
+      },
+      cardForm: true,
 
       async void({ reference, key }) {
         return toPayment(await post(`/payment_intents/${reference}/cancel`, {}, key));

@@ -1,5 +1,9 @@
-// The merchant dashboard: routing rules, channel limits, results, staff and the change log. No framework, no build step.
+// The merchant dashboard: signing in, the frame, routing, channels, staff and the change log. The other pages
+// are in dashboard-pages.js, dragging in dashboard-drag.js. No framework, no build step.
 // Everything is put on the page as text, never as HTML, so names and metadata cannot inject code.
+
+import { draggable } from './dashboard-drag.js';
+import { makePages } from './dashboard-pages.js';
 
 const app = document.getElementById('app');
 const toastBox = document.getElementById('toast');
@@ -22,10 +26,10 @@ function toast(text) {
   toastTimer = setTimeout(() => (toastBox.textContent = ''), 3500);
 }
 
-async function api(method, path, body) {
+async function api(method, path, body, more = {}) {
   let res;
   try {
-    res = await fetch(path, { method, headers: { 'x-hover-dashboard': mode, ...(body ? { 'content-type': 'application/json' } : {}) }, body: body && JSON.stringify(body) });
+    res = await fetch(path, { method, headers: { 'x-hover-dashboard': mode, ...more, ...(body ? { 'content-type': 'application/json' } : {}) }, body: body && JSON.stringify(body) });
   } catch {
     throw new Error('The server cannot be reached. Check your connection and try again');
   }
@@ -40,7 +44,7 @@ async function api(method, path, body) {
 
 let mode = 'test'; // which mode is on screen; the server checks that this person may see it
 let me, fields, countries, currencies, channels, saved, draft, tested;
-let page = 'routing';
+let page = 'overview';
 const copy = (v) => structuredClone(v);
 const canEdit = () => me.staff.role !== 'viewer';
 const dirty = () => JSON.stringify(saved) !== JSON.stringify(draft);
@@ -192,7 +196,7 @@ function editRule(index) {
   }
   function drawConds() {
     condBox.replaceChildren(
-      ...conds.map((c, i) => h('div', { class: 'cond' }, fieldPicker(c, i), h('div', {}, valueInput(c), field(c.id)?.sent && h('p', { class: 'small soft' }, 'Matches only if your server sends this with the payment.')), h('button', { type: 'button', class: 'icon', 'aria-label': 'Remove condition', onclick: () => (conds.splice(i, 1), drawConds()) }, '×'))),
+      ...conds.map((c, i) => h('div', { class: 'cond' }, fieldPicker(c, i), h('div', {}, valueInput(c), field(c.id)?.sent && h('p', { class: 'small soft' }, 'Matches only if your server sends this, or if an earlier try showed us the card.')), h('button', { type: 'button', class: 'icon', 'aria-label': 'Remove condition', onclick: () => (conds.splice(i, 1), drawConds()) }, '×'))),
       h('button', { type: 'button', class: 'text', onclick: () => {
         conds.push({ id: ['currency', 'country', 'card_network', 'card_funding'].find((id) => !conds.some((c) => c.id === id)) ?? 'metadata', values: [] });
         drawConds();
@@ -280,13 +284,47 @@ function editDefault() {
 
 // ------------------------------------------------------------- routing page
 
-const pathOf = (route) => route.flatMap((id, i) => [i > 0 && h('span', { class: 'then' }, 'then'), h('span', { class: `chan${connected().some((c) => c.id === id && c.settings.active) ? '' : ' gone'}`, title: connected().some((c) => c.id === id && c.settings.active) ? undefined : 'Off: payments skip it' }, channelName(id))]);
+const isOn = (id) => connected().some((c) => c.id === id && c.settings.active);
+/** A route as chips in the order they are tried. With `changed`, chips can be dragged in, out and around. */
+function pathOf(route, changed) {
+  const chips = route.map((id, i) => h('span', { class: `chan${isOn(id) ? '' : ' gone'}`, title: isOn(id) ? undefined : 'Off: payments skip it' }, channelName(id), changed && route.length > 1 && h('button', { class: 'x', 'aria-label': `Remove ${channelName(id)} from this route`, onclick: () => (route.splice(i, 1), changed()) }, '×')));
+  const el = h('div', { class: 'path' }, chips.flatMap((c, i) => [i > 0 && h('span', { class: 'then' }, 'then'), c]));
+  if (changed) {
+    const zone = { el, items: chips, route, drop: (index) => {
+      const { id, from, at } = dragging;
+      if (from === route) {
+        route.splice(at, 1);
+        route.splice(index > at ? index - 1 : index, 0, id);
+      } else {
+        if (route.includes(id)) return toast(`${channelName(id)} is already on this route`);
+        if (from?.length === 1) return toast('A route needs at least one channel. Drag another one in first');
+        from?.splice(at, 1);
+        route.splice(index, 0, id);
+      }
+      changed();
+    } };
+    routeZones.push(zone);
+    for (const [i, chip] of chips.entries()) dragChannel(chip, { id: route[i], from: route, at: i }, () => {
+      if (route.length === 1) return toast('A route needs at least one channel');
+      route.splice(i, 1);
+      changed();
+    });
+  }
+  return el;
+}
+let routeZones = []; // where a channel can land; made anew with every drawing
+let dragging;
+function dragChannel(el, what, outside) {
+  el.addEventListener('pointerdown', () => (dragging = what), { capture: true });
+  draggable(el, el, { label: channelName(what.id), outside, zones: () => routeZones });
+}
 const smart = (s) => s === 'smart' && h('span', { class: 'then' }, 'best expected result first');
 
 let testForm; // survives redraws, so that what was typed stays
 function drawRouting() {
   if (page !== 'routing') return;
   const focus = document.activeElement?.dataset?.key;
+  routeZones = [];
   const missed = new Map((tested?.passed ?? []).map((p) => [p.rule, p]));
   const move = (i, by) => () => {
     const [r] = draft.rules.splice(i, 1);
@@ -294,30 +332,54 @@ function drawRouting() {
     changed();
   };
   const changed = () => ((tested = undefined), drawRouting(), testForm.again());
+  const drag = canEdit() ? changed : undefined;
+  const ruleItems = [];
   const rule = (r, i) => {
     const miss = missed.get(r.name);
     const parts = sentences(r.when);
     const total = r.split?.reduce((n, s) => n + s.weight, 0);
-    return h('li', { class: `stop${r.active === false ? ' off' : ''}${tested?.rule === r.name ? ' hit' : ''}` }, h('div', { class: 'body' },
-      h('div', { class: 'row' }, h('h2', {}, r.name), h('div', { class: 'tools' },
+    const grip = h('button', { class: 'handle', 'data-key': `grip${r.name}`, 'aria-label': `Move ${r.name}. Drag, or press the up and down arrow keys`, title: 'Drag to change the order', onkeydown: (e) => {
+      const by = e.key === 'ArrowUp' ? -1 : e.key === 'ArrowDown' ? 1 : 0;
+      if (!by || !draft.rules[i + by]) return;
+      e.preventDefault();
+      move(i, by)();
+    } });
+    const li = h('li', { class: `stop${r.active === false ? ' off' : ''}${tested?.rule === r.name ? ' hit' : ''}` }, h('div', { class: 'body' },
+      h('div', { class: 'row' }, h('div', { class: 'title' }, canEdit() && grip, h('h2', {}, r.name)), h('div', { class: 'tools' },
         switcher(r.active === false ? 'Off' : 'On', r.active !== false, (on) => (on ? delete r.active : (r.active = false), changed())),
         canEdit() && [h('button', { class: 'icon', 'data-key': `up${r.name}`, 'aria-label': `Move ${r.name} up`, disabled: !i, onclick: move(i, -1) }, '↑'),
         h('button', { class: 'icon', 'data-key': `down${r.name}`, 'aria-label': `Move ${r.name} down`, disabled: i === draft.rules.length - 1, onclick: move(i, 1) }, '↓'),
         h('button', { class: 'text', 'aria-label': `Edit ${r.name}`, onclick: () => editRule(i) }, 'Edit')])),
       h('p', { class: 'when' }, parts.length ? parts.flatMap(([label, text], k) => [k ? ', and ' : 'If ', h('b', {}, label.replace(/^[A-Z](?=[a-z])/, (c) => c.toLowerCase())), ` ${text}`]) : 'Every payment that gets this far'),
-      r.split ? r.split.map((s) => h('div', { class: 'path' }, h('span', { class: 'share' }, `${Math.round((s.weight / total) * 1000) / 10}%`), pathOf(s.route), smart(r.strategy))) : h('div', { class: 'path' }, pathOf(r.route), smart(r.strategy)),
+      (r.split ?? [r]).map((s) => h('div', { class: 'way' }, r.split && h('span', { class: 'share' }, `${Math.round((s.weight / total) * 1000) / 10}%`), pathOf(s.route, drag), smart(r.strategy))),
       miss && r.active !== false && h('p', { class: 'missed' }, missText(miss, r))));
+    ruleItems.push(li);
+    draggable(grip, li, { label: r.name, zones: () => [{ el: list, items: ruleItems, vertical: true, drop: (to) => {
+      if (to === i || to === i + 1) return;
+      draft.rules.splice(i, 1);
+      draft.rules.splice(to > i ? to - 1 : to, 0, r);
+      changed();
+    } }] });
+    return li;
   };
+  const list = h('ol', { class: 'track' });
   const listAll = draft.rules.map(rule);
+  list.append(...[
+    h('li', { class: 'stop start' }, h('p', { class: 'soft' }, draft.rules.length ? 'New payment' : 'New payment. You have no rules yet, so all of them go to the last stop.')),
+    listAll,
+    h('li', { class: `stop last${tested?.rule === 'default' ? ' hit' : ''}` }, h('div', { class: 'body' }, h('div', { class: 'row' }, h('h2', {}, 'All other payments'), canEdit() && h('button', { class: 'text', 'aria-label': 'Edit all other payments', onclick: editDefault }, 'Edit')),
+      h('div', { class: 'way' }, draft.default.route ? pathOf(draft.default.route, drag) : h('span', {}, 'Every channel that can take the payment'), smart(draft.default.strategy)))),
+  ].flat());
+  const tray = canEdit() && h('div', { class: 'tray' }, h('p', {}, h('strong', {}, 'Channels. '), 'Drag one onto a rule. Drag it off to remove it.'), h('div', { class: 'path' }, connected().map((c) => {
+    const chip = h('span', { class: `chan${c.settings.active ? '' : ' gone'}` }, c.name);
+    dragChannel(chip, { id: c.id });
+    return chip;
+  })));
   app.replaceChildren(header(), h('main', { class: 'in' },
-    h('div', { class: 'head' }, h('div', {}, h('h1', {}, 'Routing'), h('p', {}, 'A payment goes down the line and leaves it at the first rule that fits. If a channel fails, the next one on the route is tried.')), canEdit() ? h('button', { class: 'btn', onclick: () => editRule() }, 'New rule') : h('p', { class: 'small' }, 'Your role can look and test, but not change anything.')),
+    h('div', { class: 'head' }, h('div', {}, h('h1', {}, 'Routing'), h('p', {}, 'A payment goes down the line and leaves it at the first rule that fits. Drag rules to change their order.')), canEdit() ? h('button', { class: 'btn', onclick: () => editRule() }, 'New rule') : h('p', { class: 'small' }, 'Your role can look and test, but not change anything.')),
     h('div', { class: 'desk' },
       h('div', {},
-        h('ol', { class: 'track' },
-          h('li', { class: 'stop start' }, h('p', { class: 'soft' }, draft.rules.length ? 'New payment' : 'New payment. You have no rules yet, so all of them go to the last stop.')),
-          listAll,
-          h('li', { class: `stop${tested?.rule === 'default' ? ' hit' : ''}` }, h('div', { class: 'body' }, h('div', { class: 'row' }, h('h2', {}, 'All other payments'), canEdit() && h('button', { class: 'text', 'aria-label': 'Edit all other payments', onclick: editDefault }, 'Edit')),
-            h('div', { class: 'path' }, draft.default.route ? pathOf(draft.default.route) : h('span', {}, 'Every channel that can take the payment'), smart(draft.default.strategy))))),
+        tray, list,
         settings()),
       testForm.el)), saveBar());
   if (focus) document.querySelector(`[data-key="${CSS.escape(focus)}"]`)?.focus();
@@ -430,8 +492,8 @@ function drawChannels() {
   if (page !== 'channels') return;
   const names = (list, f) => (list.length > 6 ? `${list.length} selected: ${list.slice(0, 4).map(f).join(', ')} and more` : list.map(f).join(', '));
   const put = async (c, change) => {
-    const { active, currencies, countries } = await api('PUT', `/v1/channels/${c.id}`, change);
-    c.settings = { active, currencies, countries };
+    const { active, currencies, countries, installments } = await api('PUT', `/v1/channels/${c.id}`, change);
+    c.settings = { active, currencies, countries, installments };
     tested = undefined;
     toast(`${c.name} saved`);
   };
@@ -449,14 +511,16 @@ function drawChannels() {
     };
     const a = part('Currencies', cur, c.currencies ? `All ${c.currencies.length} it takes` : 'All it takes', manyInput(cur, { known: currencyList(c.currencies), label: 'Currencies' }));
     const b = part('Billing countries', cou, 'All', countryInput(cou, 'Billing countries'));
-    openDialog(c.name, [a.el, b.el, h('p', { class: 'soft small' }, 'With a country list, payments that name no billing country skip this channel.')], { done: drawChannels, submit: () => put(c, { currencies: a.get(), countries: b.get() }) }).button('Save channel');
+    let parts = c.settings.installments;
+    const plans = c.capabilities?.installments && h('div', {}, h('h2', {}, 'Installments'), labeled('Let customers pay a credit card in monthly parts', select([['', 'Do not offer'], ...[3, 6, 9, 12, 18, 24].map((n) => [String(n), `Up to ${n} months`])], parts ? String(parts) : '', (v) => (parts = v ? Number(v) : null))), h('p', { class: 'soft small' }, 'You are paid at once; the bank collects the parts. The channel decides which cards qualify and may charge you extra.'));
+    openDialog(c.name, [a.el, b.el, plans, h('p', { class: 'soft small' }, 'With a country list, payments that name no billing country skip this channel.')], { done: drawChannels, submit: () => put(c, { currencies: a.get(), countries: b.get(), ...(plans ? { installments: parts } : {}) }) }).button('Save channel');
   };
   const off = channels.filter((c) => !c.enabled);
   app.replaceChildren(header(), h('main', { class: 'in' },
     h('div', { class: 'head' }, h('div', {}, h('h1', {}, 'Channels'), h('p', {}, 'Choose where each channel may be used. These limits come before every routing rule and apply at once. Refunds and payments already made are not affected.'))),
     h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, ['Channel', 'New payments', 'Currencies', 'Billing countries', ''].map((t) => h('th', {}, t)))),
       h('tbody', {}, connected().map((c) => h('tr', {},
-        h('td', {}, h('strong', {}, c.name), c.processor !== c.id && h('div', { class: 'soft small' }, `Charged by ${channelName(c.processor)}; its limits apply too`)),
+        h('td', {}, h('strong', {}, c.name), c.processor !== c.id && h('div', { class: 'soft small' }, `Charged by ${channelName(c.processor)}; its limits apply too`), h('div', { class: 'soft small' }, [c.capabilities?.card_form && 'Card form on your checkout', c.capabilities?.multiple_captures && 'Several captures', c.settings.installments && `Up to ${c.settings.installments} installments`].filter(Boolean).join(', '))),
         h('td', {}, switcher(c.settings.active ? 'On' : 'Off', c.settings.active, async (on, input) => {
           input.disabled = true;
           try {
@@ -474,24 +538,6 @@ function drawChannels() {
 /** Leaving the routing page keeps the draft; say so. */
 const saveNote = () => !dirty() ? '' : h('div', { class: 'save' }, h('div', { class: 'in' }, h('p', {}, 'You have unsaved routing changes.'), h('button', { class: 'btn', onclick: () => go('routing') }, 'Go to routing')));
 
-// ------------------------------------------------------------- results page
-
-let days = '30';
-async function drawResults() {
-  const { data } = await api('GET', `/v1/routing/stats?days=${days}`);
-  if (page !== 'results') return;
-  const add = (rows) => rows.reduce((t, r) => ({ approved: t.approved + r.approved, declined: t.declined + r.declined, failed: t.failed + r.error + r.rejected }), { approved: 0, declined: 0, failed: 0 });
-  const rate = (t) => (t.approved + t.declined ? `${((t.approved / (t.approved + t.declined)) * 100).toFixed(1)}%` : 'No data');
-  const line = (cls, name, t, state) => h('tr', { class: cls }, h('td', {}, name), h('td', { class: 'num' }, rate(t)), h('td', { class: 'num' }, t.approved), h('td', { class: 'num' }, t.declined), h('td', { class: 'num' }, t.failed), h('td', {}, state));
-  const ids = [...new Set(data.map((r) => r.channel))];
-  app.replaceChildren(header(), h('main', { class: 'in' },
-    h('div', { class: 'head' }, h('div', {}, h('h1', {}, 'Results'), h('p', {}, 'How each channel did with the payments sent to it. Failed means the channel had trouble or refused the request, not that the bank declined.')), labeled('Period', select([['7', 'Last 7 days'], ['30', 'Last 30 days'], ['90', 'Last 90 days'], ['365', 'Last year']], days, (v) => ((days = v), drawResults().catch((x) => toast(x.message)))))),
-    ids.length ? h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Channel'), ['Approval rate', 'Approved', 'Declined', 'Failed'].map((t) => h('th', { class: 'num' }, t)), h('th', {}, 'Now'))), h('tbody', {}, ids.flatMap((id) => {
-      const rows = data.filter((r) => r.channel === id);
-      return [line('total', channelName(id), add(rows), rows[0].healthy ? 'Working' : h('span', { class: 'bad' }, 'Having trouble, tried last')), ...rows.map((r) => line('part', `${r.currency}, ${r.country ? regions.of(r.country) : 'country not known'}`, add([r]), ''))];
-    })))) : h('p', { class: 'soft' }, 'No payments in this period yet. Results appear here after the first one.')), saveNote());
-}
-
 // ------------------------------------------------------------------- frame
 
 const logo = () => {
@@ -504,20 +550,26 @@ const logo = () => {
   return h('div', { class: 'logo' }, svg, 'Hover');
 };
 const leave = (question) => !dirty() || confirm(question);
+const PAGES = [
+  ['', [['overview', 'Overview'], ['payments', 'Payments'], ['chargebacks', 'Chargebacks'], ['settlements', 'Settlements']]],
+  ['Set up', [['routing', 'Routing'], ['channels', 'Channels']]],
+  ['Keep up', [['policies', 'Policy updates'], ['activity', 'Activity'], ['staff', 'Staff']]],
+];
+const allowed = (id) => id !== 'staff' || me.staff.role === 'admin';
 function header() {
-  const pages = [['routing', 'Routing'], ['channels', 'Channels'], ['results', 'Results'], ['activity', 'Activity'], me.staff.role === 'admin' && ['staff', 'Staff']].filter(Boolean);
-  return h('header', { class: 'top' }, h('div', { class: 'in' }, logo(),
-    h('nav', { 'aria-label': 'Main' }, pages.map(([id, text]) => h('button', { 'aria-current': page === id && 'page', onclick: () => go(id) }, text))),
-    h('span', {}, me.merchant),
-    me.modes.length > 1
-      ? select([['test', 'Test mode'], ['live', 'Live mode']], mode, async (v) => {
-          if (!leave('Switch and lose your unsaved routing changes?')) return go(page);
-          setMode(v);
-          await load().catch((x) => toast(x.message));
-        }, { class: `mode ${mode}`, 'aria-label': 'Mode' })
-      : h('span', { class: `mode ${mode}` }, mode === 'live' ? 'Live mode' : 'Test mode'),
-    h('button', { class: 'text', title: 'Your account', onclick: account }, me.staff.name),
-    h('button', { class: 'text', onclick: async () => {
+  const nav = h('nav', { 'aria-label': 'Main', id: 'nav' }, PAGES.map(([title, items]) => h('div', {}, title && h('p', {}, title), items.filter(([id]) => allowed(id)).map(([id, text]) => h('button', { 'aria-current': page === id && 'page', onclick: () => go(id) }, text, id === 'routing' && dirty() && h('span', { class: 'dot', title: 'Unsaved changes' }))))));
+  const menu = h('button', { class: 'menu', 'aria-expanded': 'false', 'aria-controls': 'nav', onclick: () => menu.setAttribute('aria-expanded', String(side.classList.toggle('open'))) }, 'Menu');
+  const side = h('header', { class: 'side' }, h('div', { class: 'brandline' }, logo(), menu),
+    h('div', { class: 'shop' }, h('strong', {}, me.merchant),
+      me.modes.length > 1
+        ? select([['test', 'Test mode'], ['live', 'Live mode']], mode, async (v) => {
+            if (!leave('Switch and lose your unsaved routing changes?')) return go(page);
+            setMode(v);
+            await load().catch((x) => toast(x.message));
+          }, { class: `mode ${mode}`, 'aria-label': 'Mode' })
+        : h('span', { class: `mode ${mode}` }, mode === 'live' ? 'Live mode' : 'Test mode')),
+    nav,
+    h('div', { class: 'you' }, h('button', { class: 'text', title: 'Your account', onclick: account }, me.staff.name), h('button', { class: 'text', onclick: async () => {
       if (!leave('Sign out and lose your unsaved routing changes?')) return;
       try {
         await api('POST', '/dashboard/logout');
@@ -526,6 +578,7 @@ function header() {
         toast(x.message);
       }
     } }, 'Sign out')));
+  return side;
 }
 function setMode(m) {
   mode = m;
@@ -560,20 +613,21 @@ function account() {
 // --------------------------------------------------------------- staff page
 
 const ROLES = {
-  viewer: ['Viewer', 'Sees routing, channels and results, and can test payments.'],
-  editor: ['Editor', 'Also changes routing and channels.'],
+  viewer: ['Viewer', 'Sees everything here except staff, without customer names.'],
+  editor: ['Editor', 'Also changes routing and channels, and imports settlement files.'],
   admin: ['Admin', 'Also manages staff.'],
 };
 const when = (t) => new Date(t * 1000).toLocaleString('en', { dateStyle: 'medium', timeStyle: 'short' });
 
 /** Asks for role and live access. `get` reads the answer. */
 function accessInput(s) {
-  let { role, live } = s;
+  let { role, live, money } = s;
   const radio = ([id, [name, text]]) => h('label', { class: 'role' }, h('input', { type: 'radio', name: 'role', checked: role === id, onchange: () => (role = id) }), h('span', {}, h('strong', {}, name), h('br'), h('span', { class: 'soft small' }, text)));
   return {
     el: [h('div', {}, h('h2', {}, 'Role'), Object.entries(ROLES).map(radio)),
-      h('div', {}, h('h2', {}, 'Live mode'), switcher('May use live mode, where real money moves', live, (on) => (live = on), !me.staff.live), !me.staff.live && h('p', { class: 'soft small' }, 'Only an admin with live access can give it.'))],
-    get: () => ({ role, live }),
+      h('div', {}, h('h2', {}, 'Live mode'), switcher('May use live mode, where real money moves', live, (on) => (live = on), !me.staff.live), !me.staff.live && h('p', { class: 'soft small' }, 'Only an admin with live access can give it.')),
+      h('div', {}, h('h2', {}, 'Money'), switcher('May refund, capture and answer chargebacks', money, (on) => (money = on), !me.staff.money), !me.staff.money && h('p', { class: 'soft small' }, 'Only an admin who may do this can give it.'))],
+    get: () => ({ role, live, money }),
   };
 }
 function showLink(title, { staff, link, expires }) {
@@ -596,7 +650,7 @@ async function drawStaff() {
   const add = () => {
     const name = h('input', { required: true, maxlength: 100, autocomplete: 'off' });
     const email = h('input', { type: 'email', required: true, autocomplete: 'off' });
-    const access = accessInput({ role: 'viewer', live: false });
+    const access = accessInput({ role: 'viewer', live: false, money: false });
     let made;
     openDialog('Add a person', [labeled('Name', name), labeled('Email', email), access.el], {
       submit: async () => (made = await api('POST', '/dashboard/staff', { name: name.value, email: email.value, ...access.get() })),
@@ -622,12 +676,12 @@ async function drawStaff() {
   };
   const STATUS = { active: 'Active', invited: 'Invited, has not signed in', off: 'Off' };
   app.replaceChildren(header(), h('main', { class: 'in' },
-    h('div', { class: 'head' }, h('div', {}, h('h1', {}, 'Staff'), h('p', {}, 'Everyone signs in as themselves, so the activity page shows who changed what. Nobody here can charge, refund or read payments.')), h('button', { class: 'btn', onclick: add }, 'Add a person')),
-    h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, ['Person', 'Role', 'Modes', 'Account', 'Last sign-in', ''].map((t) => h('th', {}, t)))), h('tbody', {}, data.map((s) => {
+    h('div', { class: 'head' }, h('div', {}, h('h1', {}, 'Staff'), h('p', {}, 'Everyone signs in as themselves, so the activity page shows who changed what. Refunding and capturing is a separate permission.')), h('button', { class: 'btn', onclick: add }, 'Add a person')),
+    h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, ['Person', 'Role', 'May refund', 'Modes', 'Account', 'Last sign-in', ''].map((t) => h('th', {}, t)))), h('tbody', {}, data.map((s) => {
       const mine = s.id === me.staff.id;
-      const barred = mine || (s.live && !me.staff.live);
-      return h('tr', {}, h('td', {}, h('strong', {}, s.name), mine && ' (you)', h('div', { class: 'soft small' }, s.email)), h('td', {}, ROLES[s.role][0]), h('td', {}, s.live ? 'Test and live' : 'Test'), h('td', {}, STATUS[s.status]), h('td', { class: 'soft' }, s.last_sign_in ? when(s.last_sign_in) : 'Never'),
-        h('td', { class: 'actions' }, barred ? h('span', { class: 'soft small' }, mine ? 'Another admin can change your access' : 'Needs an admin with live access') : [s.status !== 'off' && h('button', { class: 'text', 'aria-label': `New link for ${s.name}`, onclick: () => newLink(s) }, 'New link'), h('button', { class: 'text', 'aria-label': `Edit ${s.name}`, onclick: () => edit(s) }, 'Edit')]));
+      const barred = mine || (s.live && !me.staff.live) || (s.money && !me.staff.money);
+      return h('tr', {}, h('td', {}, h('strong', {}, s.name), mine && ' (you)', h('div', { class: 'soft small' }, s.email)), h('td', {}, ROLES[s.role][0]), h('td', {}, s.money ? 'Yes' : 'No'), h('td', {}, s.live ? 'Test and live' : 'Test'), h('td', {}, STATUS[s.status]), h('td', { class: 'soft', 'data-time': true }, s.last_sign_in ? when(s.last_sign_in) : 'Never'),
+        h('td', { class: 'actions' }, barred ? h('span', { class: 'soft small' }, mine ? 'Another admin can change your access' : 'Needs an admin with the same access') : [s.status !== 'off' && h('button', { class: 'text', 'aria-label': `New link for ${s.name}`, onclick: () => newLink(s) }, 'New link'), h('button', { class: 'text', 'aria-label': `Edit ${s.name}`, onclick: () => edit(s) }, 'Edit')]));
     }))))), saveNote());
 }
 
@@ -635,16 +689,18 @@ async function drawStaff() {
 
 function describe(e) {
   const d = e.data;
-  const access = (x) => `${ROLES[x.role]?.[0] ?? x.role}, ${x.live ? 'test and live' : 'test only'}`;
+  const access = (x) => `${ROLES[x.role]?.[0] ?? x.role}, ${x.live ? 'test and live' : 'test only'}${x.money ? ', may refund' : ''}`;
   if (e.type === 'routing.updated') return d.changes?.length ? d.changes : [d.changes ? 'Routing saved without changes' : 'Routing changed'];
   if (e.type === 'channel.updated') return [`${channelName(d.id)}: ${d.active ? 'on' : 'off'}, ${d.currencies ? d.currencies.join(', ') : 'all currencies'}, ${d.countries ? d.countries.map((c) => regions.of(c)).join(', ') : 'all countries'}`];
+  if (e.type === 'settlement.imported') return [`Imported ${d.name} from ${channelName(d.channel)}, ${d.lines} lines`];
+  if (e.type === 'settlement.removed') return [`Removed ${d.name} from ${channelName(d.channel)}`];
   if (e.type === 'staff.invited') return [`Invited ${d.name}: ${access(d)}`];
   if (e.type === 'staff.link_created') return [`Created a new sign-in link for ${d.name}`];
   if (e.type === 'staff.password_set') return ['Chose a new password'];
   if (e.type === 'staff.updated') {
     const out = [];
     if (d.before.active !== d.active) out.push(`Switched ${d.name}'s account ${d.active ? 'on' : 'off'}`);
-    if (d.before.role !== d.role || d.before.live !== d.live) out.push(`${d.name}'s access: ${access(d.before)} to ${access(d)}`);
+    if (d.before.role !== d.role || d.before.live !== d.live || Boolean(d.before.money) !== Boolean(d.money)) out.push(`${d.name}'s access: ${access(d.before)} to ${access(d)}`);
     return out.length ? out : [`Updated ${d.name}`];
   }
   return [e.type];
@@ -657,7 +713,7 @@ async function drawActivity() {
     const list = await api('GET', `/dashboard/activity${last ? `?before=${last}` : ''}`);
     last = list.data.at(-1)?.id;
     more.hidden = !list.has_more;
-    rows.append(...list.data.map((e) => h('tr', {}, h('td', { class: 'soft' }, when(e.created)),
+    rows.append(...list.data.map((e) => h('tr', {}, h('td', { class: 'soft', 'data-time': true }, when(e.created)),
       h('td', {}, e.actor?.type === 'staff' ? [h('strong', {}, e.actor.name), h('div', { class: 'soft small' }, e.actor.email)] : e.actor?.type === 'api_key' ? 'API key' : e.actor?.type === 'command_line' ? 'Server command line' : h('span', { class: 'soft' }, 'Not recorded')),
       h('td', {}, describe(e).map((t) => h('div', {}, t))))));
   }
@@ -668,13 +724,14 @@ async function drawActivity() {
     rows.children.length ? [h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, ['When', 'Who', 'What'].map((t) => h('th', {}, t)))), rows)), h('p', { class: 'more' }, more)] : h('p', { class: 'soft' }, 'Nothing has been changed yet.')), saveNote());
 }
 
-async function go(id) {
+/** Open a page. `show: false` only marks it as open; the caller draws something deeper inside it. */
+async function go(id, show = true) {
   page = id;
   history.replaceState(null, '', `#${id}`);
+  if (!show) return;
   try {
-    if (id === 'routing') drawRouting();
-    else if (id === 'channels') drawChannels();
-    else await { results: drawResults, activity: drawActivity, staff: drawStaff }[id]();
+    await { routing: drawRouting, channels: drawChannels, activity: drawActivity, staff: drawStaff, ...pages }[id]();
+    scrollTo(0, 0);
   } catch (x) {
     toast(x.message);
   }
@@ -719,6 +776,14 @@ async function invited(token) {
   door(`Welcome, ${who.name}`, 'Choose a password for your account.', [labeled('Email', email), labeled('Password, at least 12 characters', password)], 'Set password and sign in', () => api('POST', '/dashboard/invite', { token, password: password.value }));
 }
 
+/** Pages that need nothing but data. Each draws only while it is still the open one. */
+const pages = {};
+function setPages() {
+  const made = makePages({ h, api, labeled, select, openDialog, toast, when, word, regions, digits, toMajor, toMinor, channelName, connected, canEdit, go, me: () => me,
+    draw: (...content) => app.replaceChildren(header(), h('main', { class: 'in' }, content), saveNote()) });
+  for (const [id, fn] of Object.entries(made)) pages[id] = fn;
+}
+
 async function load() {
   const [catalog, list, routing] = await Promise.all([api('GET', '/v1/routing/fields'), api('GET', '/v1/channels'), api('GET', '/v1/routing')]);
   ({ data: fields, countries, currencies } = catalog);
@@ -729,7 +794,8 @@ async function load() {
   testForm = makeTester();
   tested = undefined;
   const wanted = location.hash.slice(1);
-  await go(['channels', 'results', 'activity', me.staff.role === 'admin' && 'staff'].includes(wanted) ? wanted : 'routing');
+  setPages();
+  await go(PAGES.some(([, items]) => items.some(([id]) => id === wanted && allowed(id))) ? wanted : 'overview');
 }
 
 addEventListener('beforeunload', (e) => saved && dirty() && e.preventDefault());

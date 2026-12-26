@@ -5,8 +5,9 @@ One small payments API in front of many payment channels. Take a payment, refund
 - **20 channels:** Stripe, Yuno, PayPal, Adyen, Checkout.com, Airwallex, Square, Klarna, Mollie, Worldpay, Rapyd, Alipay, Razorpay, Xendit, Mercado Pago, dLocal, Paystack, Flutterwave, Apple Pay and Google Pay, plus a built-in simulator that needs no account
 - **Smart routing:** rules, traffic splits, automatic choice by approval rate and cost, and fallback to the next channel
 - **Small:** Node 22 running TypeScript directly, no build step, no web framework, one dependency (`pg`)
-- **Frontend:** one checkout page, as a link or inside your own site with `<hover-checkout>`, and a [dashboard](#dashboard) for routing and channels
-- **Database:** ten tables, on Postgres, or on SQLite for testing
+- **Frontend:** one checkout page, as a link or inside your own site with `<hover-checkout>`, and a [dashboard](#dashboard) to follow payments, answer chargebacks, check payouts and route by drag and drop
+- **Card forms** that send the number straight to the channel, with installments and a choice of brand on dual-branded cards
+- **Database:** 14 tables, on Postgres, or on SQLite for testing
 
 ## Start
 
@@ -68,25 +69,35 @@ It is a standard custom element without dependencies, so it works in plain HTML,
 Create the first account on the server. The command prints a link to choose a password:
 
 ```sh
-npm run staff -- ana@example.com --name "Ana Silva" --role admin --live
+npm run staff -- ana@example.com --name "Ana Silva" --role admin --live --money
 ```
 
 In Docker, run `node src/staff-cli.ts` with the same arguments inside the container. After that, admins add everyone else under *Staff* at `/dashboard`.
 
-- **Routing:** build rules, order them, split traffic, switch a rule off, set fees and fallback. *Test a payment* shows where a payment would go under the rules on screen, before you save, and why each earlier rule let it pass.
-- **Channels:** switch a channel off for new payments, or limit it to some currencies and billing countries. This counts everywhere, also when a request names the channel. Refunds and running payments are not affected.
-- **Results:** approval rate, declines and failures for each channel, currency and country.
-
-- **Activity:** who changed routing, channels or staff access, when, and what changed. Changes made with the API key show as such.
+- **Overview:** what needs you today, approval rate, payments saved by switching channel, and how fast each channel answers.
+- **Payments:** the full story of each one: every request to a channel and how long it took, every switch and why, captures, refunds, chargebacks and who did what. Refund, capture or release from here.
+- **Chargebacks:** the deadline, what helps with this reason, and your answer with documents. Every answer is logged.
+- **Settlements:** import a [settlement file](#settlement-files) and see what does not match.
+- **Routing:** drag rules into order and channels onto them, or use the arrow keys. Split traffic, switch a rule off, set fees and fallback. *Test a payment* shows where a payment would go under the rules on screen, before you save, and why each earlier rule let it pass.
+- **Channels:** switch a channel off for new payments, limit it to some currencies and billing countries, or allow installments. This counts everywhere, also when a request names the channel. Refunds and running payments are not affected.
+- **Policy updates:** [rule changes](#policy-updates) that touch your countries and channels.
+- **Activity:** who changed routing, channels, settlement files or staff access, when, and what changed. Changes made with the API key show as such.
 - **Staff:** add people, change their access, or switch an account off.
 
 | Role | |
 | --- | --- |
-| Viewer | Sees routing, channels, results and activity; can test a payment |
+| Viewer | Sees every page; can test a payment |
 | Editor | Also changes routing and channels |
 | Admin | Also manages staff |
 
-Live mode is a separate permission. Only an admin who has it can give it, or manage someone who has it. No role can charge, refund or read payments; that takes the API key.
+Two permissions are separate from the role:
+
+- **Live mode.** Only an admin who has it can give it, or manage someone who has it.
+- **Moving money** (`--money`): refund, capture, release and answer chargebacks. Accounts made before this existed do not have it; an admin can switch it on under *Staff*.
+
+Nobody can charge a customer from the dashboard; that takes the API key. It shows amounts, card brand and last four digits, never the customer's name, email or address.
+
+To look around first, `npm run demo` opens a shop with a month of made-up payments and prints a link.
 
 - **Links** for new accounts and forgotten passwords work once, for 3 days. The platform sends no email, so pass them on yourself, privately.
 - **Switching an account off**, or changing its role, counts at once. Sessions last 12 hours.
@@ -192,24 +203,61 @@ Send your key as `Authorization: Bearer <key>`. As with Stripe, the key decides 
 | --- | --- |
 | `POST /v1/payments` | Create a payment. Add `channel` and `payment_method` to pay at once |
 | `POST /v1/payments/:id/confirm` | Pay with `channel`, or let [routing](#smart-routing) choose. Channels with a hosted page answer with `next_action.url`; the others need `payment_method: {token, session?}` |
-| `POST /v1/payments/:id/capture` | Collect an authorized payment, in full or `amount` |
-| `POST /v1/payments/:id/void` | Cancel a payment that has not been captured |
+| `POST /v1/payments/:id/capture` | Collect an authorized payment, in full or `amount`. With `final: false` the rest stays on hold for [more captures](#capture-in-parts) |
+| `GET /v1/payments/:id/captures` | Each capture so far |
+| `POST /v1/payments/:id/void` | Cancel a payment, or release what has not been captured |
+| `POST /v1/payments/:id/installments` | Installment plans for a card: `channel`, `payment_method: {token}` |
 | `POST /v1/payments/:id/sync` | Ask the channel for the current state |
 | `POST /v1/refunds` | Refund `payment`, in full or `amount`; optional `reason` |
 | `POST /v1/refunds/:id/sync` | Settle a refund that is still `pending` |
 | `POST /v1/disputes/:id/evidence` | Answer a chargeback: `text`, `files` (PDF). Final once you send `submit: true` |
 | `POST /v1/disputes/:id/accept` | Give up a chargeback |
+| `GET /v1/settlements`, `/:id`, `DELETE /:id` | Imported settlement files and what does not match |
+| `POST /v1/settlements` | Import one: `channel`, `name`, `content`, optional `mapping`. `dry_run: true` only reads it |
+| `GET /v1/policies` | [Policy updates](#policy-updates), those that touch you first |
 | `GET /v1/{payments,refunds,disputes,events}` | List, newest first: `limit`, `starting_after` (older), `ending_before` (newer). Add `/:id` for one |
 | `GET /v1/channels` | What is switched on, what it can do, and its webhook URL |
 | `POST /v1/channels/:id/verify` | Check a channel against its sandbox |
 
-Fields for `POST /v1/payments`: `amount`, `currency`, `capture_method` (`automatic` or `manual`), `channels` (limit the choice at checkout), `description`, `country`, `customer` (`email`, `first_name`, `last_name`, `document`), `metadata`, `routing_data`, `return_url`.
+Fields for `POST /v1/payments`: `amount`, `currency`, `capture_method` (`automatic` for a sale, `manual` to authorize now and capture later), `max_installments` (at checkout), `channels` (limit the choice at checkout), `description`, `country`, `customer` (`email`, `first_name`, `last_name`, `document`), `metadata`, `routing_data`, `return_url`.
 
 **Status:** `requires_payment_method`, `processing`, `requires_action`, `authorized`, `succeeded`, `canceled`. A decline answers HTTP 402 and puts the payment back to `requires_payment_method`, so the customer can try again. Refunds show in `amount_refunded`, which includes pending ones.
 
 **Retries:** send an `Idempotency-Key` with every POST. Repeating the request returns the first answer for 24 hours.
 
-**Card numbers** are refused. Channels turn them into tokens in the customer's browser, which keeps them off your server.
+### Card details
+
+The customer types the card on your checkout page, and the number goes from the browser to the channel, which answers with a token. The platform only ever sees the token. It stores no card number, expiry date or security code, and refuses any request that contains one.
+
+| Card form | How |
+| --- | --- |
+| Stripe | Stripe's own fields, in frames from Stripe |
+| Checkout.com, with its public key | Frames from Checkout.com. Without the key: their page |
+| Mercado Pago, with its public key | Fields from Mercado Pago. Without the key: their page |
+| Simulator | A made-up card form for testing. Use only its test cards |
+
+- **Dual-branded cards** (such as Cartes Bancaires with Visa): the customer picks the brand, as EU rules ask. With your own token, send `payment_method.network`.
+- **Installments:** allow them for the channel, then set `max_installments` on the payment. The channel says which plans the card gets. With your own token, send `payment_method.installments`.
+
+This usually means the short PCI questionnaire (SAQ A), but your acquirer decides that. Not legal advice.
+
+### Capture in parts
+
+```sh
+curl localhost:8080/v1/payments/$ID/capture -H "Authorization: Bearer $TEST_API_KEY" -d '{"amount": 1000, "final": false}'
+```
+
+Repeat it for each delivery; the last one without `final`, or release the rest with `void`. Works with Stripe (for accounts that have multicapture), Checkout.com, Klarna and the simulator. Channels that allow one capture say so and leave the payment as it was. What has been captured can be refunded, in full or in part, while the rest is on hold.
+
+## Settlement files
+
+Import the file a channel sends with a payout, under *Settlements* or with the API. Stripe (itemized payout reconciliation or balance change), Adyen (settlement detail report) and PayPal (settlement report) are recognised; for other CSV files you name the columns. Each line is matched to a payment or refund, and you see different amounts, payments missing from the file, and lines that are not yours. The same file is not taken twice.
+
+## Policy updates
+
+`policies/updates.json` holds changes in card scheme rules and law by country and channel, each with its date, what to do and a link to the source. The dashboard puts those that touch your countries and channels first.
+
+It is a list people review, not a live feed: the dashboard shows when it was last reviewed. Add entries to the file, or point `POLICY_URL` at a list you keep up to date. Not legal advice.
 
 ## Check a channel's sandbox
 
@@ -225,21 +273,21 @@ It runs against the channel's real sandbox. Where the channel has test tokens (S
 
 | Channel | Customer pays on | Needs on the payment | Capture later | Chargebacks reported | Tested against the real sandbox |
 | --- | --- | --- | --- | --- | --- |
-| Stripe | our checkout | | yes | yes | **payments, 3D Secure, refunds, chargeback**; also Bancontact, EPS, KakaoPay, Naver Pay, PAYCO, Samsung Pay and WeChat Pay |
+| Stripe | our checkout | | yes, in parts | yes | **payments, 3D Secure, refunds, chargeback**; also Bancontact, EPS, KakaoPay, Naver Pay, PAYCO, Samsung Pay and WeChat Pay |
 | Yuno | our checkout | `country` | yes | yes | login only |
 | PayPal | its page | | | yes | **payments, refunds, declines** with PayPal's test card; its page opens, but no buyer has paid on it yet |
 | Adyen | its page | | yes | yes | login only |
-| Checkout.com | its page | `country` | yes | yes | login only |
+| Checkout.com | its page, or our checkout | `country` | yes, in parts | yes | login only |
 | Airwallex | its page | | yes | yes | **payments, 3D Secure, declines, capture later, void, refunds** |
 | Square | its page | | | yes | login only |
-| Klarna | its page | `country` | yes | | real login works; payments **not yet**: our test account may not take any |
+| Klarna | its page | `country` | yes, in parts | | real login works; payments **not yet**: our test account may not take any |
 | Mollie | its page | | | | login only |
 | Worldpay | its page | | | | login only |
 | Rapyd | its page | `country` | | yes | login only |
 | Alipay (Antom) | its page | | | | login only |
 | Razorpay | its page | | | yes | login only |
 | Xendit | its page | | | | login only |
-| Mercado Pago | its page | | | | login only |
+| Mercado Pago | its page, or our checkout | | with the card form | | login only |
 | dLocal | its page | `country`, full `customer` | | | login only |
 | Paystack | its page | `customer.email` | | yes | login only |
 | Flutterwave | its page | `customer.email` | | | login only |
@@ -248,6 +296,8 @@ It runs against the channel's real sandbox. Where the channel has test tokens (S
 
 "Login only" means the real server refused a made-up key as expected. The payment calls were tested against stand-ins of our own (`test/providers.ts`), so run `npm run verify` with your keys before you rely on a channel.
 
+**Newer and not yet run against any real account:** Stripe's new card form with brand choice and installments, captures in parts at every channel, and the card forms of Checkout.com and Mercado Pago. They were built from the channels' documentation and tested with stand-ins and the simulator.
+
 The checkout hides a channel that does not take the payment's currency, lacks a field it needs, or cannot capture later when you ask for that. `GET /v1/channels` lists these limits.
 
 Good to know:
@@ -255,7 +305,7 @@ Good to know:
 - **PayPal** money moves only when we collect it after the customer's approval. That happens when they come back, on the webhook, or on `sync`.
 - **Adyen** reports results only by webhook, so set it up first.
 - **Airwallex** uses its Checkout Sessions. Refunds stay `pending` until Airwallex has settled them. Subscribe the webhook to `checkout_session.*`, `payment_intent.*`, `refund.*` and `payment_dispute.*`.
-- **Klarna** answers `INVALID_OPERATION` when the login is right but Klarna Payments is off for the account. Turn it on in the Klarna portal, or ask Klarna support. Capturing less than the full amount releases the rest.
+- **Klarna** answers `INVALID_OPERATION` when the login is right but Klarna Payments is off for the account. Turn it on in the Klarna portal, or ask Klarna support. A final capture of less than the full amount releases the rest.
 - **Checkout.com, Worldpay, Rapyd, dLocal, Paystack, Flutterwave:** an open payment page cannot be closed from outside. Until it is paid or expires, the customer cannot switch to another channel for that payment. This prevents double charges.
 - **Razorpay, Worldpay, Paystack, Flutterwave** cannot tell a repeated refund request from a new one. If the reply to a refund is lost, we do not send it again; check their dashboard.
 
@@ -284,7 +334,7 @@ Set `LIVE_API_KEY`, a Postgres `DATABASE_URL` and an `https://` `BASE_URL`; the 
 
 ```
 src/channels/   one file per channel; types.ts is the contract
-src/core/       payments, refunds, disputes, webhooks: the rules, once; routing.ts decides where payments go, fields.ts lists what rules can look at, staff.ts is the dashboard's accounts
+src/core/       payments, refunds, disputes, webhooks: the rules, once; routing.ts decides where payments go, fields.ts lists what rules can look at, staff.ts is the dashboard's accounts, insights.ts the numbers and stories behind it, settlements.ts reads settlement files
 src/app.ts      HTTP API and checkout endpoints
 src/db.ts       SQLite and Postgres
 public/         the checkout page and the dashboard; channels/ holds plugins, one shared by all hosted pages
@@ -301,8 +351,11 @@ To add a channel, see [docs/adding-a-channel.md](docs/adding-a-channel.md).
 
 `test/scenarios.test.ts` puts every hosted-page channel through the same bad day: triple webhooks, forged webhooks, webhooks that never come, customers who go back or switch channel, declines, outages, rate limits, partial and excess refunds, lost refund replies, and chargebacks.
 
+`npm run test:visual` uses the dashboard and the checkout in a real browser, on a computer and a phone: it drags rules and channels, captures, refunds, answers a chargeback, imports a file and pays with a dual-branded card. On every page it checks that nothing overflows, overlaps, is cut off, too pale to read or without a name for screen readers, and compares it with the picture in `test/visual/baseline`. After a change you meant to make, run `npm run test:visual -- --update` and look at the pictures before you commit them.
+
 ```sh
 npm run typecheck
 npm test
+npm run test:visual     # needs Chrome
 TEST_DATABASE_URL=postgres://user:password@localhost/hover_test npm test
 ```

@@ -17,6 +17,8 @@ function explain(b: any): { code?: string; message?: string; kind?: ChannelError
 function fromOrder(o: any): ChannelPayment {
   const reference = o.order_id;
   if (o.fraud_status === 'REJECTED') return { reference, status: 'failed', error: { code: 'fraud_rejected', message: 'Klarna could not approve the payment' } };
+  // Part of it is captured and the rest is still held: more captures may follow.
+  if (o.captured_amount > 0 && o.remaining_authorized_amount > 0 && o.status === 'PART_CAPTURED') return { reference, status: 'authorized', captured: o.captured_amount };
   if (o.captured_amount > 0) return { reference, status: 'succeeded', captured: o.captured_amount };
   if (o.status === 'CANCELLED' || o.status === 'EXPIRED' || o.status === 'CLOSED') return { reference, status: 'canceled' };
   if (o.fraud_status === 'PENDING') return { reference, status: 'processing' };
@@ -84,12 +86,18 @@ export const klarna: ChannelDefinition = {
         const o = await order(reference); // paid: the reference is the order by now
         return o && fromOrder(o);
       },
-      async capture({ reference, amount, key }) {
+      multiCapture: true,
+      async capture({ reference, amount, key, final, before }) {
         await send('POST', `/ordermanagement/v1/orders/${reference}/captures`, { captured_amount: amount }, once(key));
+        if (!final) return { reference, status: 'authorized', captured: before + amount };
         // Free what is left of the customer's credit. It would expire by itself, so a failure here does not matter.
         const o = await order(reference).catch(() => null);
         if (o?.remaining_authorized_amount > 0) await send('POST', `/ordermanagement/v1/orders/${reference}/release-remaining-authorization`, undefined, once(`${key}:release`)).catch(() => {});
-        return { reference, status: 'succeeded', captured: amount };
+        return { reference, status: 'succeeded', captured: before + amount };
+      },
+      async release({ reference, key, captured }) {
+        await send('POST', `/ordermanagement/v1/orders/${reference}/release-remaining-authorization`, undefined, once(key));
+        return { reference, status: 'succeeded', captured };
       },
       async void({ reference, key }) {
         if (await send('GET', `/hpp/v1/sessions/${reference}`)) await send('DELETE', `/hpp/v1/sessions/${reference}`);

@@ -32,6 +32,32 @@ legend { font-weight: 600; margin-bottom: 10px; padding: 0; }
 .panel { padding: 4px 16px 18px; }
 .panel:empty { display: none; }
 .panel select { width: 100%; font: inherit; color: inherit; padding: 11px 12px; border: 1px solid var(--line); border-radius: 6px; background: #fff; }
+.card-form { display: grid; gap: 14px; }
+.row { display: grid; gap: 6px; align-content: start; min-width: 0; }
+.two { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.more { display: grid; gap: 14px; }
+.more:empty { display: none; }
+.field-name { display: flex; justify-content: space-between; gap: 8px; font-size: 15px; font-weight: 500; padding: 0 !important; }
+.brand { color: var(--soft); font-weight: 400; }
+.field, .card-form input:not([type="radio"]) { width: 100%; height: 46px; font: inherit; color: inherit; border: 1px solid #8b96aa; border-radius: 6px; background: #fff; }
+.field { padding: 12px; }
+.field:has(> input) { padding: 0; border: 0; }
+.row > input { padding: 0 12px; }
+.field > input { padding: 0 12px; }
+.StripeElement--focus { outline: 3px solid #93b4ff; outline-offset: 2px; }
+.StripeElement--invalid { border-color: var(--bad); }
+.brands { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
+.brands legend { font-size: 15px; font-weight: 500; margin-bottom: 6px; }
+.brands label { border: 1px solid #8b96aa; border-radius: 6px; padding: 11px 12px; font-weight: 400; }
+.brands label:has(:checked) { border-color: var(--go); box-shadow: inset 0 0 0 1px var(--go); }
+.tabs { display: flex; gap: 4px; margin-bottom: 16px; border-bottom: 1px solid var(--line); }
+.tabs button { width: auto; margin: 0; padding: 8px 12px; background: none; color: var(--soft); border-radius: 0; border-bottom: 3px solid transparent; font-weight: 500; }
+.tabs button[aria-selected="true"] { color: var(--ink); border-color: var(--go); }
+.test-cards { margin-top: 14px; font-size: 15px; }
+.test-cards summary { cursor: pointer; color: var(--soft); padding: 4px 0; }
+.test-cards button { display: grid; margin: 0; padding: 8px 10px; text-align: left; font-weight: 400; font-size: 15px; color: var(--ink); background: none; border-radius: 0; border-top: 1px solid var(--line); }
+.test-cards button:hover { background: var(--page); filter: none; }
+.test-cards span { font-weight: 600; font-variant-numeric: tabular-nums; }
 .note { color: var(--soft); font-size: 15px; }
 #error { color: var(--bad); margin-top: 16px; }
 button { width: 100%; margin-top: 20px; padding: 14px; font: inherit; font-weight: 600; color: #fff; background: var(--go); border: 0; border-radius: 8px; cursor: pointer; }

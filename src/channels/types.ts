@@ -10,6 +10,26 @@ export interface PaymentMethod {
   type?: 'apple_pay' | 'google_pay';
   /** Channel checkout session the token belongs to, if the channel uses one. */
   session?: string;
+  /** Pay in this many monthly parts. The bank splits it; the merchant is paid at once. Left out: one payment. */
+  installments?: number;
+  /** For a card with two brands: the one the customer chose, e.g. `cartes_bancaires`. */
+  network?: string;
+}
+
+/** What a channel tells us about the card behind a token. Never the number. */
+export interface CardInfo {
+  network?: string;
+  funding?: string;
+  category?: string;
+  issuer_country?: string;
+  last4?: string;
+}
+
+/** `total` and `each` in minor units, when the channel names them: some banks charge interest. */
+export interface InstallmentPlan {
+  count: number;
+  total?: number;
+  each?: number;
 }
 
 export interface PaymentInfo {
@@ -20,6 +40,8 @@ export interface PaymentInfo {
   description: string;
   country: string | null;
   customer: { email?: string; first_name?: string; last_name?: string; document?: string } | null;
+  /** The most monthly parts to offer. Null: the merchant has not said. */
+  maxInstallments?: number | null;
   /** Where the channel sends the customer back to after a redirect. */
   returnUrl: string;
 }
@@ -44,7 +66,9 @@ export interface ChannelPayment {
   reference: string;
   /** `approved`: the bank said yes and the channel does not say whether it captured. The core knows what was asked for. */
   status: 'approved' | 'succeeded' | 'authorized' | 'requires_action' | 'processing' | 'failed' | 'canceled';
+  /** Everything captured so far, also while `authorized` with more to come. */
   captured?: number;
+  card?: CardInfo;
   nextAction?: NextAction;
   error?: { code: string; message: string };
   /** Follow-up events the channel reported in the same breath. Only the simulator uses this. */
@@ -97,7 +121,16 @@ export interface Channel {
   retrieve?(reference: string): Promise<ChannelPayment | null>;
   /** Find an attempt whose response we never received. */
   findAttempt?(attempt: string): Promise<ChannelPayment | null>;
-  capture?(input: { reference: string; amount: number; currency: string; key: string }): Promise<ChannelPayment>;
+  /** Collect `amount`. `final`: nothing more will follow, so free the rest. `before`: collected earlier. */
+  capture?(input: { reference: string; amount: number; currency: string; key: string; final: boolean; before: number }): Promise<ChannelPayment>;
+  /** True if `capture` may be called several times for one payment. */
+  multiCapture?: true;
+  /** Free what is left after a partial capture, without collecting more. */
+  release?(input: { reference: string; key: string; captured: number }): Promise<ChannelPayment>;
+  /** Which monthly plans this card can have. Empty if none. */
+  installmentPlans?(input: { payment: PaymentInfo; method: PaymentMethod }): Promise<InstallmentPlan[]>;
+  /** True if the customer can type the card on our checkout, in fields that belong to the channel. Needs a plugin of its own. */
+  cardForm?: true;
   void?(input: { reference: string; key: string }): Promise<ChannelPayment>;
   refund?(input: RefundInput): Promise<ChannelRefund>;
   retrieveRefund?(input: { reference: string; paymentReference: string }): Promise<ChannelRefund | null>;

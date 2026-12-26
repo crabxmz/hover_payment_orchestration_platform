@@ -9,6 +9,8 @@ export interface Config {
   embedOrigins: string[];
   keys: Partial<Record<Mode, string>>;
   modes: Mode[];
+  /** Where to look for a newer list of policy updates. */
+  policyUrl?: string;
   appleDomainAssociation?: string;
 }
 
@@ -32,5 +34,5 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
   const embedOrigins = (env.EMBED_ORIGINS ?? '').split(',').map((s) => s.trim()).filter(Boolean);
   for (const o of embedOrigins) if (URL.parse(o)?.origin !== o) throw new Error(`EMBED_ORIGINS: "${o}" must look like https://shop.example.com, without a path`);
   if (keys.live && embedOrigins.some((o) => !o.startsWith('https://'))) throw new Error('Live mode needs https:// in EMBED_ORIGINS');
-  return { embedOrigins, port, baseUrl, databaseUrl, merchantName: env.MERCHANT_NAME || 'Checkout', keys, modes, appleDomainAssociation: env.APPLE_PAY_DOMAIN_ASSOCIATION_FILE };
+  return { policyUrl: env.POLICY_URL || undefined, embedOrigins, port, baseUrl, databaseUrl, merchantName: env.MERCHANT_NAME || 'Checkout', keys, modes, appleDomainAssociation: env.APPLE_PAY_DOMAIN_ASSOCIATION_FILE };
 }

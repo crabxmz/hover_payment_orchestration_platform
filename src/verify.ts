@@ -110,8 +110,19 @@ export async function verifyChannel(registry: Registry, channelId: string, mode:
   await guarded('authorize_and_capture', async () => {
     if (!ch.capture) throw new Skip('Not supported');
     const a = expect(await pay(2, success!, false), 'authorized');
-    return expect(await ch.capture({ reference: a.reference, amount, currency, key: `${run}_2:capture` }), 'succeeded', 'processing');
+    return expect(await ch.capture({ reference: a.reference, amount, currency, key: `${run}_2:capture`, final: true, before: 0 }), 'succeeded', 'processing');
   });
+  if (ch.multiCapture)
+    await guarded('capture_in_two_parts', async () => {
+      const a = expect(await pay(5, success!, false), 'authorized');
+      const first = await ch.capture!({ reference: a.reference, amount: half, currency, key: `${run}_5:first`, final: false, before: 0 }).catch((e) => {
+        // The account or the card may not allow it. That is a limit to know about, not a fault.
+        if (e instanceof ChannelError && e.kind === 'invalid') throw new Skip(`Not available on this account: ${e.message}`);
+        throw e;
+      });
+      expect(first, 'authorized', 'processing');
+      return expect(await ch.capture!({ reference: a.reference, amount: amount - half, currency, key: `${run}_5:second`, final: true, before: half }), 'succeeded', 'processing');
+    });
   await guarded('authorize_and_void', async () => {
     if (!ch.void || !ch.capture) throw new Skip('Not supported');
     const a = expect(await pay(3, success!, false), 'authorized');

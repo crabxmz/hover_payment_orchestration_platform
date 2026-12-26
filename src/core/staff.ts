@@ -2,6 +2,7 @@ import { createHash, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
 import type { Mode } from '../channels/types.ts';
 import type { Db, Row, Stmt } from '../db.ts';
 import { ApiError, invalid } from '../errors.ts';
+import { timedId } from './ids.ts';
 
 /** `viewer` looks, `editor` also changes routing and channels, `admin` also manages staff. */
 export const ROLES = ['viewer', 'editor', 'admin'] as const;
@@ -64,7 +65,7 @@ export class Staff {
   }
 
   view(s: Row) {
-    return { id: s.id, object: 'staff', email: s.email, name: s.name, role: s.role as Role, live: Boolean(s.live), status: !s.active ? 'off' : s.password ? 'active' : 'invited', last_sign_in: s.last_sign_in, created: s.created };
+    return { id: s.id, object: 'staff', email: s.email, name: s.name, role: s.role as Role, live: Boolean(s.live), money: Boolean(s.money), status: !s.active ? 'off' : s.password ? 'active' : 'invited', last_sign_in: s.last_sign_in, created: s.created };
   }
   async #one(where: string, value: unknown): Promise<Row | undefined> {
     return (await this.db.all(`SELECT * FROM staff WHERE ${where} = ?`, [value]))[0];
@@ -73,8 +74,8 @@ export class Staff {
     return { object: 'list', data: (await this.db.all('SELECT * FROM staff ORDER BY active DESC, name, id')).map((s) => this.view(s)), has_more: false };
   }
   #event(type: string, by: Actor, mode: Mode, s: Row, more: object = {}): Stmt {
-    const data = { id: s.id, name: s.name, email: s.email, role: s.role, live: Boolean(s.live), active: Boolean(s.active), ...more };
-    return { sql: 'INSERT INTO events (id, livemode, type, data, actor, created) VALUES (?, ?, ?, ?, ?, ?)', params: [`evt_${(Date.now() * 1000).toString(16).padStart(14, '0')}${randomBytes(8).toString('hex')}`, mode === 'live', type, JSON.stringify(data), JSON.stringify(by), now()] };
+    const data = { id: s.id, name: s.name, email: s.email, role: s.role, live: Boolean(s.live), money: Boolean(s.money), active: Boolean(s.active), ...more };
+    return { sql: 'INSERT INTO events (id, livemode, type, data, actor, created) VALUES (?, ?, ?, ?, ?, ?)', params: [timedId('evt'), mode === 'live', type, JSON.stringify(data), JSON.stringify(by), now()] };
   }
 
   // ------------------------------------------------------------- managing
@@ -83,14 +84,15 @@ export class Staff {
   #mayManage(me: Row, target: Row) {
     if (me.id === target.id) throw new ApiError(403, 'forbidden', 'You cannot change your own access. Ask another admin');
     if (target.live && !me.live) throw new ApiError(403, 'forbidden', 'Only an admin with live access can manage someone who has it');
+    if (target.money && !me.money) throw new ApiError(403, 'forbidden', 'Only an admin who may move money can manage someone who may');
   }
 
   async invite(me: Row, mode: Mode, b: Record<string, unknown>) {
-    const s = await this.#add({ email: email(b.email), name: personName(b.name), role: role(b.role), live: flag(b.live ?? false, 'live') }, (s) => this.#mayManage(me, s));
+    const s = await this.#add({ email: email(b.email), name: personName(b.name), role: role(b.role), live: flag(b.live ?? false, 'live'), money: flag(b.money ?? false, 'money') }, (s) => this.#mayManage(me, s));
     return this.#link(s, actorOf(me), mode, 'staff.invited');
   }
-  async #add(p: { email: string; name: string; role: Role; live: boolean }, check: (s: Row) => void = () => {}): Promise<Row> {
-    const s: Row = { id: newId('staff'), email: p.email, name: p.name, role: p.role, live: Number(p.live), active: 1, password: null, invite: null, invite_until: null, last_sign_in: null, created: now(), updated: now() };
+  async #add(p: { email: string; name: string; role: Role; live: boolean; money: boolean }, check: (s: Row) => void = () => {}): Promise<Row> {
+    const s: Row = { id: newId('staff'), email: p.email, name: p.name, role: p.role, live: Number(p.live), money: Number(p.money), active: 1, password: null, invite: null, invite_until: null, last_sign_in: null, created: now(), updated: now() };
     check(s);
     const cols = Object.keys(s);
     const added = await this.db.run(`INSERT INTO staff (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')}) ON CONFLICT DO NOTHING`, Object.values(s));
@@ -122,8 +124,8 @@ export class Staff {
     for (const [k, v] of Object.entries(b)) {
       if (k === 'name') next.name = personName(v);
       else if (k === 'role') next.role = role(v);
-      else if (k === 'live' || k === 'active') next[k] = Number(flag(v, k));
-      else throw invalid(`Unknown field "${k}". Known: name, role, live, active`, k);
+      else if (k === 'live' || k === 'money' || k === 'active') next[k] = Number(flag(v, k));
+      else throw invalid(`Unknown field "${k}". Known: name, role, live, money, active`, k);
     }
     this.#mayManage(me, next);
     await this.#save(s, next, actorOf(me), mode);
@@ -131,19 +133,19 @@ export class Staff {
   }
   async #save(old: Row, s: Row, by: Actor, mode: Mode) {
     const stmts: Stmt[] = [
-      { sql: 'UPDATE staff SET name = ?, role = ?, live = ?, active = ?, updated = ? WHERE id = ? AND role = ? AND live = ? AND active = ?', params: [s.name, s.role, s.live, s.active, now(), s.id, old.role, old.live, old.active], expect: 1 },
-      this.#event('staff.updated', by, mode, s, { before: { role: old.role, live: Boolean(old.live), active: Boolean(old.active) } }),
+      { sql: 'UPDATE staff SET name = ?, role = ?, live = ?, money = ?, active = ?, updated = ? WHERE id = ? AND role = ? AND live = ? AND money = ? AND active = ?', params: [s.name, s.role, s.live, s.money, s.active, now(), s.id, old.role, old.live, old.money, old.active], expect: 1 },
+      this.#event('staff.updated', by, mode, s, { before: { role: old.role, live: Boolean(old.live), money: Boolean(old.money), active: Boolean(old.active) } }),
     ];
     if (!s.active) stmts.push({ sql: 'DELETE FROM sessions WHERE staff_id = ?', params: [s.id] }, { sql: 'UPDATE staff SET invite = NULL WHERE id = ?', params: [s.id] });
     if ((await this.db.batch(stmts)) !== -1) throw new ApiError(409, 'conflict', 'Someone else changed this account meanwhile. Load the page again');
   }
 
   /** For the command line: whoever has a shell on the server can let the first admin in, or a locked-out one back in. */
-  async grant(b: { email: string; name?: string; role?: string; live?: boolean }) {
+  async grant(b: { email: string; name?: string; role?: string; live?: boolean; money?: boolean }) {
     const by: Actor = { type: 'command_line' };
     const known = await this.#one('email', email(b.email));
-    if (!known) return this.#link(await this.#add({ email: email(b.email), name: personName(b.name ?? b.email.split('@')[0]), role: role(b.role), live: b.live ?? false }), by, 'test', 'staff.invited');
-    const next = { ...known, name: b.name === undefined ? known.name : personName(b.name), role: b.role === undefined ? known.role : role(b.role), live: b.live === undefined ? known.live : Number(b.live), active: 1 };
+    if (!known) return this.#link(await this.#add({ email: email(b.email), name: personName(b.name ?? b.email.split('@')[0]), role: role(b.role), live: b.live ?? false, money: b.money ?? false }), by, 'test', 'staff.invited');
+    const next = { ...known, name: b.name === undefined ? known.name : personName(b.name), role: b.role === undefined ? known.role : role(b.role), live: b.live === undefined ? known.live : Number(b.live), money: b.money === undefined ? known.money : Number(b.money), active: 1 };
     await this.#save(known, next, by, 'test');
     return this.#link(next, by, 'test', 'staff.link_created');
   }
