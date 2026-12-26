@@ -1,8 +1,9 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import type { Registry } from '../channels/index.ts';
 import type { Channel, ChannelEvent, ChannelPayment, ChannelRefund, DisputeStatus, Evidence, Mode, PaymentInfo, PaymentMethod, RefundInput } from '../channels/types.ts';
 import type { Db, Row, Stmt } from '../db.ts';
 import { DEFAULT_RULES, isHardDecline, plan, type Facts, type Plan, type Ruleset, type Tally } from './routing.ts';
+import { NO_LIMITS, parseChannelSettings, type ChannelSettings, type RoutingData } from './fields.ts';
 import { ApiError, ChannelError, invalid, toApiError } from '../errors.ts';
 
 /**
@@ -51,8 +52,12 @@ export interface CreateParams {
   country: string | null;
   customer: PaymentInfo['customer'];
   metadata: Record<string, string>;
+  routing_data?: RoutingData | null;
   return_url: string | null;
 }
+
+type Limits = Record<string, ChannelSettings>;
+const versionOf = (value: string | null) => (value === null ? 'initial' : createHash('sha256').update(value).digest('hex').slice(0, 16));
 
 export class Service {
   db: Db;
@@ -119,6 +124,7 @@ export class Service {
       country: p.country,
       customer: parse(p.customer),
       metadata: parse(p.metadata),
+      routing_data: parse(p.routing_data ?? null),
       return_url: p.return_url,
       next_action: parse(p.next_action),
       last_error: parse(p.last_error),
@@ -141,22 +147,26 @@ export class Service {
   }
 
   /** The channel a payment may use, or an error that says why not. */
-  channelFor(p: Row, channelId: string): Channel {
+  async channelFor(p: Row, channelId: string): Promise<Channel> {
     const allowed: string[] | null = parse(p.channels);
     const ch = this.registry.get(channelId, p.livemode ? 'live' : 'test');
     if (!ch || (allowed && !allowed.includes(channelId))) throw invalid(`Channel "${channelId}" is not enabled for this payment`, 'channel');
-    const why = this.unfit(p, channelId);
+    const why = this.unfit(p, channelId, await this.limits(p.livemode ? 'live' : 'test'));
     if (why) throw invalid(`Channel "${channelId}" ${why.message}`, why.param);
     return ch;
   }
 
   /** Why a channel cannot take this payment, or null if it can. */
-  unfit(p: Row, channelId: string): { message: string; param: string } | null {
+  unfit(p: Row, channelId: string, limits: Limits): { message: string; param: string } | null {
     const mode: Mode = p.livemode ? 'live' : 'test';
     const ch = this.registry.get(channelId, mode)!;
     // A wallet can do what its acquirer can.
     for (const id of new Set([channelId, ch.processor ?? channelId])) {
       const def = this.registry.definition(id)!;
+      const own = limits[id] ?? NO_LIMITS;
+      if (!own.active) return { message: 'is switched off', param: 'channel' };
+      if (own.currencies && !own.currencies.includes(p.currency)) return { message: `is not set up to take ${p.currency}`, param: 'currency' };
+      if (own.countries && !own.countries.includes(p.country)) return { message: p.country ? `is not set up to take payments from ${p.country}` : 'needs country on the payment', param: 'country' };
       if (def.currencies && !def.currencies.includes(p.currency)) return { message: `does not take ${p.currency}`, param: 'currency' };
       if (p.capture_method === 'manual' && !this.registry.get(id, mode)?.capture && id === (ch.processor ?? channelId)) return { message: 'cannot authorize now and capture later', param: 'capture_method' };
       const info: any = this.info(p);
@@ -234,6 +244,7 @@ export class Service {
       country: c.country,
       customer: json(c.customer),
       metadata: JSON.stringify(c.metadata),
+      routing_data: json(c.routing_data),
       return_url: c.return_url,
       client_secret: randomBytes(24).toString('base64url'),
       next_action: null,
@@ -251,7 +262,7 @@ export class Service {
 
   async confirm(paymentId: string, channelId: string, method: PaymentMethod, rule: string | null = null): Promise<Row> {
     let [p] = await this.db.all('SELECT * FROM payments WHERE id = ?', [paymentId]);
-    const ch = this.channelFor(p!, channelId);
+    const ch = await this.channelFor(p!, channelId);
     assertConfirmable(p!);
     if (method.token === '' && this.registry.definition(channelId)!.flow !== 'redirect') throw invalid(`Channel "${channelId}" needs a payment_method`, 'payment_method');
     const hosted = this.registry.definition(channelId)!.flow === 'redirect' && method.token === '';
@@ -294,15 +305,58 @@ export class Service {
   tallyAge = 60;
   #tallies = new Map<number, { at: number; rows: Promise<Tally[]> }>();
 
-  async rules(mode: Mode): Promise<Ruleset> {
-    const [row] = await this.db.all('SELECT value FROM settings WHERE id = ?', [`routing:${mode}`]);
-    return row ? JSON.parse(row.value) : DEFAULT_RULES;
+  async #setting(key: string): Promise<string | null> {
+    return (await this.db.all('SELECT value FROM settings WHERE id = ?', [key]))[0]?.value ?? null;
   }
-  async saveRules(mode: Mode, rules: Ruleset): Promise<void> {
-    await this.db.batch([
-      { sql: 'INSERT INTO settings (id, value, updated) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET value = excluded.value, updated = excluded.updated', params: [`routing:${mode}`, JSON.stringify(rules), now()] },
-      this.#event('routing.updated', Number(mode === 'live'), rules),
-    ]);
+  /** Change a setting, unless someone else changes it at the same moment; then look again. */
+  async #change<T>(key: string, event: string, live: boolean, fn: (old: string | null) => { value: T; event: unknown }): Promise<T> {
+    for (let i = 0; i < 10; i++) {
+      const old = await this.#setting(key);
+      const next = fn(old);
+      const value = JSON.stringify(next.value);
+      const write = old === null
+        ? { sql: 'INSERT INTO settings (id, value, updated) VALUES (?, ?, ?) ON CONFLICT DO NOTHING', params: [key, value, now()], expect: 1 }
+        : { sql: 'UPDATE settings SET value = ?, updated = ? WHERE id = ? AND value = ?', params: [value, now(), key, old], expect: 1 };
+      if ((await this.db.batch([write, this.#event(event, Number(live), next.event)])) === -1) return next.value;
+    }
+    throw new ApiError(409, 'conflict', 'These settings are being changed by someone else; try again');
+  }
+
+  async rules(mode: Mode): Promise<Ruleset> {
+    return parse(await this.#setting(`routing:${mode}`)) ?? DEFAULT_RULES;
+  }
+  async rulesVersion(mode: Mode): Promise<string> {
+    return versionOf(await this.#setting(`routing:${mode}`));
+  }
+  /** With `version`: only if the rules are still the ones the caller read. */
+  async saveRules(mode: Mode, rules: Ruleset, version?: string): Promise<string> {
+    const saved = await this.#change(`routing:${mode}`, 'routing.updated', mode === 'live', (old) => {
+      if (version !== undefined && version !== versionOf(old)) throw new ApiError(409, 'conflict', 'Someone else changed the routing meanwhile. Load it again, then make your changes');
+      return { value: rules, event: rules };
+    });
+    return versionOf(JSON.stringify(saved));
+  }
+
+  /** The merchant's own limits per channel. */
+  async limits(mode: Mode): Promise<Limits> {
+    return parse(await this.#setting(`channels:${mode}`)) ?? {};
+  }
+  async saveLimits(mode: Mode, channelId: string, change: Record<string, unknown>): Promise<ChannelSettings> {
+    const takes = this.registry.definition(channelId)?.currencies;
+    const all = await this.#change(`channels:${mode}`, 'channel.updated', mode === 'live', (old) => {
+      const limits: Limits = parse(old) ?? {};
+      const next = parseChannelSettings(change, limits[channelId] ?? NO_LIMITS, takes);
+      return { value: { ...limits, [channelId]: next }, event: { id: channelId, ...next } };
+    });
+    return all[channelId]!;
+  }
+
+  /** Add what the merchant learned about a payment since creating it, e.g. the card or a risk score. */
+  async addRoutingData(paymentId: string, data: RoutingData): Promise<Row> {
+    return this.#mutate(paymentId, (p) => {
+      assertConfirmable(p);
+      return { set: { routing_data: JSON.stringify({ ...parse(p.routing_data), ...data }) } };
+    });
   }
 
   #trackRecord(live: number): Promise<Tally[]> {
@@ -328,12 +382,14 @@ export class Service {
   }
 
   /** Which channels should take this payment, best first, and why. */
-  async route(p: Row): Promise<Plan> {
+  async route(p: Row, opts: { rules?: Ruleset; method?: string } = {}): Promise<Plan> {
     const mode: Mode = p.livemode ? 'live' : 'test';
     const allowed: string[] | null = parse(p.channels);
-    const facts: Facts = { id: p.id, amount: p.amount, currency: p.currency, country: p.country, capture_method: p.capture_method, metadata: parse(p.metadata) };
-    const [rules, tallies, unhealthy, before] = await Promise.all([
-      this.rules(mode),
+    const facts: Facts = { id: p.id, amount: p.amount, currency: p.currency, country: p.country, capture_method: p.capture_method, metadata: parse(p.metadata), ...parse(p.routing_data ?? null) };
+    if (opts.method) facts.payment_method_type = opts.method;
+    const [limits, rules, tallies, unhealthy, before] = await Promise.all([
+      this.limits(mode),
+      opts.rules ?? this.rules(mode),
       this.#trackRecord(p.livemode),
       this.#unhealthy(p.livemode),
       this.db.all('SELECT channel, status, code, message FROM attempts WHERE payment_id = ?', [p.id]),
@@ -342,7 +398,7 @@ export class Service {
     const failed = new Set(before.filter((a) => a.status === 'error' || a.status === 'rejected' || (a.status === 'declined' && !isHardDecline(a.code, a.message))).map((a) => a.channel));
     return plan(rules, facts, {
       channels: this.registry.enabled(mode).map((d) => d.id),
-      unfit: (id) => (allowed && !allowed.includes(id) ? 'is not allowed for this payment' : (this.unfit(p, id)?.message ?? null)),
+      unfit: (id) => (allowed && !allowed.includes(id) ? 'is not allowed for this payment' : (this.unfit(p, id, limits)?.message ?? null)),
       tallies,
       unhealthy,
       failed,
@@ -356,10 +412,10 @@ export class Service {
    * that another channel may see differently. After an unknown outcome it stops, because a second
    * try could charge the customer twice.
    */
-  async confirmBest(paymentId: string, methods: Record<string, PaymentMethod>, opts: { first?: string; cardsOnly?: boolean; afterDecline?: boolean } = {}): Promise<Row> {
+  async confirmBest(paymentId: string, methods: Record<string, PaymentMethod>, opts: { first?: string; method?: string; cardsOnly?: boolean; afterDecline?: boolean } = {}): Promise<Row> {
     const [p] = await this.db.all('SELECT * FROM payments WHERE id = ?', [paymentId]);
     assertConfirmable(p!);
-    const { rule, options, max_attempts } = await this.route(p!);
+    const { rule, options, max_attempts } = await this.route(p!, { method: opts.method });
     const usable = (id: string) => {
       const def = this.registry.definition(id)!;
       return (methods[id] || def.flow === 'redirect') && (!opts.cardsOnly || def.cards);

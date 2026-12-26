@@ -5,7 +5,7 @@ One small payments API in front of many payment channels. Take a payment, refund
 - **20 channels:** Stripe, Yuno, PayPal, Adyen, Checkout.com, Airwallex, Square, Klarna, Mollie, Worldpay, Rapyd, Alipay, Razorpay, Xendit, Mercado Pago, dLocal, Paystack, Flutterwave, Apple Pay and Google Pay, plus a built-in simulator that needs no account
 - **Smart routing:** rules, traffic splits, automatic choice by approval rate and cost, and fallback to the next channel
 - **Small:** Node 22 running TypeScript directly, no build step, no web framework, one dependency (`pg`)
-- **Frontend:** one checkout page, as a link or inside your own site with `<hover-checkout>`
+- **Frontend:** one checkout page, as a link or inside your own site with `<hover-checkout>`, and a [dashboard](#dashboard) for routing and channels
 - **Database:** seven tables, on Postgres, or on SQLite for testing
 
 ## Start
@@ -63,6 +63,16 @@ It is a standard custom element without dependencies, so it works in plain HTML,
 
 `examples/shop.ts` is a complete shop in one file: start the platform with `EMBED_ORIGINS=http://localhost:4000 npm start`, then run `npm run example`.
 
+## Dashboard
+
+Set `TEST_DASHBOARD_PASSWORD` (and `LIVE_DASHBOARD_PASSWORD`), restart, and open `/dashboard`.
+
+- **Routing:** build rules, order them, split traffic, switch a rule off, set fees and fallback. *Test a payment* shows where a payment would go under the rules on screen, before you save, and why each earlier rule let it pass.
+- **Channels:** switch a channel off for new payments, or limit it to some currencies and billing countries. This counts everywhere, also when a request names the channel. Refunds and running payments are not affected.
+- **Results:** approval rate, declines and failures for each channel, currency and country.
+
+The password opens these three pages only. It cannot charge, refund or read payments, so staff need no API key. It is one password per mode, without separate users; every change is recorded in `GET /v1/events`. A session lasts 12 hours, and a new password ends all sessions. If two people edit the rules, the second to save is told to load them again.
+
 ## Smart routing
 
 Leave out the channel, or send `"channel": "auto"`, and the platform picks one:
@@ -89,7 +99,8 @@ Set your rules with `PUT /v1/routing`. The first rule that matches decides:
 
 | Field | |
 | --- | --- |
-| `when` | `currency`, `country`, `capture_method`, `metadata` (lists of values) and `amount` (`gte`, `lt`; needs one `currency`). All must match |
+| `when` | The [conditions](#what-a-rule-can-look-at). All must match |
+| `active` | `false` keeps the rule but skips it |
 | `route` | Channels to try, in order |
 | `split` | Divides payments between routes by `weight`. A payment always stays in its group |
 | `strategy` | `order` (as written) or `smart` |
@@ -97,6 +108,32 @@ Set your rules with `PUT /v1/routing`. The first rule that matches decides:
 | `max_attempts` | Channels to try per payment, default 3 |
 | `explore` | Percentage of `smart` payments sent to another healthy channel to keep its numbers current, default 5 |
 | `checkout` | `best`: the customer sees one card option, chosen by routing, next to PayPal, wallets and so on. `all`: every channel. Before you save rules it is `all`, afterwards `best` |
+
+### What a rule can look at
+
+| Group | Conditions | |
+| --- | --- | --- |
+| Geography and currency | `currency`, `country` (billing) | from the payment |
+| | `shipping_country`, `issuer_country` | sent by you |
+| Card | `card_network`, `card_funding` (`credit`, `debit`, `prepaid`), `card_category` (`consumer`, `commercial`) | sent by you |
+| Amount | `amount`: `gte`, `lt`; needs exactly one `currency` | from the payment |
+| Payment method and type | `payment_method_type` (`card`, `apple_pay`, `paypal`, ...) | sent by you; `card` for the card option at checkout |
+| | `initiator`: `customer` (CIT, the default) or `merchant` (MIT) | sent by you |
+| | `capture_method` | from the payment |
+| Business and risk | `metadata` | from the payment |
+| | `item_id`, `item_sku`, `item_category`: any item matches | sent by you as `line_items` |
+| | `three_ds_status` (`authenticated`, `attempted`, `failed`, `not_performed`), `risk_score` from 0 to 100: `gte`, `lt` | sent by you |
+
+"Sent by you" means in `routing_data`, when you create the payment or confirm it:
+
+```json
+{ "amount": 90000, "currency": "USD", "country": "US", "channel": "auto",
+  "routing_data": { "card_network": "amex", "card_category": "commercial", "issuer_country": "US", "risk_score": 12,
+                    "line_items": [{ "sku": "tree-1", "category": "plants" }] } }
+```
+
+- **A condition on something not sent never matches**, and the payment goes on to the next rule. At our own checkout the customer types the card on the channel's page after routing has decided, so card conditions work only if your server already knows the card, for example from a vault or a BIN lookup.
+- **`routing_data` only picks the route.** Marking a payment as merchant-initiated or 3D Secure authenticated does not tell the channel so.
 
 **`smart`** ranks channels by the share of the amount you can expect to receive: approval rate × (1 − cost). The rate comes from your last 30 days, for the same currency and country where there is enough data and from broader numbers where there is not. New channels start at 80%.
 
@@ -113,12 +150,14 @@ A channel with three or more failures of its own in five minutes, making up at l
 - **At checkout**, a declined customer is offered the next card processor and enters the card again there.
 - **From your server**, send a token for each channel you hold one for. Then fallback needs no customer: `"payment_methods": {"stripe": {"token": "pm_..."}, "adyen": {"token": "..."}}`.
 
-Retrying the same card elsewhere without asking again, as Primer does, needs a card vault that stores card numbers, and with it a PCI DSS assessment. That is deliberately not included. For the same reason, rules cannot look at the card's brand, bank or issuing country.
+Retrying the same card elsewhere without asking again, as Primer does, needs a card vault that stores card numbers, and with it a PCI DSS assessment. That is deliberately not included.
 
 | Call | |
 | --- | --- |
 | `GET`, `PUT /v1/routing` | Read or replace the rules. Test and live mode have their own |
-| `POST /v1/routing/simulate` | Where would a payment with these fields go, and why? Creates nothing |
+| `POST /v1/routing/simulate` | Where would a payment with these fields go, and why? Creates nothing. Add `routing` to try rules without saving them |
+| `GET /v1/routing/fields` | Every condition with its allowed values |
+| `PUT /v1/channels/:id` | Your limits for a channel: `active`, `currencies`, `countries` (`null` for no limit) |
 | `GET /v1/routing/stats?days=30` | Results per channel, currency and country |
 | `GET /v1/payments/:id/attempts` | Every try of a payment, with rule, result and reason |
 | `GET /v1/payments/:id/route` | Where this payment would go now |
@@ -142,7 +181,7 @@ Send your key as `Authorization: Bearer <key>`. As with Stripe, the key decides 
 | `GET /v1/channels` | What is switched on, what it can do, and its webhook URL |
 | `POST /v1/channels/:id/verify` | Check a channel against its sandbox |
 
-Fields for `POST /v1/payments`: `amount`, `currency`, `capture_method` (`automatic` or `manual`), `channels` (limit the choice at checkout), `description`, `country`, `customer` (`email`, `first_name`, `last_name`, `document`), `metadata`, `return_url`.
+Fields for `POST /v1/payments`: `amount`, `currency`, `capture_method` (`automatic` or `manual`), `channels` (limit the choice at checkout), `description`, `country`, `customer` (`email`, `first_name`, `last_name`, `document`), `metadata`, `routing_data`, `return_url`.
 
 **Status:** `requires_payment_method`, `processing`, `requires_action`, `authorized`, `succeeded`, `canceled`. A decline answers HTTP 402 and puts the payment back to `requires_payment_method`, so the customer can try again. Refunds show in `amount_refunded`, which includes pending ones.
 
@@ -223,10 +262,10 @@ Set `LIVE_API_KEY`, a Postgres `DATABASE_URL` and an `https://` `BASE_URL`; the 
 
 ```
 src/channels/   one file per channel; types.ts is the contract
-src/core/       payments, refunds, disputes, webhooks: the rules, once; routing.ts decides where payments go
+src/core/       payments, refunds, disputes, webhooks: the rules, once; routing.ts decides where payments go, fields.ts lists what rules can look at
 src/app.ts      HTTP API and checkout endpoints
 src/db.ts       SQLite and Postgres
-public/         the checkout page; channels/ holds plugins, one shared by all hosted pages
+public/         the checkout page and the dashboard; channels/ holds plugins, one shared by all hosted pages
 site/           the product website: static files, ready for any web host
 ```
 

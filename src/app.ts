@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { extname } from 'node:path';
@@ -6,8 +6,9 @@ import { safeEqual } from './channels/http.ts';
 import type { Registry } from './channels/index.ts';
 import { EVIDENCE_CATEGORIES, type Evidence, type Mode, type PaymentMethod } from './channels/types.ts';
 import type { Config } from './config.ts';
+import { catalog, NO_LIMITS, parseRoutingData, type RoutingData } from './core/fields.ts';
 import { Service, type CreateParams } from './core/service.ts';
-import { parseRuleset } from './core/routing.ts';
+import { parseRuleset, type Ruleset } from './core/routing.ts';
 import type { Db, Row } from './db.ts';
 import { ApiError, ChannelError, invalid, toApiError } from './errors.ts';
 import { verifyChannel } from './verify.ts';
@@ -22,10 +23,10 @@ interface Req {
 }
 type Result = { status?: number; body: unknown; type?: string; headers?: Record<string, string> };
 type Handler = (r: Req) => Promise<Result>;
-type Route = { method: string; pattern: RegExp; kind: 'api' | 'open'; limit: number; run: Handler };
+type Route = { method: string; pattern: RegExp; kind: 'api' | 'desk' | 'open'; limit: number; run: Handler };
 
 const PUBLIC = new URL('../public/', import.meta.url);
-const TYPES: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };
+const TYPES: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.woff2': 'font/woff2' };
 const KB = 1024;
 
 export function createApp(config: Config, db: Db, registry: Registry) {
@@ -34,6 +35,7 @@ export function createApp(config: Config, db: Db, registry: Registry) {
   const add = (kind: Route['kind']) => (method: string, path: string, run: Handler, limit = 256 * KB) =>
     routes.push({ method, kind, limit, run, pattern: new RegExp(`^${path.replace(/:\w+/g, '([\\w.-]+)')}$`) });
   const api = add('api');
+  const desk = add('desk'); // the merchant API, but the dashboard may call it too
   const open = add('open');
   const ok = (body: unknown, status = 200): Result => ({ status, body });
   const page = (r: Req) => ({ limit: int(r.query.get('limit') ?? 20, 'limit', 1, 100), after: r.query.get('starting_after') ?? undefined, before: r.query.get('ending_before') ?? undefined, payment: r.query.get('payment') ?? undefined });
@@ -43,7 +45,7 @@ export function createApp(config: Config, db: Db, registry: Registry) {
   api('POST', '/v1/payments', async (r) => {
     const params = createParams(r.body, registry, r.mode);
     const now = ['payment_method', 'payment_methods', 'channel'].some((k) => r.body[k] !== undefined);
-    const confirm = now ? merchantConfirm(r.body) : null; // validate everything before creating anything
+    const confirm = now ? merchantConfirm({ ...r.body, routing_data: undefined }) : null; // validate everything before creating anything
     let p = await service.createPayment(r.mode, params);
     if (confirm) p = await confirm(p.id);
     return ok(service.payment(p), 201);
@@ -56,6 +58,14 @@ export function createApp(config: Config, db: Db, registry: Registry) {
   });
   /** With a channel: that one. Without, or with "auto": routing decides. */
   function merchantConfirm(b: Record<string, any>): (id: string) => Promise<Row> {
+    const data: RoutingData | null = optional(b.routing_data, parseRoutingData);
+    const pay = payWith(b);
+    return async (id) => {
+      if (data) await service.addRoutingData(id, data);
+      return pay(id);
+    };
+  }
+  function payWith(b: Record<string, any>): (id: string) => Promise<Row> {
     if (b.channel !== undefined && b.channel !== 'auto') {
       if (b.payment_methods !== undefined) throw invalid('payment_methods is for routing; with a channel, send payment_method', 'payment_methods');
       const c = confirmParams(b);
@@ -70,15 +80,24 @@ export function createApp(config: Config, db: Db, registry: Registry) {
   api('GET', '/v1/payments/:id/attempts', async (r) => ok(await service.attempts((await service.find('payments', r.params[0]!, r.mode)).id)));
   api('GET', '/v1/payments/:id/route', async (r) => ok({ object: 'route', ...(await service.route(await service.find('payments', r.params[0]!, r.mode))) }));
 
-  api('GET', '/v1/routing', async (r) => ok({ object: 'routing', livemode: r.mode === 'live', ...(await service.rules(r.mode)) }));
-  api('PUT', '/v1/routing', async (r) => {
-    const rules = parseRuleset(r.body, registry.enabled(r.mode).map((d) => d.id));
-    await service.saveRules(r.mode, rules);
-    return ok({ object: 'routing', livemode: r.mode === 'live', ...rules });
+  /** Takes exactly what GET returns, so that rules can be read, changed and sent back. */
+  const ruleset = ({ object, livemode, version, ...rules }: Record<string, any>, mode: Mode): Ruleset => parseRuleset(rules, registry.enabled(mode).map((d) => d.id));
+  desk('GET', '/v1/routing', async (r) => {
+    const version = await service.rulesVersion(r.mode); // first: if someone saves in between, the version is too old, never too new
+    return ok({ object: 'routing', livemode: r.mode === 'live', version, ...(await service.rules(r.mode)) });
   });
-  /** What would happen to such a payment? Creates nothing. */
-  api('POST', '/v1/routing/simulate', async (r) => ok({ object: 'route', ...(await service.route(service.draft(r.mode, createParams(r.body, registry, r.mode)))) }));
-  api('GET', '/v1/routing/stats', async (r) => ok(await service.routingStats(r.mode, int(r.query.get('days') ?? 30, 'days', 1, 365))));
+  desk('PUT', '/v1/routing', async (r) => {
+    const rules = ruleset(r.body, r.mode);
+    const version = await service.saveRules(r.mode, rules, optional(r.body.version, (v) => str(v, 'version', 64)) ?? undefined);
+    return ok({ object: 'routing', livemode: r.mode === 'live', version, ...rules });
+  });
+  desk('GET', '/v1/routing/fields', async () => ok(catalog()));
+  /** What would happen to such a payment? Creates nothing. With `routing`: under those rules instead of the saved ones. */
+  desk('POST', '/v1/routing/simulate', async (r) => {
+    const rules = r.body.routing === undefined ? undefined : ruleset(object(r.body.routing, 'routing'), r.mode);
+    return ok({ object: 'route', ...(await service.route(service.draft(r.mode, createParams(r.body, registry, r.mode)), { rules })) });
+  });
+  desk('GET', '/v1/routing/stats', async (r) => ok(await service.routingStats(r.mode, int(r.query.get('days') ?? 30, 'days', 1, 365))));
   api('POST', '/v1/payments/:id/capture', async (r) => {
     const p = await service.find('payments', r.params[0]!, r.mode);
     return ok(service.payment(await service.capture(p, optionalAmount(r.body))));
@@ -106,8 +125,13 @@ export function createApp(config: Config, db: Db, registry: Registry) {
   api('GET', '/v1/events', async (r) => ok(await service.list('events', r.mode, page(r))));
   api('GET', '/v1/events/:id', async (r) => ok(service.view('events', await service.find('events', r.params[0]!, r.mode))));
 
-  api('GET', '/v1/channels', async (r) =>
-    ok({
+  desk('PUT', '/v1/channels/:id', async (r) => {
+    if (!registry.get(r.params[0]!, r.mode)) throw new ApiError(404, 'not_found', `Channel "${r.params[0]}" is not connected in ${r.mode} mode`);
+    return ok({ id: r.params[0], object: 'channel_settings', ...(await service.saveLimits(r.mode, r.params[0]!, r.body)) });
+  });
+  desk('GET', '/v1/channels', async (r) => {
+    const limits = await service.limits(r.mode);
+    return ok({
       object: 'list',
       data: registry.definitions.map((d) => {
         const ch = registry.get(d.id, r.mode);
@@ -120,13 +144,14 @@ export function createApp(config: Config, db: Db, registry: Registry) {
           needs: d.needs ?? [],
           currencies: d.currencies ?? null,
           enabled: Boolean(ch),
+          settings: ch ? (limits[d.id] ?? NO_LIMITS) : null,
           processor: ch ? (ch.processor ?? d.id) : null,
           capabilities: mover ? { capture: !!mover.capture, void: !!mover.void, refund: !!mover.refund, dispute_evidence: !!mover.submitEvidence, dispute_accept: !!mover.acceptDispute } : null,
           webhook_url: ch && !ch.processor ? `${config.baseUrl}/webhooks/${r.mode}/${d.id}` : null,
         };
       }),
-    }),
-  );
+    });
+  });
   api('POST', '/v1/channels/:id/verify', async (r) =>
     ok(
       await verifyChannel(registry, r.params[0]!, r.mode, {
@@ -193,9 +218,10 @@ export function createApp(config: Config, db: Db, registry: Registry) {
     const isCard = (id: string) => Boolean(registry.definition(id)!.cards);
     // An open payment page stays the choice; a new one elsewhere could be paid as well.
     if (p.status === 'requires_action' && isCard(p.channel)) return { best: true, card: p.channel };
-    const { options } = await service.route(p);
+    const { options } = await service.route(p, { method: 'card' });
+    const limits = await service.limits(mode);
     // A route without any card channel must not take the card option away from the customer.
-    const card = options.find((o) => isCard(o.channel))?.channel ?? registry.enabled(mode).find((d) => d.cards && !service.unfit(p, d.id))?.id;
+    const card = options.find((o) => isCard(o.channel))?.channel ?? registry.enabled(mode).find((d) => d.cards && !service.unfit(p, d.id, limits))?.id;
     return { best: true, card };
   }
 
@@ -205,19 +231,20 @@ export function createApp(config: Config, db: Db, registry: Registry) {
     const allowed: string[] | null = p.channels ? JSON.parse(p.channels) : null;
     const info = service.info(p);
     const { best, card } = await cardChoice(p);
+    const limits = await service.limits(mode);
     const channels = registry
       .enabled(mode)
       // With routing, the customer sees one card option instead of a list of processors.
       .filter((d) => !best || !d.cards || d.id === card)
       .sort((a, b) => (best ? Number(b.cards ?? false) - Number(a.cards ?? false) : 0)) // it keeps its place when the processor changes
       .filter((d) => !allowed || allowed.includes(d.id))
-      .filter((d) => !service.unfit(p, d.id))
+      .filter((d) => !service.unfit(p, d.id, limits))
       .map((d) => ({ id: d.id, name: best && d.cards ? 'Card and more' : d.name, page: d.name, flow: d.flow ?? 'token', config: registry.get(d.id, mode)!.clientConfig?.(info) ?? {} }));
     return ok({ merchant: config.merchantName, payment: customerView(p), channels });
   });
   open('POST', '/checkout/:id/session', async (r) => {
     const p = await checkoutPayment(r);
-    const ch = service.channelFor(p, str(r.body.channel, 'channel', 64));
+    const ch = await service.channelFor(p, str(r.body.channel, 'channel', 64));
     if (!ch.clientSession) throw invalid('This channel has no client session', 'channel');
     return ok(await forCustomer(ch.clientSession(service.info(p))));
   });
@@ -227,8 +254,8 @@ export function createApp(config: Config, db: Db, registry: Registry) {
     // If the chosen card processor is down, move on to the next one with a page of its own.
     // Not after a decline: then the customer should hear about it and decide.
     const swap = registry.definition(c.channel)?.cards && (await service.rules(p.livemode ? 'live' : 'test')).checkout === 'best';
-    if (swap) service.channelFor(p, c.channel);
-    const work = swap ? service.confirmBest(p.id, { [c.channel]: c.method }, { first: c.channel, cardsOnly: true, afterDecline: false }) : service.confirm(p.id, c.channel, c.method);
+    if (swap) await service.channelFor(p, c.channel);
+    const work = swap ? service.confirmBest(p.id, { [c.channel]: c.method }, { first: c.channel, method: 'card', cardsOnly: true, afterDecline: false }) : service.confirm(p.id, c.channel, c.method);
     return ok(customerView(await forCustomer(work)));
   });
   open('POST', '/checkout/:id/sync', async (r) => ok(customerView(await forCustomer(service.sync(await checkoutPayment(r))))));
@@ -261,6 +288,47 @@ export function createApp(config: Config, db: Db, registry: Registry) {
     // embed.js runs on other sites, so they must be allowed to load it.
     file(r.params[0]!, { 'cache-control': 'no-cache', ...(r.params[0] === 'embed.js' ? { 'access-control-allow-origin': '*', 'cross-origin-resource-policy': 'cross-origin' } : {}) }));
   open('GET', '/assets/channels/:file', (r) => file(`channels/${r.params[0]}`, { 'cache-control': 'no-cache' }));
+
+  // ------------------------------------------------------------ dashboard
+  // A password of its own, so that staff who manage routing need no API key, which could also move money.
+
+  const HOURS = 12;
+  const sign = (mode: Mode, until: number) => `${mode}.${until}.${createHmac('sha256', config.dashboard[mode]!).update(`dashboard:${mode}:${until}`).digest('base64url')}`;
+  /** The mode a session cookie is good for. A new password ends all sessions. */
+  function session(h: IncomingMessage['headers']): Mode | null {
+    const token = /(?:^|;\s*)hover_session=([^;]+)/.exec(h.cookie ?? '')?.[1] ?? '';
+    const [mode, until] = token.split('.') as [Mode, string];
+    if ((mode !== 'test' && mode !== 'live') || !config.dashboard[mode] || !(Number(until) > Date.now())) return null;
+    return safeEqual(token, sign(mode, Number(until))) ? mode : null;
+  }
+  // Other sites cannot send this header along with the cookie; the browser would ask us first.
+  const ours = (h: IncomingMessage['headers']) => h['x-hover-dashboard'] === '1';
+  const cookie = (value: string, seconds: number) => ({ 'set-cookie': `hover_session=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${seconds}${config.baseUrl.startsWith('https:') ? '; Secure' : ''}` });
+  const who = (mode: Mode) => ({ merchant: config.merchantName, livemode: mode === 'live' });
+
+  open('GET', '/dashboard', async () => {
+    if (!Object.keys(config.dashboard).length) throw new ApiError(404, 'not_found', 'The dashboard is off. Set TEST_DASHBOARD_PASSWORD or LIVE_DASHBOARD_PASSWORD to turn it on');
+    return file('dashboard.html', {
+      'content-security-policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+      'cache-control': 'no-store',
+    });
+  });
+  open('GET', '/dashboard/session', async (r) => {
+    const mode = session(r.headers);
+    return ok(mode ? who(mode) : null);
+  });
+  open('POST', '/dashboard/login', async (r) => {
+    const password = str(r.body.password, 'password', 200);
+    const mode = ours(r.headers) && config.modes.find((m) => config.dashboard[m] && safeEqual(password, config.dashboard[m]));
+    if (!mode) {
+      await new Promise((done) => setTimeout(done, 500)); // slows down guessing
+      throw new ApiError(401, 'unauthorized', 'That password is not right');
+    }
+    const until = Date.now() + HOURS * 3600_000;
+    return { ...ok(who(mode)), headers: cookie(sign(mode, until), HOURS * 3600) };
+  });
+  open('POST', '/dashboard/logout', async () => ({ ...ok({}), headers: cookie('', 0) }));
+
   open('GET', '/.well-known/apple-developer-merchantid-domain-association', async () => {
     if (!config.appleDomainAssociation) throw new ApiError(404, 'not_found', 'Not found');
     return { body: await readFile(config.appleDomainAssociation), type: 'text/plain' };
@@ -272,7 +340,12 @@ export function createApp(config: Config, db: Db, registry: Registry) {
 
   // ------------------------------------------------------------ plumbing
 
-  function authenticate(h: IncomingMessage['headers']): Mode {
+  function authenticate(h: IncomingMessage['headers'], kind: 'api' | 'desk'): Mode {
+    if (kind === 'desk' && !h.authorization && ours(h)) {
+      const mode = session(h);
+      if (mode) return mode;
+      throw new ApiError(401, 'signed_out', 'Your session has ended. Sign in again');
+    }
     const [scheme, value = ''] = (h.authorization ?? '').split(' ', 2);
     const key = scheme?.toLowerCase() === 'basic' ? Buffer.from(value, 'base64').toString().split(':')[0]! : scheme?.toLowerCase() === 'bearer' ? value : '';
     for (const mode of config.modes) if (safeEqual(key, config.keys[mode]!)) return mode;
@@ -314,7 +387,7 @@ export function createApp(config: Config, db: Db, registry: Registry) {
     const matching = routes.filter((x) => x.pattern.test(url.pathname));
     const route = matching.find((x) => x.method === req.method);
     if (!route) throw matching.length ? new ApiError(405, 'method_not_allowed', 'Method not allowed') : new ApiError(404, 'not_found', 'Not found');
-    const mode = route.kind === 'api' ? authenticate(req.headers) : (undefined as unknown as Mode);
+    const mode = route.kind !== 'open' ? authenticate(req.headers, route.kind) : (undefined as unknown as Mode);
     const raw = await readBody(req, route.limit);
     let body: Record<string, any> = {};
     if (raw.length && !url.pathname.startsWith('/webhooks/')) {
@@ -326,7 +399,7 @@ export function createApp(config: Config, db: Db, registry: Registry) {
       if (typeof body !== 'object' || body === null || Array.isArray(body)) throw invalid('The request body must be a JSON object');
     }
     const r: Req = { params: route.pattern.exec(url.pathname)!.slice(1), query: url.searchParams, headers: req.headers, raw, body, mode };
-    return route.kind === 'api' && route.method === 'POST' ? idempotent(route, url.pathname, r) : route.run(r);
+    return route.kind !== 'open' && route.method === 'POST' ? idempotent(route, url.pathname, r) : route.run(r);
   }
 
   const handler = async (req: IncomingMessage, res: ServerResponse) => {
@@ -371,6 +444,10 @@ async function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
 
 function str(v: unknown, param: string, max: number): string {
   if (typeof v !== 'string' || !v.trim() || v.length > max) throw invalid(`${param} must be text of 1 to ${max} characters`, param);
+  return v;
+}
+function object(v: unknown, param: string): Record<string, any> {
+  if (typeof v !== 'object' || v === null || Array.isArray(v)) throw invalid(`${param} must be an object`, param);
   return v;
 }
 const optional = <T>(v: unknown, f: (v: unknown) => T): T | null => (v === undefined || v === null ? null : f(v));
@@ -425,6 +502,7 @@ function createParams(b: Record<string, any>, registry: Registry, mode: Mode): C
       return out;
     }),
     metadata,
+    routing_data: optional(b.routing_data, parseRoutingData),
     return_url: optional(b.return_url, (v) => webUrl(v, 'return_url')),
   };
 }

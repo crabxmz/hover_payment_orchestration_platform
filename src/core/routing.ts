@@ -1,20 +1,25 @@
 import { createHash } from 'node:crypto';
 import { invalid } from '../errors.ts';
+import { FIELDS, fieldValue, type RoutingData } from './fields.ts';
 
 /**
  * Smart routing: which channel should take this payment, and which one next if it fails.
  * Everything here is pure. The service feeds it the rules, the track record and the payment.
  */
-export interface Conditions {
-  currency?: string[];
-  country?: string[];
-  capture_method?: string[];
-  amount?: { gte?: number; lt?: number };
-  metadata?: Record<string, string[]>;
+export interface Range {
+  gte?: number;
+  lt?: number;
 }
+export type Conditions = {
+  amount?: Range;
+  risk_score?: Range;
+  metadata?: Record<string, string[]>;
+} & { [field: string]: string[] | Range | Record<string, string[]> | undefined };
 export type Strategy = 'order' | 'smart';
 export interface Rule {
   name: string;
+  /** False: kept, but skipped. */
+  active?: boolean;
   when: Conditions;
   /** Channels to try, best first. */
   route?: string[];
@@ -38,7 +43,7 @@ export interface Ruleset {
 
 export const DEFAULT_RULES: Ruleset = { rules: [], default: { strategy: 'smart' }, costs: {}, max_attempts: 3, explore: 5, checkout: 'all' };
 
-export interface Facts {
+export interface Facts extends RoutingData {
   id: string;
   amount: number;
   currency: string;
@@ -68,6 +73,8 @@ export interface Plan {
   strategy: Strategy;
   options: Option[];
   skipped: { channel: string; reason: string }[];
+  /** The rules before it that did not match: the first condition that failed, and what the payment has there. */
+  passed: { rule: string; field: string | null; value: string | number | null }[];
   max_attempts: number;
 }
 
@@ -76,13 +83,24 @@ export interface Plan {
 /** A number from 0 to 1 that is always the same for the same payment, so a retry does not re-roll the dice. */
 const dice = (seed: string) => createHash('sha256').update(seed).digest().readUInt32BE(0) / 2 ** 32;
 
-export function matches(w: Conditions, f: Facts): boolean {
-  if (w.currency && !w.currency.includes(f.currency)) return false;
-  if (w.country && !w.country.includes(f.country ?? '')) return false;
-  if (w.capture_method && !w.capture_method.includes(f.capture_method)) return false;
-  if (w.amount?.gte !== undefined && f.amount < w.amount.gte) return false;
-  if (w.amount?.lt !== undefined && f.amount >= w.amount.lt) return false;
-  return Object.entries(w.metadata ?? {}).every(([k, values]) => values.includes(f.metadata[k] ?? ''));
+/** What the payment has in a field. Several values for items, none if it is not known. */
+function values(f: Facts, field: string): (string | number)[] {
+  const v = field.startsWith('item_')
+    ? f.line_items?.map((i) => i[field.slice(5) as 'id'])
+    : field.startsWith('metadata.') ? f.metadata[field.slice(9)] : field === 'initiator' ? (f.initiator ?? 'customer') : (f as any)[field];
+  return [v].flat().filter((x) => x !== undefined && x !== null);
+}
+
+/** The first condition the payment does not meet, or null if it meets all. A field we know nothing about is never met. */
+export function mismatch(w: Conditions, f: Facts): string | null {
+  const { metadata, ...rest } = w;
+  for (const [field, want] of [...Object.entries(rest), ...Object.entries(metadata ?? {}).map(([k, v]) => [`metadata.${k}`, v] as const)]) {
+    if (want === undefined) continue;
+    const has = values(f, field);
+    const met = Array.isArray(want) ? has.some((v) => want.includes(v as string)) : has.some((v) => (v as number) >= ((want as Range).gte ?? -Infinity) && (v as number) < ((want as Range).lt ?? Infinity));
+    if (!met) return field;
+  }
+  return null;
 }
 
 const TRUST = 20; // how many payments it takes before a number outweighs the broader one behind it
@@ -110,7 +128,12 @@ export function plan(
   f: Facts,
   ctx: { channels: string[]; unfit: (channel: string) => string | null; tallies: Tally[]; unhealthy: Set<string>; failed: Set<string> },
 ): Plan {
-  const rule = rules.rules.find((r) => matches(r.when, f));
+  const passed: Plan['passed'] = [];
+  const rule = rules.rules.find((r) => {
+    const field = r.active === false ? null : mismatch(r.when, f);
+    if (r.active !== false && field === null) return true;
+    passed.push({ rule: r.name, field, value: field === null ? null : values(f, field).join(', ') || null });
+  });
   let route = rule ? rule.route : rules.default.route;
   if (rule?.split) {
     const total = rule.split.reduce((n, s) => n + s.weight, 0);
@@ -145,7 +168,7 @@ export function plan(
   // Troubled channels go last instead of out: if all are in trouble, trying one still beats refusing the customer.
   for (const o of options) if (ctx.failed.has(o.channel)) o.demoted = 'failed_before'; else if (ctx.unhealthy.has(o.channel)) o.demoted = 'unhealthy';
   options = [...options.filter((o) => !o.demoted), ...options.filter((o) => o.demoted === 'unhealthy'), ...options.filter((o) => o.demoted === 'failed_before')];
-  return { rule: rule?.name ?? 'default', strategy, options, skipped, max_attempts: rules.max_attempts };
+  return { rule: rule?.name ?? 'default', strategy, options, skipped, passed, max_attempts: rules.max_attempts };
 }
 
 /**
@@ -163,11 +186,11 @@ function object(v: unknown, at: string, keys: string[]): Record<string, any> {
   for (const k of Object.keys(v)) if (!keys.includes(k)) throw invalid(`${at} has an unknown field "${k}". Known: ${keys.join(', ')}`, at);
   return v;
 }
-function list(v: unknown, at: string, ok: RegExp, fix = (s: string) => s): string[] {
+function list(v: unknown, at: string, ok: RegExp): string[] {
   if (!Array.isArray(v) || !v.length || v.length > 250) throw invalid(`${at} must be a non-empty list`, at);
   return v.map((x) => {
     if (typeof x !== 'string' || !ok.test(x)) throw invalid(`${at} has a value that does not fit: ${JSON.stringify(x)}`, at);
-    return fix(x);
+    return x;
   });
 }
 function number(v: unknown, at: string, min: number, max: number, whole = false): number {
@@ -190,33 +213,43 @@ export function parseRuleset(body: unknown, known: string[]): Ruleset {
     if (new Set(r).size !== r.length) throw invalid(`${at} names a channel twice`, at);
     return r;
   };
-  const upper = (s: string) => s.toUpperCase();
   const MAX = Number.MAX_SAFE_INTEGER;
 
   if (b.rules !== undefined && (!Array.isArray(b.rules) || b.rules.length > 200)) throw invalid('rules must be a list of up to 200 rules', 'rules');
   const rules = ((b.rules ?? []) as unknown[]).map((raw, i): Rule => {
     const at = `rules[${i}]`;
-    const r = object(raw, at, ['name', 'when', 'route', 'split', 'strategy']);
+    const r = object(raw, at, ['name', 'active', 'when', 'route', 'split', 'strategy']);
     if (typeof r.name !== 'string' || !r.name.trim() || r.name.length > 100) throw invalid(`${at}.name must be text of 1 to 100 characters`, `${at}.name`);
     if (r.name === 'default') throw invalid('"default" is taken; name the rule differently', `${at}.name`);
     if ((r.route === undefined) === (r.split === undefined)) throw invalid(`${at} needs either route or split`, at);
-    const w = object(r.when ?? {}, `${at}.when`, ['currency', 'country', 'capture_method', 'amount', 'metadata']);
+    const w = object(r.when ?? {}, `${at}.when`, [...FIELDS.map((f) => f.id), 'metadata']);
     const when: Conditions = {};
-    if (w.currency !== undefined) when.currency = list(w.currency, `${at}.when.currency`, /^[A-Za-z]{3}$/, upper);
-    if (w.country !== undefined) when.country = list(w.country, `${at}.when.country`, /^[A-Za-z]{2}$/, upper);
-    if (w.capture_method !== undefined) when.capture_method = list(w.capture_method, `${at}.when.capture_method`, /^(automatic|manual)$/);
-    if (w.amount !== undefined) {
-      const a = object(w.amount, `${at}.when.amount`, ['gte', 'lt']);
-      when.amount = {};
-      for (const k of ['gte', 'lt'] as const) if (a[k] !== undefined) when.amount[k] = number(a[k], `${at}.when.amount.${k}`, 0, MAX, true);
+    for (const f of FIELDS) {
+      const v = w[f.id];
+      const here = `${at}.when.${f.id}`;
+      if (v === undefined) continue;
+      if (f.type !== 'money' && f.type !== 'number') {
+        when[f.id] = list(v, here, /./).map((x) => fieldValue(f, x, here));
+        continue;
+      }
+      const raw = object(v, here, ['gte', 'lt']);
+      const range: Range = {};
+      for (const k of ['gte', 'lt'] as const) if (raw[k] !== undefined) range[k] = number(raw[k], `${here}.${k}`, 0, f.type === 'money' ? MAX : 101, f.type === 'money');
+      if (range.gte === undefined && range.lt === undefined) throw invalid(`${here} needs gte, lt or both`, here);
+      if (range.gte !== undefined && range.lt !== undefined && range.gte >= range.lt) throw invalid(`${here}: gte must be below lt, or nothing ever matches`, here);
+      when[f.id] = range;
+    }
+    if (when.amount) {
       // 5000 is $50 but ¥5,000. Comparing across currencies is almost always a mistake.
-      if (when.currency?.length !== 1) throw invalid(`${at}.when.amount needs exactly one currency next to it, because amounts mean something different in each`, `${at}.when.amount`);
+      if ((when.currency as string[] | undefined)?.length !== 1) throw invalid(`${at}.when.amount needs exactly one currency next to it, because amounts mean something different in each`, `${at}.when.amount`);
     }
     if (w.metadata !== undefined) {
       if (typeof w.metadata !== 'object' || w.metadata === null || Array.isArray(w.metadata)) throw invalid(`${at}.when.metadata must be an object`, `${at}.when.metadata`);
       when.metadata = Object.fromEntries(Object.entries(w.metadata).map(([k, v]) => [k, list(v, `${at}.when.metadata.${k}`, /^[^]*$/)]));
     }
     const rule: Rule = { name: r.name, when, strategy: choice(r.strategy ?? 'order', `${at}.strategy`, ['order', 'smart']) };
+    if (r.active !== undefined && typeof r.active !== 'boolean') throw invalid(`${at}.active must be true or false`, `${at}.active`);
+    if (r.active === false) rule.active = false;
     if (r.route !== undefined) rule.route = route(r.route, `${at}.route`);
     else {
       if (!Array.isArray(r.split) || r.split.length < 2) throw invalid(`${at}.split must list at least two routes`, `${at}.split`);

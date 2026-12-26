@@ -42,6 +42,7 @@ const SCHEMA = [
     country TEXT,
     customer TEXT,
     metadata TEXT NOT NULL,
+    routing_data TEXT,
     return_url TEXT,
     client_secret TEXT NOT NULL,
     next_action TEXT,
@@ -129,6 +130,9 @@ const SCHEMA = [
 export async function openDb(url: string): Promise<Db> {
   const db = /^postgres(ql)?:/.test(url) ? await postgres(url) : sqlite(url.replace(/^sqlite:/, ''));
   for (const sql of SCHEMA) await db.run(sql);
+  // Databases from before routing_data. Only Postgres knows ADD COLUMN IF NOT EXISTS, and only there can two servers start at once.
+  const has = await db.all('SELECT routing_data FROM payments LIMIT 1').then(() => true, () => false);
+  if (!has) await db.run(`ALTER TABLE payments ADD COLUMN ${db.kind === 'postgres' ? 'IF NOT EXISTS ' : ''}routing_data TEXT`);
   return db;
 }
 
