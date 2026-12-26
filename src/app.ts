@@ -1,4 +1,4 @@
-import { createHash, createHmac } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { extname } from 'node:path';
@@ -9,6 +9,7 @@ import type { Config } from './config.ts';
 import { catalog, NO_LIMITS, parseRoutingData, type RoutingData } from './core/fields.ts';
 import { Service, type CreateParams } from './core/service.ts';
 import { parseRuleset, type Ruleset } from './core/routing.ts';
+import { actorOf, allows, Staff, type Actor, type Role } from './core/staff.ts';
 import type { Db, Row } from './db.ts';
 import { ApiError, ChannelError, invalid, toApiError } from './errors.ts';
 import { verifyChannel } from './verify.ts';
@@ -20,10 +21,12 @@ interface Req {
   raw: Buffer;
   body: Record<string, any>;
   mode: Mode; // set on /v1 routes
+  /** The person at the dashboard. Null for the API key. */
+  staff: Row | null;
 }
 type Result = { status?: number; body: unknown; type?: string; headers?: Record<string, string> };
 type Handler = (r: Req) => Promise<Result>;
-type Route = { method: string; pattern: RegExp; kind: 'api' | 'desk' | 'open'; limit: number; run: Handler };
+type Route = { method: string; pattern: RegExp; kind: 'api' | 'open' | Role; limit: number; run: Handler };
 
 const PUBLIC = new URL('../public/', import.meta.url);
 const TYPES: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.woff2': 'font/woff2' };
@@ -35,7 +38,12 @@ export function createApp(config: Config, db: Db, registry: Registry) {
   const add = (kind: Route['kind']) => (method: string, path: string, run: Handler, limit = 256 * KB) =>
     routes.push({ method, kind, limit, run, pattern: new RegExp(`^${path.replace(/:\w+/g, '([\\w.-]+)')}$`) });
   const api = add('api');
-  const desk = add('desk'); // the merchant API, but the dashboard may call it too
+  // Also open to people at the dashboard who have at least this role.
+  const view = add('viewer');
+  const edit = add('editor');
+  const admin = add('admin');
+  const staff = new Staff(db);
+  const by = (r: Req): Actor => (r.staff ? actorOf(r.staff) : { type: 'api_key' });
   const open = add('open');
   const ok = (body: unknown, status = 200): Result => ({ status, body });
   const page = (r: Req) => ({ limit: int(r.query.get('limit') ?? 20, 'limit', 1, 100), after: r.query.get('starting_after') ?? undefined, before: r.query.get('ending_before') ?? undefined, payment: r.query.get('payment') ?? undefined });
@@ -82,22 +90,22 @@ export function createApp(config: Config, db: Db, registry: Registry) {
 
   /** Takes exactly what GET returns, so that rules can be read, changed and sent back. */
   const ruleset = ({ object, livemode, version, ...rules }: Record<string, any>, mode: Mode): Ruleset => parseRuleset(rules, registry.enabled(mode).map((d) => d.id));
-  desk('GET', '/v1/routing', async (r) => {
+  view('GET', '/v1/routing', async (r) => {
     const version = await service.rulesVersion(r.mode); // first: if someone saves in between, the version is too old, never too new
     return ok({ object: 'routing', livemode: r.mode === 'live', version, ...(await service.rules(r.mode)) });
   });
-  desk('PUT', '/v1/routing', async (r) => {
+  edit('PUT', '/v1/routing', async (r) => {
     const rules = ruleset(r.body, r.mode);
-    const version = await service.saveRules(r.mode, rules, optional(r.body.version, (v) => str(v, 'version', 64)) ?? undefined);
+    const version = await service.saveRules(r.mode, rules, by(r), optional(r.body.version, (v) => str(v, 'version', 64)) ?? undefined);
     return ok({ object: 'routing', livemode: r.mode === 'live', version, ...rules });
   });
-  desk('GET', '/v1/routing/fields', async () => ok(catalog()));
+  view('GET', '/v1/routing/fields', async () => ok(catalog()));
   /** What would happen to such a payment? Creates nothing. With `routing`: under those rules instead of the saved ones. */
-  desk('POST', '/v1/routing/simulate', async (r) => {
+  view('POST', '/v1/routing/simulate', async (r) => {
     const rules = r.body.routing === undefined ? undefined : ruleset(object(r.body.routing, 'routing'), r.mode);
     return ok({ object: 'route', ...(await service.route(service.draft(r.mode, createParams(r.body, registry, r.mode)), { rules })) });
   });
-  desk('GET', '/v1/routing/stats', async (r) => ok(await service.routingStats(r.mode, int(r.query.get('days') ?? 30, 'days', 1, 365))));
+  view('GET', '/v1/routing/stats', async (r) => ok(await service.routingStats(r.mode, int(r.query.get('days') ?? 30, 'days', 1, 365))));
   api('POST', '/v1/payments/:id/capture', async (r) => {
     const p = await service.find('payments', r.params[0]!, r.mode);
     return ok(service.payment(await service.capture(p, optionalAmount(r.body))));
@@ -125,11 +133,11 @@ export function createApp(config: Config, db: Db, registry: Registry) {
   api('GET', '/v1/events', async (r) => ok(await service.list('events', r.mode, page(r))));
   api('GET', '/v1/events/:id', async (r) => ok(service.view('events', await service.find('events', r.params[0]!, r.mode))));
 
-  desk('PUT', '/v1/channels/:id', async (r) => {
+  edit('PUT', '/v1/channels/:id', async (r) => {
     if (!registry.get(r.params[0]!, r.mode)) throw new ApiError(404, 'not_found', `Channel "${r.params[0]}" is not connected in ${r.mode} mode`);
-    return ok({ id: r.params[0], object: 'channel_settings', ...(await service.saveLimits(r.mode, r.params[0]!, r.body)) });
+    return ok({ id: r.params[0], object: 'channel_settings', ...(await service.saveLimits(r.mode, r.params[0]!, r.body, by(r))) });
   });
-  desk('GET', '/v1/channels', async (r) => {
+  view('GET', '/v1/channels', async (r) => {
     const limits = await service.limits(r.mode);
     return ok({
       object: 'list',
@@ -290,44 +298,52 @@ export function createApp(config: Config, db: Db, registry: Registry) {
   open('GET', '/assets/channels/:file', (r) => file(`channels/${r.params[0]}`, { 'cache-control': 'no-cache' }));
 
   // ------------------------------------------------------------ dashboard
-  // A password of its own, so that staff who manage routing need no API key, which could also move money.
+  // Everyone signs in as themselves. Nobody who works here needs the API key, which could also move money.
 
-  const HOURS = 12;
-  const sign = (mode: Mode, until: number) => `${mode}.${until}.${createHmac('sha256', config.dashboard[mode]!).update(`dashboard:${mode}:${until}`).digest('base64url')}`;
-  /** The mode a session cookie is good for. A new password ends all sessions. */
-  function session(h: IncomingMessage['headers']): Mode | null {
-    const token = /(?:^|;\s*)hover_session=([^;]+)/.exec(h.cookie ?? '')?.[1] ?? '';
-    const [mode, until] = token.split('.') as [Mode, string];
-    if ((mode !== 'test' && mode !== 'live') || !config.dashboard[mode] || !(Number(until) > Date.now())) return null;
-    return safeEqual(token, sign(mode, Number(until))) ? mode : null;
-  }
-  // Other sites cannot send this header along with the cookie; the browser would ask us first.
-  const ours = (h: IncomingMessage['headers']) => h['x-hover-dashboard'] === '1';
+  const token = (h: IncomingMessage['headers']) => /(?:^|;\s*)hover_session=([^;]+)/.exec(h.cookie ?? '')?.[1] ?? '';
+  // The dashboard names the mode it shows. Other sites cannot send this header along with the cookie; the browser would ask us first.
+  const shown = (h: IncomingMessage['headers']): Mode | null => (h['x-hover-dashboard'] === 'live' ? 'live' : h['x-hover-dashboard'] === 'test' ? 'test' : null);
+  const fromDashboard = (r: Req) => {
+    if (!shown(r.headers)) throw new ApiError(403, 'forbidden', 'This call is for the dashboard only');
+  };
   const cookie = (value: string, seconds: number) => ({ 'set-cookie': `hover_session=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${seconds}${config.baseUrl.startsWith('https:') ? '; Secure' : ''}` });
-  const who = (mode: Mode) => ({ merchant: config.merchantName, livemode: mode === 'live' });
+  const modesOf = (s: Row) => config.modes.filter((m) => m === 'test' || s.live);
+  const who = (s: Row) => ({ merchant: config.merchantName, staff: staff.view(s), modes: modesOf(s) });
+  const signedIn = (s: { staff: Row; token: string; seconds: number }): Result => {
+    if (!modesOf(s.staff).length) throw new ApiError(403, 'forbidden', 'This server runs in live mode only, and you do not have live access. Ask an admin');
+    return { ...ok(who(s.staff)), headers: cookie(s.token, s.seconds) };
+  };
 
-  open('GET', '/dashboard', async () => {
-    if (!Object.keys(config.dashboard).length) throw new ApiError(404, 'not_found', 'The dashboard is off. Set TEST_DASHBOARD_PASSWORD or LIVE_DASHBOARD_PASSWORD to turn it on');
-    return file('dashboard.html', {
+  open('GET', '/dashboard', () =>
+    file('dashboard.html', {
       'content-security-policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
       'cache-control': 'no-store',
-    });
-  });
+    }),
+  );
   open('GET', '/dashboard/session', async (r) => {
-    const mode = session(r.headers);
-    return ok(mode ? who(mode) : null);
+    const s = await staff.bySession(token(r.headers));
+    return ok(s && modesOf(s).length ? who(s) : null);
   });
-  open('POST', '/dashboard/login', async (r) => {
-    const password = str(r.body.password, 'password', 200);
-    const mode = ours(r.headers) && config.modes.find((m) => config.dashboard[m] && safeEqual(password, config.dashboard[m]));
-    if (!mode) {
-      await new Promise((done) => setTimeout(done, 500)); // slows down guessing
-      throw new ApiError(401, 'unauthorized', 'That password is not right');
-    }
-    const until = Date.now() + HOURS * 3600_000;
-    return { ...ok(who(mode)), headers: cookie(sign(mode, until), HOURS * 3600) };
+  open('POST', '/dashboard/login', async (r) => (fromDashboard(r), signedIn(await staff.signIn(r.body.email, r.body.password))));
+  open('POST', '/dashboard/logout', async (r) => {
+    fromDashboard(r);
+    await staff.signOut(token(r.headers));
+    return { ...ok({}), headers: cookie('', 0) };
   });
-  open('POST', '/dashboard/logout', async () => ({ ...ok({}), headers: cookie('', 0) }));
+  open('POST', '/dashboard/invite', async (r) => {
+    fromDashboard(r);
+    if (r.body.password !== undefined) return signedIn(await staff.acceptInvite(r.body.token, r.body.password));
+    const { name, email } = await staff.byInvite(r.body.token);
+    return ok({ name, email });
+  });
+  view('POST', '/dashboard/password', async (r) => signedIn(await staff.changePassword(r.staff!, r.mode, r.body.current, r.body.password)));
+  view('GET', '/dashboard/activity', async (r) => ok(await service.activity(r.mode, r.query.get('before') ?? undefined)));
+
+  const link = ({ token, ...rest }: { token: string }) => ({ ...rest, link: `${config.baseUrl}/dashboard#invite=${token}` });
+  admin('GET', '/dashboard/staff', async () => ok(await staff.list()));
+  admin('POST', '/dashboard/staff', async (r) => ok(link(await staff.invite(r.staff!, r.mode, r.body)), 201));
+  admin('PUT', '/dashboard/staff/:id', async (r) => ok(await staff.update(r.staff!, r.mode, r.params[0]!, r.body)));
+  admin('POST', '/dashboard/staff/:id/link', async (r) => ok(link(await staff.newLink(r.staff!, r.mode, r.params[0]!))));
 
   open('GET', '/.well-known/apple-developer-merchantid-domain-association', async () => {
     if (!config.appleDomainAssociation) throw new ApiError(404, 'not_found', 'Not found');
@@ -340,15 +356,20 @@ export function createApp(config: Config, db: Db, registry: Registry) {
 
   // ------------------------------------------------------------ plumbing
 
-  function authenticate(h: IncomingMessage['headers'], kind: 'api' | 'desk'): Mode {
-    if (kind === 'desk' && !h.authorization && ours(h)) {
-      const mode = session(h);
-      if (mode) return mode;
-      throw new ApiError(401, 'signed_out', 'Your session has ended. Sign in again');
+  /** The API key, or on routes with a role, someone signed in at the dashboard. /dashboard/ routes are for people only. */
+  async function authenticate(h: IncomingMessage['headers'], kind: 'api' | Role, path: string): Promise<{ mode: Mode; staff: Row | null }> {
+    const mode = shown(h);
+    if (kind !== 'api' && !h.authorization && mode) {
+      const s = await staff.bySession(token(h));
+      if (!s) throw new ApiError(401, 'signed_out', 'Your session has ended. Sign in again');
+      if (!modesOf(s).includes(mode)) throw new ApiError(403, 'forbidden', `You do not have access to ${mode} mode`);
+      if (!allows(s, kind)) throw new ApiError(403, 'forbidden', kind === 'admin' ? 'Only admins can manage staff' : 'Your account can look but not change anything. Ask an admin for the editor role');
+      return { mode, staff: s };
     }
+    if (path.startsWith('/dashboard/')) throw new ApiError(401, 'signed_out', 'Sign in at the dashboard');
     const [scheme, value = ''] = (h.authorization ?? '').split(' ', 2);
     const key = scheme?.toLowerCase() === 'basic' ? Buffer.from(value, 'base64').toString().split(':')[0]! : scheme?.toLowerCase() === 'bearer' ? value : '';
-    for (const mode of config.modes) if (safeEqual(key, config.keys[mode]!)) return mode;
+    for (const mode of config.modes) if (safeEqual(key, config.keys[mode]!)) return { mode, staff: null };
     throw new ApiError(401, 'unauthorized', 'Send your API key as "Authorization: Bearer <key>"');
   }
 
@@ -387,7 +408,7 @@ export function createApp(config: Config, db: Db, registry: Registry) {
     const matching = routes.filter((x) => x.pattern.test(url.pathname));
     const route = matching.find((x) => x.method === req.method);
     if (!route) throw matching.length ? new ApiError(405, 'method_not_allowed', 'Method not allowed') : new ApiError(404, 'not_found', 'Not found');
-    const mode = route.kind !== 'open' ? authenticate(req.headers, route.kind) : (undefined as unknown as Mode);
+    const auth = route.kind !== 'open' ? await authenticate(req.headers, route.kind, url.pathname) : { mode: undefined as unknown as Mode, staff: null };
     const raw = await readBody(req, route.limit);
     let body: Record<string, any> = {};
     if (raw.length && !url.pathname.startsWith('/webhooks/')) {
@@ -398,8 +419,8 @@ export function createApp(config: Config, db: Db, registry: Registry) {
       }
       if (typeof body !== 'object' || body === null || Array.isArray(body)) throw invalid('The request body must be a JSON object');
     }
-    const r: Req = { params: route.pattern.exec(url.pathname)!.slice(1), query: url.searchParams, headers: req.headers, raw, body, mode };
-    return route.kind !== 'open' && route.method === 'POST' ? idempotent(route, url.pathname, r) : route.run(r);
+    const r: Req = { params: route.pattern.exec(url.pathname)!.slice(1), query: url.searchParams, headers: req.headers, raw, body, ...auth };
+    return route.kind !== 'open' && !auth.staff && route.method === 'POST' ? idempotent(route, url.pathname, r) : route.run(r);
   }
 
   const handler = async (req: IncomingMessage, res: ServerResponse) => {

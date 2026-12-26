@@ -91,6 +91,7 @@ const SCHEMA = [
     livemode BIGINT NOT NULL,
     type TEXT NOT NULL,
     data TEXT NOT NULL,
+    actor TEXT,
     created BIGINT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS events_created ON events (livemode, created, id)`,
@@ -118,6 +119,31 @@ const SCHEMA = [
     value TEXT NOT NULL,
     updated BIGINT NOT NULL
   )`,
+  // People who may use the dashboard. `password`, `invite` and session ids are stored as hashes.
+  `CREATE TABLE IF NOT EXISTS staff (
+    id TEXT PRIMARY KEY,
+    email TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    role TEXT NOT NULL,
+    live BIGINT NOT NULL,
+    active BIGINT NOT NULL,
+    password TEXT,
+    invite TEXT UNIQUE,
+    invite_until BIGINT,
+    last_sign_in BIGINT,
+    created BIGINT NOT NULL,
+    updated BIGINT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    staff_id TEXT NOT NULL REFERENCES staff (id),
+    until BIGINT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS sign_in_tries (
+    id TEXT PRIMARY KEY,
+    tries BIGINT NOT NULL,
+    since BIGINT NOT NULL
+  )`,
   `CREATE TABLE IF NOT EXISTS idempotency_keys (
     id TEXT PRIMARY KEY,
     hash TEXT NOT NULL,
@@ -130,9 +156,11 @@ const SCHEMA = [
 export async function openDb(url: string): Promise<Db> {
   const db = /^postgres(ql)?:/.test(url) ? await postgres(url) : sqlite(url.replace(/^sqlite:/, ''));
   for (const sql of SCHEMA) await db.run(sql);
-  // Databases from before routing_data. Only Postgres knows ADD COLUMN IF NOT EXISTS, and only there can two servers start at once.
-  const has = await db.all('SELECT routing_data FROM payments LIMIT 1').then(() => true, () => false);
-  if (!has) await db.run(`ALTER TABLE payments ADD COLUMN ${db.kind === 'postgres' ? 'IF NOT EXISTS ' : ''}routing_data TEXT`);
+  // Columns that came later. Only Postgres knows ADD COLUMN IF NOT EXISTS, and only there can two servers start at once.
+  for (const [table, column] of [['payments', 'routing_data'], ['events', 'actor']]) {
+    const has = await db.all(`SELECT ${column} FROM ${table} LIMIT 1`).then(() => true, () => false);
+    if (!has) await db.run(`ALTER TABLE ${table} ADD COLUMN ${db.kind === 'postgres' ? 'IF NOT EXISTS ' : ''}${column} TEXT`);
+  }
   return db;
 }
 

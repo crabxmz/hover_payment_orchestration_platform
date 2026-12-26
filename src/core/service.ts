@@ -2,7 +2,8 @@ import { createHash, randomBytes } from 'node:crypto';
 import type { Registry } from '../channels/index.ts';
 import type { Channel, ChannelEvent, ChannelPayment, ChannelRefund, DisputeStatus, Evidence, Mode, PaymentInfo, PaymentMethod, RefundInput } from '../channels/types.ts';
 import type { Db, Row, Stmt } from '../db.ts';
-import { DEFAULT_RULES, isHardDecline, plan, type Facts, type Plan, type Ruleset, type Tally } from './routing.ts';
+import type { Actor } from './staff.ts';
+import { DEFAULT_RULES, describeChanges, isHardDecline, plan, type Facts, type Plan, type Ruleset, type Tally } from './routing.ts';
 import { NO_LIMITS, parseChannelSettings, type ChannelSettings, type RoutingData } from './fields.ts';
 import { ApiError, ChannelError, invalid, toApiError } from '../errors.ts';
 
@@ -102,7 +103,7 @@ export class Service {
     if (table === 'payments') return this.payment(r);
     if (table === 'refunds') return refundView(r);
     if (table === 'disputes') return disputeView(r);
-    return { id: r.id, object: 'event', type: r.type, livemode: Boolean(r.livemode), created: r.created, data: parse(r.data) };
+    return { id: r.id, object: 'event', type: r.type, livemode: Boolean(r.livemode), created: r.created, actor: parse(r.actor), data: parse(r.data) };
   }
 
   payment(p: Row, secret = true) {
@@ -192,8 +193,8 @@ export class Service {
     return rest;
   }
 
-  #event(type: string, livemode: number, object: unknown): Stmt {
-    return { sql: 'INSERT INTO events (id, livemode, type, data, created) VALUES (?, ?, ?, ?, ?)', params: [id('evt'), livemode, type, JSON.stringify(object), now()] };
+  #event(type: string, livemode: number, object: unknown, by: Actor | null = null): Stmt {
+    return { sql: 'INSERT INTO events (id, livemode, type, data, actor, created) VALUES (?, ?, ?, ?, ?, ?)', params: [id('evt'), livemode, type, JSON.stringify(object), json(by), now()] };
   }
 
   /**
@@ -309,7 +310,7 @@ export class Service {
     return (await this.db.all('SELECT value FROM settings WHERE id = ?', [key]))[0]?.value ?? null;
   }
   /** Change a setting, unless someone else changes it at the same moment; then look again. */
-  async #change<T>(key: string, event: string, live: boolean, fn: (old: string | null) => { value: T; event: unknown }): Promise<T> {
+  async #change<T>(key: string, event: string, live: boolean, by: Actor, fn: (old: string | null) => { value: T; event: unknown }): Promise<T> {
     for (let i = 0; i < 10; i++) {
       const old = await this.#setting(key);
       const next = fn(old);
@@ -317,7 +318,7 @@ export class Service {
       const write = old === null
         ? { sql: 'INSERT INTO settings (id, value, updated) VALUES (?, ?, ?) ON CONFLICT DO NOTHING', params: [key, value, now()], expect: 1 }
         : { sql: 'UPDATE settings SET value = ?, updated = ? WHERE id = ? AND value = ?', params: [value, now(), key, old], expect: 1 };
-      if ((await this.db.batch([write, this.#event(event, Number(live), next.event)])) === -1) return next.value;
+      if ((await this.db.batch([write, this.#event(event, Number(live), next.event, by)])) === -1) return next.value;
     }
     throw new ApiError(409, 'conflict', 'These settings are being changed by someone else; try again');
   }
@@ -329,21 +330,30 @@ export class Service {
     return versionOf(await this.#setting(`routing:${mode}`));
   }
   /** With `version`: only if the rules are still the ones the caller read. */
-  async saveRules(mode: Mode, rules: Ruleset, version?: string): Promise<string> {
-    const saved = await this.#change(`routing:${mode}`, 'routing.updated', mode === 'live', (old) => {
+  async saveRules(mode: Mode, rules: Ruleset, by: Actor, version?: string): Promise<string> {
+    const saved = await this.#change(`routing:${mode}`, 'routing.updated', mode === 'live', by, (old) => {
       if (version !== undefined && version !== versionOf(old)) throw new ApiError(409, 'conflict', 'Someone else changed the routing meanwhile. Load it again, then make your changes');
-      return { value: rules, event: rules };
+      return { value: rules, event: { ...rules, changes: describeChanges(parse(old) ?? DEFAULT_RULES, rules) } };
     });
     return versionOf(JSON.stringify(saved));
+  }
+
+  /** Changes that people made, newest first. Accounts are shared by both modes, so their changes show in both. */
+  async activity(mode: Mode, before?: string) {
+    const rows = await this.db.all(
+      `SELECT * FROM events WHERE (type LIKE 'staff.%' OR (livemode = ? AND type IN ('routing.updated', 'channel.updated'))) ${before ? 'AND id < ?' : ''} ORDER BY id DESC LIMIT 51`,
+      [mode === 'live', ...(before ? [before] : [])],
+    );
+    return { object: 'list', data: rows.slice(0, 50).map((r) => this.view('events', r)), has_more: rows.length > 50 };
   }
 
   /** The merchant's own limits per channel. */
   async limits(mode: Mode): Promise<Limits> {
     return parse(await this.#setting(`channels:${mode}`)) ?? {};
   }
-  async saveLimits(mode: Mode, channelId: string, change: Record<string, unknown>): Promise<ChannelSettings> {
+  async saveLimits(mode: Mode, channelId: string, change: Record<string, unknown>, by: Actor): Promise<ChannelSettings> {
     const takes = this.registry.definition(channelId)?.currencies;
-    const all = await this.#change(`channels:${mode}`, 'channel.updated', mode === 'live', (old) => {
+    const all = await this.#change(`channels:${mode}`, 'channel.updated', mode === 'live', by, (old) => {
       const limits: Limits = parse(old) ?? {};
       const next = parseChannelSettings(change, limits[channelId] ?? NO_LIMITS, takes);
       return { value: { ...limits, [channelId]: next }, event: { id: channelId, ...next } };

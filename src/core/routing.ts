@@ -78,6 +78,36 @@ export interface Plan {
   max_attempts: number;
 }
 
+/** What changed between two rulesets, in words, for the change log. */
+export function describeChanges(a: Ruleset, b: Ruleset): string[] {
+  const same = (x: unknown, y: unknown) => stable(x) === stable(y);
+  const out: string[] = [];
+  const old = new Map(a.rules.map((r) => [r.name, r]));
+  for (const r of b.rules) {
+    const was = old.get(r.name);
+    if (!was) {
+      out.push(`Rule "${r.name}" added`);
+      continue;
+    }
+    const { active: on = true, ...now } = r;
+    const { active: wasOn = true, ...before } = was;
+    if (!same(now, before)) out.push(`Rule "${r.name}" changed`);
+    if (on !== wasOn) out.push(`Rule "${r.name}" switched ${on ? 'on' : 'off'}`);
+  }
+  for (const r of a.rules) if (!b.rules.some((x) => x.name === r.name)) out.push(`Rule "${r.name}" deleted`);
+  const order = (from: Ruleset, other: Ruleset) => from.rules.map((r) => r.name).filter((n) => other.rules.some((r) => r.name === n));
+  if (!same(order(a, b), order(b, a))) out.push('Order of rules changed');
+  if (!same(a.default, b.default)) out.push('Route for all other payments changed');
+  if (!same(a.costs, b.costs)) out.push('Channel fees changed');
+  if (a.max_attempts !== b.max_attempts) out.push(`Channels to try per payment: ${a.max_attempts} to ${b.max_attempts}`);
+  if (a.explore !== b.explore) out.push(`Payments used to compare channels: ${a.explore}% to ${b.explore}%`);
+  if (a.checkout !== b.checkout) out.push(b.checkout === 'best' ? 'Checkout now shows one card option' : 'Checkout now shows every channel');
+  return out;
+}
+/** JSON that does not depend on the order of an object's fields. */
+const stable = (v: unknown): string =>
+  JSON.stringify(v, (_, x) => (x && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => (a < b ? -1 : 1))) : x));
+
 // ------------------------------------------------------------------ deciding
 
 /** A number from 0 to 1 that is always the same for the same payment, so a retry does not re-roll the dice. */

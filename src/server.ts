@@ -15,6 +15,7 @@ try {
   });
   server.listen(config.port, () => {
     console.log(`Listening on ${config.baseUrl} (${db.kind})`);
+    if (process.env.TEST_DASHBOARD_PASSWORD || process.env.LIVE_DASHBOARD_PASSWORD) console.warn('  The shared dashboard password is no longer used. Give each person an account: npm run staff');
     for (const m of config.modes) console.log(`  ${m}: ${registry.enabled(m).map((d) => d.id).join(', ') || 'no channels configured'}`);
   });
   // Let running payments finish before exiting.

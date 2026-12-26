@@ -16,7 +16,7 @@ ul, ol { list-style: none; padding: 0; }
 
 button, input, select { font: inherit; color: inherit; }
 button { cursor: pointer; }
-button:disabled { opacity: .4; cursor: default; }
+button:disabled, input:disabled, select:disabled { opacity: .5; cursor: default !important; }
 .btn { min-height: 42px; padding: 0 18px; border: 2px solid var(--ink); border-radius: 4px; background: var(--ink); color: #fff; font-weight: 700; }
 .btn:hover:enabled { background: #3b2060; }
 .btn.plain { background: #fff; color: var(--ink); }
@@ -44,7 +44,8 @@ label > span:first-child, .label { display: block; font-weight: 500; font-size: 
 .top nav button { min-height: 44px; padding: 0 12px; border: 0; background: none; font-weight: 500; border-bottom: 3px solid transparent; }
 .top nav button[aria-current] { font-weight: 700; border-color: var(--ink); }
 .mode { background: #fff; padding: 3px 10px; border-radius: 4px; font-weight: 500; }
-.mode.live { background: var(--ink); color: #fff; }
+.mode.live { background: var(--ink) !important; color: #fff; }
+select.mode { width: auto; min-height: 36px; border: 0; }
 .head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: end; gap: 16px; padding: 40px 0 28px; }
 .head p { color: var(--soft); max-width: 62ch; margin-top: 8px; }
 
@@ -84,6 +85,7 @@ summary { cursor: pointer; font-weight: 700; padding: 8px 0; }
 .result li { display: flex; justify-content: space-between; gap: 12px; padding: 8px 0; border-top: 1px solid var(--line); }
 .result li > :last-child { text-align: right; }
 
+fieldset { border: 0; padding: 0; }
 .settings { margin-top: 28px; padding-top: 32px; border-top: 1px solid var(--line); display: grid; gap: 28px; }
 .settings .grid { grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 20px; }
 .settings .grid small { display: block; color: var(--soft); font-size: 14px; margin-top: 6px; }
@@ -146,3 +148,10 @@ dialog footer .text { margin-right: auto; color: var(--stop); }
   dialog form { padding: 18px; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+.role { display: flex; gap: 10px; padding: 9px 0; align-items: start; }
+.role input { margin-top: 3px; flex: none; }
+.role span:first-of-type { display: inline; margin: 0; font-size: 16px; }
+.actions { white-space: nowrap; text-align: right; }
+.actions .text { margin-left: 12px; }
+.more { padding: 24px 0; }
+input[readonly] { background: var(--pale) !important; }

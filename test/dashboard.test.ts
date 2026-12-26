@@ -1,12 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { loadConfig } from '../src/config.ts';
 import { FIELDS } from '../src/core/fields.ts';
 import { parseRuleset, plan, type Facts } from '../src/core/routing.ts';
 import { openDb } from '../src/db.ts';
-import { KEY, start } from './helpers.ts';
+import { start } from './helpers.ts';
 
-const PASSWORD = 'dashboard-password-1';
 const known = ['a', 'b'];
 const facts: Facts = { id: 'pay_1', amount: 5000, currency: 'USD', country: 'US', capture_method: 'automatic', metadata: {} };
 const decide = (when: object, f: Partial<Facts>) =>
@@ -54,7 +52,7 @@ test('a rule that is off is kept but skipped', () => {
   assert.equal(plan(r, facts, { channels: known, unfit: () => null, tallies: [], unhealthy: new Set(), failed: new Set() }).rule, 'default');
 });
 
-const keys = { MOLLIE_TEST_API_KEY: 'test_a', TEST_DASHBOARD_PASSWORD: PASSWORD };
+const keys = { MOLLIE_TEST_API_KEY: 'test_a' };
 const wipe = (s: Awaited<ReturnType<typeof start>>) => s.db.run('DELETE FROM settings');
 
 test('routing_data: stored, added at confirm, strict, and hidden from the customer', async () => {
@@ -147,54 +145,11 @@ test('rules can be read, changed and sent back; a stale copy is refused; drafts 
   }
 });
 
-test('dashboard: its password opens routing and channels, and nothing that moves money', async () => {
-  const s = await start(keys);
-  const call = (method: string, path: string, headers: Record<string, string> = {}, body?: unknown) => fetch(s.url + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
-  const ours = { 'x-hover-dashboard': '1' };
-  try {
-    await wipe(s);
-    const page = await call('GET', '/dashboard');
-    assert.match(page.headers.get('content-security-policy')!, /frame-ancestors 'none'/);
-    for (const f of ['dashboard.js', 'dashboard.css', 'schibsted-grotesk.woff2']) assert.equal((await call('GET', `/assets/${f}`)).status, 200);
-
-    assert.equal((await call('POST', '/dashboard/login', ours, { password: 'wrong-password-000' })).status, 401);
-    assert.equal((await call('POST', '/dashboard/login', ours, { password: KEY })).status, 401);
-    assert.equal((await call('POST', '/dashboard/login', {}, { password: PASSWORD })).status, 401);
-    const login = await call('POST', '/dashboard/login', ours, { password: PASSWORD });
-    assert.equal(login.status, 200);
-    const set = login.headers.get('set-cookie')!;
-    assert.match(set, /HttpOnly; SameSite=Strict/);
-    assert.ok(!set.includes(PASSWORD) && !set.includes(KEY));
-    const cookie = set.split(';')[0]!;
-    const signedIn = { ...ours, cookie };
-
-    for (const path of ['/v1/routing', '/v1/routing/fields', '/v1/routing/stats', '/v1/channels']) assert.equal((await call('GET', path, signedIn)).status, 200, path);
-    assert.equal((await call('PUT', '/v1/channels/mollie', signedIn, { active: false })).status, 200);
-    for (const [m, path] of [['GET', '/v1/payments'], ['POST', '/v1/payments'], ['POST', '/v1/refunds'], ['GET', '/v1/events'], ['POST', '/v1/channels/simulator/verify']] as const)
-      assert.equal((await call(m, path, signedIn, m === 'POST' ? {} : undefined)).status, 401, `${m} ${path}`);
-
-    // Another site can make the browser send the cookie at most, not our header.
-    assert.equal((await call('PUT', '/v1/channels/mollie', { cookie }, { active: true })).status, 401);
-    const [mode, until, mac] = cookie.slice('hover_session='.length).split('.');
-    for (const forged of [`${mode}.${Number(until) + 1000}.${mac}`, `live.${until}.${mac}`, `${mode}.1.${mac}`, `${mode}.${until}.x`, 'x', 'constructor.9999999999999.x'])
-      assert.equal((await call('GET', '/v1/routing', { ...ours, cookie: `hover_session=${forged}` })).status, 401, forged);
-    assert.match((await call('POST', '/dashboard/logout')).headers.get('set-cookie')!, /Max-Age=0/);
-  } finally {
-    await wipe(s);
-    await s.stop();
-  }
-  const off = await start();
-  assert.equal((await fetch(`${off.url}/dashboard`)).status, 404);
-  await off.stop();
-  assert.throws(() => loadConfig({ TEST_API_KEY: KEY, TEST_DASHBOARD_PASSWORD: 'short' }), /at least 16/);
-  assert.throws(() => loadConfig({ TEST_API_KEY: KEY, TEST_DASHBOARD_PASSWORD: KEY }), /must differ/);
-  assert.throws(() => loadConfig({ TEST_API_KEY: KEY, LIVE_DASHBOARD_PASSWORD: PASSWORD }), /LIVE_API_KEY is not/);
-});
-
-test('a database from before routing_data is brought up to date', async () => {
+test('a database from before the newest columns is brought up to date', async () => {
   const url = process.env.TEST_DATABASE_URL ?? `sqlite:/tmp/hover-old-${process.pid}.db`;
   const old = await openDb(url);
   await old.run('ALTER TABLE payments DROP COLUMN routing_data');
+  await old.run('ALTER TABLE events DROP COLUMN actor');
   await old.close();
   const s = await start({ DATABASE_URL: url });
   assert.equal((await s.pay('sim_success', { routing_data: { risk_score: 3 } })).routing_data.risk_score, 3);

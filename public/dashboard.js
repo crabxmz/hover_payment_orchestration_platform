@@ -1,4 +1,4 @@
-// The merchant dashboard: routing rules, channel limits and results. No framework, no build step.
+// The merchant dashboard: routing rules, channel limits, results, staff and the change log. No framework, no build step.
 // Everything is put on the page as text, never as HTML, so names and metadata cannot inject code.
 
 const app = document.getElementById('app');
@@ -25,7 +25,7 @@ function toast(text) {
 async function api(method, path, body) {
   let res;
   try {
-    res = await fetch(path, { method, headers: { 'x-hover-dashboard': '1', ...(body ? { 'content-type': 'application/json' } : {}) }, body: body && JSON.stringify(body) });
+    res = await fetch(path, { method, headers: { 'x-hover-dashboard': mode, ...(body ? { 'content-type': 'application/json' } : {}) }, body: body && JSON.stringify(body) });
   } catch {
     throw new Error('The server cannot be reached. Check your connection and try again');
   }
@@ -38,9 +38,11 @@ async function api(method, path, body) {
 
 // ------------------------------------------------------------------- state
 
+let mode = 'test'; // which mode is on screen; the server checks that this person may see it
 let me, fields, countries, currencies, channels, saved, draft, tested;
 let page = 'routing';
 const copy = (v) => structuredClone(v);
+const canEdit = () => me.staff.role !== 'viewer';
 const dirty = () => JSON.stringify(saved) !== JSON.stringify(draft);
 const field = (id) => fields.find((f) => f.id === id);
 const connected = () => channels.filter((c) => c.enabled);
@@ -72,7 +74,7 @@ function sentences(when) {
 
 const labeled = (text, input, cls) => h('label', { class: cls }, h('span', {}, text), input);
 const select = (options, value, onchange, props = {}) => h('select', { ...props, onchange: (e) => onchange(e.target.value) }, options.map(([v, text]) => h('option', { value: v, selected: v === value }, text)));
-const switcher = (text, on, set) => h('label', { class: 'switch' }, h('input', { type: 'checkbox', role: 'switch', checked: on, onchange: (e) => set(e.target.checked, e.target) }), h('span', {}, text));
+const switcher = (text, on, set, disabled = !canEdit()) => h('label', { class: 'switch' }, h('input', { type: 'checkbox', role: 'switch', checked: on, disabled, onchange: (e) => set(e.target.checked, e.target) }), h('span', {}, text));
 
 const EEA = 'AT BE BG CY CZ DE DK EE ES FI FR GR HR HU IE IS IT LI LT LU LV MT NL NO PL PT RO SE SI SK'.split(' ');
 let lists = 0;
@@ -131,7 +133,7 @@ function routeInput(route) {
   return box;
 }
 
-function openDialog(title, content, { done, submit, remove }) {
+function openDialog(title, content, { done, submit, remove, keepOpen }) {
   const error = h('p', { class: 'bad', role: 'alert', hidden: true });
   const form = h('form', { novalidate: true, onsubmit: async (e) => {
     e.preventDefault();
@@ -139,6 +141,8 @@ function openDialog(title, content, { done, submit, remove }) {
     if (form.querySelector(':invalid')) return form.reportValidity();
     try {
       await submit();
+      error.hidden = true;
+      if (keepOpen) return;
       d.close();
       done?.();
     } catch (x) {
@@ -148,7 +152,7 @@ function openDialog(title, content, { done, submit, remove }) {
     }
   } }, h('h2', {}, title), content, error, h('footer', {},
     remove && h('button', { type: 'button', class: 'text', onclick: () => (d.close(), remove()) }, 'Delete rule'),
-    h('button', { type: 'button', class: 'btn plain', onclick: () => d.close() }, 'Cancel'),
+    h('button', { type: 'button', class: 'btn plain', onclick: () => d.close() }, keepOpen ? 'Close' : 'Cancel'),
     h('button', { class: 'btn' }, 'Done')));
   const d = h('dialog', { 'aria-label': title, onclose: () => d.remove() }, form);
   document.body.append(d);
@@ -297,22 +301,22 @@ function drawRouting() {
     return h('li', { class: `stop${r.active === false ? ' off' : ''}${tested?.rule === r.name ? ' hit' : ''}` }, h('div', { class: 'body' },
       h('div', { class: 'row' }, h('h2', {}, r.name), h('div', { class: 'tools' },
         switcher(r.active === false ? 'Off' : 'On', r.active !== false, (on) => (on ? delete r.active : (r.active = false), changed())),
-        h('button', { class: 'icon', 'data-key': `up${r.name}`, 'aria-label': `Move ${r.name} up`, disabled: !i, onclick: move(i, -1) }, '↑'),
+        canEdit() && [h('button', { class: 'icon', 'data-key': `up${r.name}`, 'aria-label': `Move ${r.name} up`, disabled: !i, onclick: move(i, -1) }, '↑'),
         h('button', { class: 'icon', 'data-key': `down${r.name}`, 'aria-label': `Move ${r.name} down`, disabled: i === draft.rules.length - 1, onclick: move(i, 1) }, '↓'),
-        h('button', { class: 'text', 'aria-label': `Edit ${r.name}`, onclick: () => editRule(i) }, 'Edit'))),
+        h('button', { class: 'text', 'aria-label': `Edit ${r.name}`, onclick: () => editRule(i) }, 'Edit')])),
       h('p', { class: 'when' }, parts.length ? parts.flatMap(([label, text], k) => [k ? ', and ' : 'If ', h('b', {}, label.replace(/^[A-Z](?=[a-z])/, (c) => c.toLowerCase())), ` ${text}`]) : 'Every payment that gets this far'),
       r.split ? r.split.map((s) => h('div', { class: 'path' }, h('span', { class: 'share' }, `${Math.round((s.weight / total) * 1000) / 10}%`), pathOf(s.route), smart(r.strategy))) : h('div', { class: 'path' }, pathOf(r.route), smart(r.strategy)),
       miss && r.active !== false && h('p', { class: 'missed' }, missText(miss, r))));
   };
   const listAll = draft.rules.map(rule);
   app.replaceChildren(header(), h('main', { class: 'in' },
-    h('div', { class: 'head' }, h('div', {}, h('h1', {}, 'Routing'), h('p', {}, 'A payment goes down the line and leaves it at the first rule that fits. If a channel fails, the next one on the route is tried.')), h('button', { class: 'btn', onclick: () => editRule() }, 'New rule')),
+    h('div', { class: 'head' }, h('div', {}, h('h1', {}, 'Routing'), h('p', {}, 'A payment goes down the line and leaves it at the first rule that fits. If a channel fails, the next one on the route is tried.')), canEdit() ? h('button', { class: 'btn', onclick: () => editRule() }, 'New rule') : h('p', { class: 'small' }, 'Your role can look and test, but not change anything.')),
     h('div', { class: 'desk' },
       h('div', {},
         h('ol', { class: 'track' },
           h('li', { class: 'stop start' }, h('p', { class: 'soft' }, draft.rules.length ? 'New payment' : 'New payment. You have no rules yet, so all of them go to the last stop.')),
           listAll,
-          h('li', { class: `stop${tested?.rule === 'default' ? ' hit' : ''}` }, h('div', { class: 'body' }, h('div', { class: 'row' }, h('h2', {}, 'All other payments'), h('button', { class: 'text', 'aria-label': 'Edit all other payments', onclick: editDefault }, 'Edit')),
+          h('li', { class: `stop${tested?.rule === 'default' ? ' hit' : ''}` }, h('div', { class: 'body' }, h('div', { class: 'row' }, h('h2', {}, 'All other payments'), canEdit() && h('button', { class: 'text', 'aria-label': 'Edit all other payments', onclick: editDefault }, 'Edit')),
             h('div', { class: 'path' }, draft.default.route ? pathOf(draft.default.route) : h('span', {}, 'Every channel that can take the payment'), smart(draft.default.strategy))))),
         settings()),
       testForm.el)), saveBar());
@@ -350,7 +354,7 @@ function settings() {
     row.code = code;
     return row;
   };
-  return h('section', { class: 'settings' },
+  return h('fieldset', { class: 'settings', disabled: !canEdit() },
     h('div', {}, h('h2', {}, 'Fallback and checkout'), h('div', { class: 'grid' },
       h('div', {}, labeled('Channels to try per payment', h('input', { type: 'number', min: 1, max: 10, step: 1, value: draft.max_attempts, oninput: set('max_attempts') })), h('small', {}, 'After this many failures the payment is declined.')),
       h('div', {}, labeled('Payments used to compare channels, in percent', h('input', { type: 'number', min: 0, max: 50, value: draft.explore, oninput: set('explore') })), h('small', {}, 'With “best expected result first”, this share goes to another channel so its numbers stay current.')),
@@ -360,7 +364,7 @@ function settings() {
 }
 
 function saveBar() {
-  return h('div', { class: 'save', id: 'save', hidden: !dirty(), role: 'region', 'aria-label': 'Unsaved changes' }, h('div', { class: 'in' }, h('p', {}, me.livemode ? 'Unsaved changes. Saving applies them to live payments at once.' : 'Unsaved changes'),
+  return h('div', { class: 'save', id: 'save', hidden: !dirty(), role: 'region', 'aria-label': 'Unsaved changes' }, h('div', { class: 'in' }, h('p', {}, mode === 'live' ? 'Unsaved changes. Saving applies them to live payments at once.' : 'Unsaved changes'),
     h('button', { class: 'text', onclick: () => ((draft = copy(saved)), (tested = undefined), drawRouting()) }, 'Discard'),
     h('button', { class: 'btn', onclick: async (e) => {
       e.target.disabled = true;
@@ -464,7 +468,7 @@ function drawChannels() {
         })),
         h('td', {}, c.settings.currencies ? names(c.settings.currencies, (x) => x) : h('span', { class: 'soft' }, c.currencies ? `All ${c.currencies.length} it takes` : 'All it takes')),
         h('td', {}, c.settings.countries ? names(c.settings.countries, (x) => regions.of(x)) : h('span', { class: 'soft' }, 'All')),
-        h('td', {}, h('button', { class: 'text', 'aria-label': `Edit ${c.name}`, onclick: () => edit(c) }, 'Edit'))))))),
+        h('td', {}, canEdit() && h('button', { class: 'text', 'aria-label': `Edit ${c.name}`, onclick: () => edit(c) }, 'Edit'))))))),
     off.length > 0 && h('div', { class: 'head' }, h('div', {}, h('h2', {}, 'Not connected'), h('p', {}, `${off.map((c) => c.name).join(', ')}. To connect one, add its keys to the server settings and restart.`)))), saveNote());
 }
 /** Leaving the routing page keeps the draft; say so. */
@@ -499,47 +503,220 @@ const logo = () => {
   svg.append(path);
   return h('div', { class: 'logo' }, svg, 'Hover');
 };
+const leave = (question) => !dirty() || confirm(question);
 function header() {
+  const pages = [['routing', 'Routing'], ['channels', 'Channels'], ['results', 'Results'], ['activity', 'Activity'], me.staff.role === 'admin' && ['staff', 'Staff']].filter(Boolean);
   return h('header', { class: 'top' }, h('div', { class: 'in' }, logo(),
-    h('nav', { 'aria-label': 'Main' }, [['routing', 'Routing'], ['channels', 'Channels'], ['results', 'Results']].map(([id, text]) => h('button', { 'aria-current': page === id && 'page', onclick: () => go(id) }, text))),
-    h('span', {}, me.merchant), h('span', { class: `mode${me.livemode ? ' live' : ''}` }, me.livemode ? 'Live mode' : 'Test mode'),
+    h('nav', { 'aria-label': 'Main' }, pages.map(([id, text]) => h('button', { 'aria-current': page === id && 'page', onclick: () => go(id) }, text))),
+    h('span', {}, me.merchant),
+    me.modes.length > 1
+      ? select([['test', 'Test mode'], ['live', 'Live mode']], mode, async (v) => {
+          if (!leave('Switch and lose your unsaved routing changes?')) return go(page);
+          setMode(v);
+          await load().catch((x) => toast(x.message));
+        }, { class: `mode ${mode}`, 'aria-label': 'Mode' })
+      : h('span', { class: `mode ${mode}` }, mode === 'live' ? 'Live mode' : 'Test mode'),
+    h('button', { class: 'text', title: 'Your account', onclick: account }, me.staff.name),
     h('button', { class: 'text', onclick: async () => {
-      if (dirty() && !confirm('Sign out and lose your unsaved routing changes?')) return;
-      await api('POST', '/dashboard/logout').catch(() => {});
-      login();
+      if (!leave('Sign out and lose your unsaved routing changes?')) return;
+      try {
+        await api('POST', '/dashboard/logout');
+        login();
+      } catch (x) {
+        toast(x.message);
+      }
     } }, 'Sign out')));
 }
+function setMode(m) {
+  mode = m;
+  try {
+    sessionStorage.setItem('hover-mode', m);
+  } catch {}
+}
+function enter(session) {
+  me = session;
+  let last;
+  try {
+    last = sessionStorage.getItem('hover-mode');
+  } catch {}
+  setMode(me.modes.includes(last) ? last : me.modes[0]);
+}
+
+function account() {
+  const box = (text, name) => h('input', { type: 'password', autocomplete: name, required: true });
+  const current = box('', 'current-password');
+  const next = box('', 'new-password');
+  openDialog('Your account', [
+    h('p', {}, `${me.staff.name}, ${me.staff.email}`, h('br'), h('span', { class: 'soft' }, `${ROLES[me.staff.role][0]}. ${ROLES[me.staff.role][1]}`)),
+    labeled('Current password', current), labeled('New password, at least 12 characters', next),
+    h('p', { class: 'soft small' }, 'This signs you out on your other devices.'),
+  ], { submit: async () => {
+    if (!current.value || !next.value) throw new Error('Enter your current password and a new one.');
+    await api('POST', '/dashboard/password', { current: current.value, password: next.value });
+    toast('Password changed');
+  } }).button('Change password');
+}
+
+// --------------------------------------------------------------- staff page
+
+const ROLES = {
+  viewer: ['Viewer', 'Sees routing, channels and results, and can test payments.'],
+  editor: ['Editor', 'Also changes routing and channels.'],
+  admin: ['Admin', 'Also manages staff.'],
+};
+const when = (t) => new Date(t * 1000).toLocaleString('en', { dateStyle: 'medium', timeStyle: 'short' });
+
+/** Asks for role and live access. `get` reads the answer. */
+function accessInput(s) {
+  let { role, live } = s;
+  const radio = ([id, [name, text]]) => h('label', { class: 'role' }, h('input', { type: 'radio', name: 'role', checked: role === id, onchange: () => (role = id) }), h('span', {}, h('strong', {}, name), h('br'), h('span', { class: 'soft small' }, text)));
+  return {
+    el: [h('div', {}, h('h2', {}, 'Role'), Object.entries(ROLES).map(radio)),
+      h('div', {}, h('h2', {}, 'Live mode'), switcher('May use live mode, where real money moves', live, (on) => (live = on), !me.staff.live), !me.staff.live && h('p', { class: 'soft small' }, 'Only an admin with live access can give it.'))],
+    get: () => ({ role, live }),
+  };
+}
+function showLink(title, { staff, link, expires }) {
+  const input = h('input', { value: link, readonly: true, 'aria-label': 'Link', onfocus: (e) => e.target.select() });
+  openDialog(title, [
+    h('p', {}, `Send this link to ${staff.name} yourself; the platform does not send email. It lets them choose a password, works once, and ends on ${when(expires)}.`),
+    input, h('p', { class: 'soft small' }, 'Whoever has the link can use the account, so send it privately. It is shown only now.'),
+  ], { keepOpen: true, submit: async () => {
+    input.select();
+    await navigator.clipboard.writeText(link).catch(() => {
+      throw new Error('The browser did not allow copying. The link is selected; copy it with your keyboard.');
+    });
+    toast('Link copied');
+  } }).button('Copy link');
+}
+async function drawStaff() {
+  const { data } = await api('GET', '/dashboard/staff');
+  if (page !== 'staff') return;
+  const again = () => drawStaff().catch((x) => toast(x.message));
+  const add = () => {
+    const name = h('input', { required: true, maxlength: 100, autocomplete: 'off' });
+    const email = h('input', { type: 'email', required: true, autocomplete: 'off' });
+    const access = accessInput({ role: 'viewer', live: false });
+    let made;
+    openDialog('Add a person', [labeled('Name', name), labeled('Email', email), access.el], {
+      submit: async () => (made = await api('POST', '/dashboard/staff', { name: name.value, email: email.value, ...access.get() })),
+      done: () => (again(), showLink(`${made.staff.name} is invited`, made)),
+    }).button('Create invite link');
+  };
+  const edit = (s) => {
+    const name = h('input', { value: s.name, required: true, maxlength: 100 });
+    const access = accessInput(s);
+    let active = s.status !== 'off';
+    openDialog(s.email, [labeled('Name', name), access.el, h('div', {}, h('h2', {}, 'Account'), switcher('Can sign in', active, (on) => (active = on)), h('p', { class: 'soft small' }, 'Switching this off signs them out everywhere at once.'))], {
+      submit: async () => (await api('PUT', `/dashboard/staff/${s.id}`, { name: name.value, active, ...access.get() }), toast(`${name.value} saved`)),
+      done: again,
+    }).button('Save');
+  };
+  const newLink = async (s) => {
+    if (s.status === 'active' && !confirm(`Create a link that lets ${s.name} choose a new password?`)) return;
+    try {
+      showLink(`New link for ${s.name}`, await api('POST', `/dashboard/staff/${s.id}/link`));
+    } catch (x) {
+      toast(x.message);
+    }
+  };
+  const STATUS = { active: 'Active', invited: 'Invited, has not signed in', off: 'Off' };
+  app.replaceChildren(header(), h('main', { class: 'in' },
+    h('div', { class: 'head' }, h('div', {}, h('h1', {}, 'Staff'), h('p', {}, 'Everyone signs in as themselves, so the activity page shows who changed what. Nobody here can charge, refund or read payments.')), h('button', { class: 'btn', onclick: add }, 'Add a person')),
+    h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, ['Person', 'Role', 'Modes', 'Account', 'Last sign-in', ''].map((t) => h('th', {}, t)))), h('tbody', {}, data.map((s) => {
+      const mine = s.id === me.staff.id;
+      const barred = mine || (s.live && !me.staff.live);
+      return h('tr', {}, h('td', {}, h('strong', {}, s.name), mine && ' (you)', h('div', { class: 'soft small' }, s.email)), h('td', {}, ROLES[s.role][0]), h('td', {}, s.live ? 'Test and live' : 'Test'), h('td', {}, STATUS[s.status]), h('td', { class: 'soft' }, s.last_sign_in ? when(s.last_sign_in) : 'Never'),
+        h('td', { class: 'actions' }, barred ? h('span', { class: 'soft small' }, mine ? 'Another admin can change your access' : 'Needs an admin with live access') : [s.status !== 'off' && h('button', { class: 'text', 'aria-label': `New link for ${s.name}`, onclick: () => newLink(s) }, 'New link'), h('button', { class: 'text', 'aria-label': `Edit ${s.name}`, onclick: () => edit(s) }, 'Edit')]));
+    }))))), saveNote());
+}
+
+// ------------------------------------------------------------ activity page
+
+function describe(e) {
+  const d = e.data;
+  const access = (x) => `${ROLES[x.role]?.[0] ?? x.role}, ${x.live ? 'test and live' : 'test only'}`;
+  if (e.type === 'routing.updated') return d.changes?.length ? d.changes : [d.changes ? 'Routing saved without changes' : 'Routing changed'];
+  if (e.type === 'channel.updated') return [`${channelName(d.id)}: ${d.active ? 'on' : 'off'}, ${d.currencies ? d.currencies.join(', ') : 'all currencies'}, ${d.countries ? d.countries.map((c) => regions.of(c)).join(', ') : 'all countries'}`];
+  if (e.type === 'staff.invited') return [`Invited ${d.name}: ${access(d)}`];
+  if (e.type === 'staff.link_created') return [`Created a new sign-in link for ${d.name}`];
+  if (e.type === 'staff.password_set') return ['Chose a new password'];
+  if (e.type === 'staff.updated') {
+    const out = [];
+    if (d.before.active !== d.active) out.push(`Switched ${d.name}'s account ${d.active ? 'on' : 'off'}`);
+    if (d.before.role !== d.role || d.before.live !== d.live) out.push(`${d.name}'s access: ${access(d.before)} to ${access(d)}`);
+    return out.length ? out : [`Updated ${d.name}`];
+  }
+  return [e.type];
+}
+async function drawActivity() {
+  const rows = h('tbody');
+  const more = h('button', { class: 'btn plain', onclick: () => add().catch((x) => toast(x.message)) }, 'Show older');
+  let last;
+  async function add() {
+    const list = await api('GET', `/dashboard/activity${last ? `?before=${last}` : ''}`);
+    last = list.data.at(-1)?.id;
+    more.hidden = !list.has_more;
+    rows.append(...list.data.map((e) => h('tr', {}, h('td', { class: 'soft' }, when(e.created)),
+      h('td', {}, e.actor?.type === 'staff' ? [h('strong', {}, e.actor.name), h('div', { class: 'soft small' }, e.actor.email)] : e.actor?.type === 'api_key' ? 'API key' : e.actor?.type === 'command_line' ? 'Server command line' : h('span', { class: 'soft' }, 'Not recorded')),
+      h('td', {}, describe(e).map((t) => h('div', {}, t))))));
+  }
+  await add();
+  if (page !== 'activity') return;
+  app.replaceChildren(header(), h('main', { class: 'in' },
+    h('div', { class: 'head' }, h('div', {}, h('h1', {}, 'Activity'), h('p', {}, `Who changed routing and channels in ${mode} mode, and who changed staff access.`))),
+    rows.children.length ? [h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, ['When', 'Who', 'What'].map((t) => h('th', {}, t)))), rows)), h('p', { class: 'more' }, more)] : h('p', { class: 'soft' }, 'Nothing has been changed yet.')), saveNote());
+}
+
 async function go(id) {
   page = id;
   history.replaceState(null, '', `#${id}`);
   try {
     if (id === 'routing') drawRouting();
     else if (id === 'channels') drawChannels();
-    else await drawResults();
+    else await { results: drawResults, activity: drawActivity, staff: drawStaff }[id]();
   } catch (x) {
     toast(x.message);
   }
 }
 
-function login(note) {
+/** A small form in the middle of the page, for signing in and for choosing a password. */
+function door(title, intro, inputs, action, submit, note) {
   me = saved = draft = tested = undefined;
   document.querySelectorAll('dialog').forEach((d) => d.close());
   const error = h('p', { class: 'bad', role: 'alert' }, note ?? '');
-  const password = h('input', { type: 'password', name: 'password', autocomplete: 'current-password', required: true });
-  const button = h('button', { class: 'btn' }, 'Sign in');
+  const button = h('button', { class: 'btn' }, action);
   app.replaceChildren(h('main', { class: 'login' }, logo(), h('form', { onsubmit: async (e) => {
     e.preventDefault();
     button.disabled = true;
+    error.textContent = '';
     try {
-      me = await api('POST', '/dashboard/login', { password: password.value });
+      enter(await submit());
       await load();
     } catch (x) {
       error.textContent = x.message;
       button.disabled = false;
-      password.select();
     }
-  } }, h('h1', {}, 'Sign in'), labeled('Dashboard password', password), error, button)));
-  password.focus();
+  } }, h('h1', {}, title), intro && h('p', { class: 'soft' }, intro), inputs, error, button)));
+  app.querySelector('input:not([readonly])').focus();
+}
+function login(note) {
+  const email = h('input', { type: 'email', name: 'email', autocomplete: 'username', required: true });
+  const password = h('input', { type: 'password', name: 'password', autocomplete: 'current-password', required: true });
+  door('Sign in', null, [labeled('Email', email), labeled('Password', password)], 'Sign in', () => api('POST', '/dashboard/login', { email: email.value, password: password.value }), note);
+}
+async function invited(token) {
+  // Out of the address bar and the history: the link is as good as a password.
+  history.replaceState(null, '', location.pathname);
+  let who;
+  try {
+    who = await api('POST', '/dashboard/invite', { token });
+  } catch (x) {
+    return login(x.message);
+  }
+  const email = h('input', { type: 'email', value: who.email, readonly: true, autocomplete: 'username' });
+  const password = h('input', { type: 'password', name: 'password', autocomplete: 'new-password', required: true, minlength: 12 });
+  door(`Welcome, ${who.name}`, 'Choose a password for your account.', [labeled('Email', email), labeled('Password, at least 12 characters', password)], 'Set password and sign in', () => api('POST', '/dashboard/invite', { token, password: password.value }));
 }
 
 async function load() {
@@ -550,13 +727,18 @@ async function load() {
   saved = routing;
   draft = copy(saved);
   testForm = makeTester();
-  await go(['channels', 'results'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'routing');
+  tested = undefined;
+  const wanted = location.hash.slice(1);
+  await go(['channels', 'results', 'activity', me.staff.role === 'admin' && 'staff'].includes(wanted) ? wanted : 'routing');
 }
 
 addEventListener('beforeunload', (e) => saved && dirty() && e.preventDefault());
+const inviteOf = () => /^#invite=([\w-]+)$/.exec(location.hash)?.[1];
+addEventListener('hashchange', () => inviteOf() && invited(inviteOf()));
 try {
-  me = await api('GET', '/dashboard/session');
-  if (me) await load();
+  const session = inviteOf() ? null : await api('GET', '/dashboard/session');
+  if (inviteOf()) await invited(inviteOf());
+  else if (session) (enter(session), await load());
   else login();
 } catch (x) {
   if (!document.querySelector('.login')) app.replaceChildren(h('main', { class: 'login' }, h('p', { class: 'bad' }, x.message)));

@@ -6,7 +6,7 @@ One small payments API in front of many payment channels. Take a payment, refund
 - **Smart routing:** rules, traffic splits, automatic choice by approval rate and cost, and fallback to the next channel
 - **Small:** Node 22 running TypeScript directly, no build step, no web framework, one dependency (`pg`)
 - **Frontend:** one checkout page, as a link or inside your own site with `<hover-checkout>`, and a [dashboard](#dashboard) for routing and channels
-- **Database:** seven tables, on Postgres, or on SQLite for testing
+- **Database:** ten tables, on Postgres, or on SQLite for testing
 
 ## Start
 
@@ -65,13 +65,35 @@ It is a standard custom element without dependencies, so it works in plain HTML,
 
 ## Dashboard
 
-Set `TEST_DASHBOARD_PASSWORD` (and `LIVE_DASHBOARD_PASSWORD`), restart, and open `/dashboard`.
+Create the first account on the server. The command prints a link to choose a password:
+
+```sh
+npm run staff -- ana@example.com --name "Ana Silva" --role admin --live
+```
+
+In Docker, run `node src/staff-cli.ts` with the same arguments inside the container. After that, admins add everyone else under *Staff* at `/dashboard`.
 
 - **Routing:** build rules, order them, split traffic, switch a rule off, set fees and fallback. *Test a payment* shows where a payment would go under the rules on screen, before you save, and why each earlier rule let it pass.
 - **Channels:** switch a channel off for new payments, or limit it to some currencies and billing countries. This counts everywhere, also when a request names the channel. Refunds and running payments are not affected.
 - **Results:** approval rate, declines and failures for each channel, currency and country.
 
-The password opens these three pages only. It cannot charge, refund or read payments, so staff need no API key. It is one password per mode, without separate users; every change is recorded in `GET /v1/events`. A session lasts 12 hours, and a new password ends all sessions. If two people edit the rules, the second to save is told to load them again.
+- **Activity:** who changed routing, channels or staff access, when, and what changed. Changes made with the API key show as such.
+- **Staff:** add people, change their access, or switch an account off.
+
+| Role | |
+| --- | --- |
+| Viewer | Sees routing, channels, results and activity; can test a payment |
+| Editor | Also changes routing and channels |
+| Admin | Also manages staff |
+
+Live mode is a separate permission. Only an admin who has it can give it, or manage someone who has it. No role can charge, refund or read payments; that takes the API key.
+
+- **Links** for new accounts and forgotten passwords work once, for 3 days. The platform sends no email, so pass them on yourself, privately.
+- **Switching an account off**, or changing its role, counts at once. Sessions last 12 hours.
+- **After 10 wrong passwords** in 15 minutes, that email address has to wait. An admin can create a new link meanwhile.
+- **Nobody can change their own access**, so the last admin cannot be locked out by accident. If all admins are gone, run the command above again: it also restores an existing account.
+- **No second factor yet.** For live mode, put the dashboard behind your VPN or single sign-on proxy as well.
+- If two people edit the rules, the second to save is told to load them again.
 
 ## Smart routing
 
@@ -262,7 +284,7 @@ Set `LIVE_API_KEY`, a Postgres `DATABASE_URL` and an `https://` `BASE_URL`; the 
 
 ```
 src/channels/   one file per channel; types.ts is the contract
-src/core/       payments, refunds, disputes, webhooks: the rules, once; routing.ts decides where payments go, fields.ts lists what rules can look at
+src/core/       payments, refunds, disputes, webhooks: the rules, once; routing.ts decides where payments go, fields.ts lists what rules can look at, staff.ts is the dashboard's accounts
 src/app.ts      HTTP API and checkout endpoints
 src/db.ts       SQLite and Postgres
 public/         the checkout page and the dashboard; channels/ holds plugins, one shared by all hosted pages
