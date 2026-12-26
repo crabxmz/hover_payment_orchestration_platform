@@ -1,0 +1,443 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hover payment orchestration</title>
+<meta name="claude:search" content="Company website for Hover, an open-source payment orchestration platform. Visitors play five payments through an animated routing board, browse 20 payment channels by region, copy API and embed code, and see what was tested on real sandboxes. Yellow and aubergine landing page, marketing site, product portal.">
+<meta name="description" content="One small API in front of 20 payment channels: payments, refunds, voids, chargebacks and smart routing.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700;800&display=swap">
+<style>
+/* One palette for the whole site: marigold field, aubergine ink, lilac support, vermilion for "declined" only. */
+:root{color-scheme:light;--sun:#ffc82e;--ink:#22103a;--soft:#5d4f70;--lilac:#e3d9ff;--line:#d9d2e3;--stop:#c8321a;--paid:#0b7a4b}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:84px;scroll-behavior:smooth}
+body{margin:0;background:#fff;color:var(--ink);font:17px/1.55 "Schibsted Grotesk",system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3,p,ul,figure{margin:0}ul{padding:0;list-style:none}
+h1{font-size:clamp(38px,5.2vw,64px);line-height:1.02;letter-spacing:-.035em;font-weight:800;text-wrap:balance}
+h2{font-size:clamp(30px,3.6vw,46px);line-height:1.07;letter-spacing:-.028em;font-weight:800;text-wrap:balance}
+h3{font-size:20px;line-height:1.25;letter-spacing:-.01em;font-weight:700}
+a{color:inherit;text-underline-offset:4px;text-decoration-thickness:1.5px}
+:focus-visible{outline:3px solid #6d3df0;outline-offset:3px}
+.in{width:min(1240px,100% - 40px);margin-inline:auto}
+.band{padding:clamp(64px,8vw,112px) 0}
+.lead{font-size:19px;color:var(--soft);max-width:60ch;margin-top:18px}
+.btn{display:inline-flex;align-items:center;min-height:50px;padding:0 24px;background:var(--ink);color:#fff;font-weight:700;text-decoration:none;border-radius:4px}
+.btn:hover{background:#3b2060}
+.two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:clamp(32px,6vw,88px);align-items:center}
+@media(max-width:860px){.two{grid-template-columns:minmax(0,1fr)}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+
+<style>
+.top{position:sticky;top:0;z-index:5;background:var(--sun)}
+.top .in{display:flex;align-items:center;gap:28px;height:72px}
+.logo{font-size:25px;font-weight:800;letter-spacing:-.04em;text-decoration:none;display:flex;align-items:center;gap:9px}
+.logo svg{width:30px;height:30px}
+.top nav{display:flex;gap:4px;margin-right:auto}
+.top summary,.top nav>a{list-style:none;cursor:pointer;min-height:44px;padding:0 12px;display:flex;align-items:center;gap:6px;font-weight:500;text-decoration:none}
+.top summary::-webkit-details-marker{display:none}
+.top summary::after{content:"";width:7px;height:7px;border:solid;border-width:0 2px 2px 0;transform:translateY(-2px) rotate(45deg)}
+.top details[open] summary::after{transform:translateY(2px) rotate(225deg)}
+.top details{position:relative}
+.drop{position:absolute;top:52px;left:0;width:300px;background:#fff;border:2px solid var(--ink);padding:8px;border-radius:4px}
+.drop a{display:block;padding:10px 12px;text-decoration:none;font-weight:700}
+.drop a:hover{background:var(--lilac)}
+.drop span{display:block;font-weight:400;font-size:15px;color:var(--soft)}
+.top .btn{min-height:44px;padding:0 18px}.menu{display:none}
+@media(max-width:860px){.top nav{display:none}.menu{display:block;margin-left:auto}.menu .drop{left:auto;right:0;width:min(300px,86vw)}.top .in{gap:8px}}
+</style>
+<header class="top"><div class="in">
+  <a class="logo" href="#home"><svg viewBox="0 0 30 30" fill="none" stroke="currentColor" stroke-width="4" aria-hidden="true"><path d="M2 15h8c6 0 5-9 11-9h7M10 15c6 0 5 9 11 9h7"/></svg>Hover</a>
+  <nav aria-label="Main">
+    <details name="nav"><summary>Products</summary><div class="drop">
+      <a href="#payments">Payments<span>Charge, capture, refund, void</span></a><a href="#checkout">Checkout<span>A link, or inside your site</span></a><a href="#routing">Smart routing<span>Rules, splits, fallback</span></a><a href="#safety">Double-charge protection<span>What happens when a reply is lost</span></a></div></details>
+    <a href="#channels">Channels</a>
+    <a href="#solutions">Solutions</a>
+    <details name="nav"><summary>Developers</summary><div class="drop">
+      <a href="#developers">Code samples<span>Payments, routing, refunds, embed</span></a><a href="#tested">Test results<span>What ran on real sandboxes</span></a><a href="https://github.com/crabxmz/hover_payment_orchestration_platform#api">API reference<span>On GitHub</span></a></div></details>
+  </nav>
+  <details class="menu"><summary>Menu</summary><div class="drop"><a href="#payments">Payments</a><a href="#checkout">Checkout</a><a href="#routing">Smart routing</a><a href="#channels">Channels</a><a href="#solutions">Solutions</a><a href="#developers">Developers</a><a href="#tested">Test results</a></div></details>
+  <a class="btn" href="#start">Start now</a>
+</div></header>
+
+<main>
+<style>
+#home{background:var(--sun);padding:clamp(28px,4vw,56px) 0 clamp(48px,6vw,80px)}
+#home .in{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:clamp(32px,5vw,72px);align-items:center}
+#home p.say{font-size:20px;max-width:38ch;margin:22px 0 30px}
+#home .cta{display:flex;flex-wrap:wrap;gap:12px 26px;align-items:center}
+#home .cta>a:last-child{font-weight:700;min-height:44px;display:flex;align-items:center}
+.board{background:var(--ink);color:#fff;padding:clamp(18px,2.4vw,30px);border-radius:4px}
+.picks{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:22px}
+.picks button,.chips button{font:inherit;font-size:15px;font-weight:500;min-height:44px;padding:0 15px;border:1.5px solid #8573a0;border-radius:99px;background:none;color:inherit;cursor:pointer}
+.picks button[aria-pressed=true]{background:var(--sun);border-color:var(--sun);color:var(--ink);font-weight:700}
+.yard{display:grid;grid-template-columns:minmax(84px,130px) minmax(36px,1fr) minmax(0,220px);grid-template-rows:380px}
+.from{align-self:center;background:var(--sun);color:var(--ink);padding:14px 12px;border-radius:4px 0 0 4px}
+.from b{display:block;font-size:clamp(18px,2vw,24px);line-height:1.15;letter-spacing:-.02em}
+.from span{font-size:14px;line-height:1.3;display:block;margin-top:3px}
+.yard svg{width:100%;height:100%;display:block;overflow:visible}
+.yard path{fill:none;stroke:#59466f;stroke-width:3}
+.yard path.go{stroke:var(--c);stroke-width:7;stroke-dasharray:1;stroke-dashoffset:1;animation:run .7s ease-in-out forwards}
+@keyframes run{to{stroke-dashoffset:0}}
+.to{display:grid;grid-template-rows:repeat(5,minmax(0,1fr))}
+.to li{align-self:center;padding:7px 12px;border-left:4px solid #59466f;line-height:1.3;transition:border-color .2s}
+.to b{display:block;font-size:17px}.to span{font-size:14px;color:#c9bcdb}
+.to li.hit{border-color:var(--c)}.to li.hit span{color:var(--c);font-weight:700}
+.said{border-top:1.5px solid #59466f;margin-top:18px;padding-top:16px;min-height:100px}
+.said small{display:block;font-size:14px;color:#c9bcdb;margin-top:6px}
+@media(max-width:1000px){#home .in{grid-template-columns:minmax(0,1fr)}}
+</style>
+<section id="home"><div class="in">
+  <div>
+    <h1>One API for every way your customers pay</h1>
+    <p class="say">Hover sends each payment to the channel most likely to approve it, and to the next one when that fails.</p>
+    <div class="cta"><a class="btn" href="#start">Start now</a><a href="https://github.com/crabxmz/hover_payment_orchestration_platform">View on GitHub</a></div>
+  </div>
+  <div class="board" role="group" aria-label="Routing example">
+    <div class="picks" id="picks"></div>
+    <div class="yard"><div class="from"><b id="amt"></b><span id="who"></span></div><svg id="rails" aria-hidden="true"></svg><ul class="to" id="to"></ul></div>
+    <div class="said"><p id="said" aria-live="polite"></p><small>Example with made-up approval rates and fees. The rules are the ones Hover uses.</small></div>
+  </div>
+</div></section>
+
+<style>
+.facts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));border-top:2px solid var(--ink);margin-top:clamp(40px,5vw,64px)}
+.facts li{padding:22px 20px 0 0}.facts b{display:block;font-size:clamp(40px,5.4vw,72px);font-weight:800;letter-spacing:-.05em;line-height:1}
+.facts span{display:block;margin-top:8px;color:var(--soft);max-width:22ch}
+@media(max-width:760px){.facts{grid-template-columns:repeat(2,minmax(0,1fr))}}
+</style>
+<section class="band"><div class="in">
+  <h2 style="max-width:22ch">Connect once. Add a channel by adding its keys.</h2>
+  <p class="lead">Every provider has its own words for a charge, its own webhooks and its own surprises. Hover turns them into one set of calls, so your code stays the same when your providers change.</p>
+  <ul class="facts">
+    <li><b>20</b><span>payment channels, plus a simulator that needs no account</span></li>
+    <li><b>228</b><span>automated tests, run on SQLite and Postgres</span></li>
+    <li><b>1</b><span>outside code package, the Postgres driver</span></li>
+    <li><b>7</b><span>database tables, on Postgres or SQLite</span></li>
+  </ul>
+</div></section>
+
+<style>
+#payments{background:var(--lilac)}
+.verbs{margin-top:44px;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:2px;background:var(--ink);border:2px solid var(--ink)}
+.verbs li{background:#fff;padding:24px 22px 30px}.verbs p{margin-top:8px;color:var(--soft)}
+@media(max-width:980px){.verbs{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:560px){.verbs{grid-template-columns:minmax(0,1fr)}}
+</style>
+<section class="band" id="payments"><div class="in">
+  <h2>The whole life of a payment</h2>
+  <p class="lead">The same four actions work at each channel, as far as that channel supports them.</p>
+  <ul class="verbs">
+    <li><h3>Take a payment</h3><p>Charge at once, or hold the amount and collect it later, in full or in part.</p></li>
+    <li><h3>Refund it</h3><p>All of it or any part, several times. Hover never refunds more than was paid.</p></li>
+    <li><h3>Void it</h3><p>Cancel before the money is collected, so the customer never sees a charge.</p></li>
+    <li><h3>Answer a chargeback</h3><p>See disputes from all channels in one list. Send evidence, or accept the loss.</p></li>
+  </ul>
+</div></section>
+
+<style>
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin:34px 0 8px}
+.chips button{border-color:var(--ink)}.chips button[aria-pressed=true]{background:var(--ink);color:#fff}
+#grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));column-gap:28px}
+#grid li{border-bottom:1.5px solid var(--line);padding:18px 0;transition:opacity .2s}
+#grid li.off{opacity:.22}#grid b{display:block;font-size:22px;letter-spacing:-.02em;line-height:1.2}
+#grid span{display:block;font-size:15px;color:var(--soft);margin-top:3px}
+@media(max-width:1000px){#grid{grid-template-columns:repeat(3,minmax(0,1fr))}}@media(max-width:680px){#grid{grid-template-columns:repeat(2,minmax(0,1fr));column-gap:18px}#grid b{font-size:19px}}
+</style>
+<section class="band" id="channels"><div class="in">
+  <h2>Payment channels, from São Paulo to Jakarta</h2>
+  <p class="lead">Pick where you sell to see the channels often used there. Names belong to their owners; you need your own account with each.</p>
+  <div class="chips" id="chips" role="group" aria-label="Sell to"></div>
+  <ul id="grid"></ul>
+</div></section>
+
+<style>
+#checkout{background:var(--sun)}
+.shot{background:var(--ink);padding:clamp(24px,5vw,64px) clamp(20px,6vw,80px) 0;border-radius:4px;overflow:hidden}
+.shot img{display:block;width:100%;max-width:400px;margin:auto;height:auto;border-radius:8px 8px 0 0}
+figcaption{font-size:15px;margin-top:10px}
+.pts{margin-top:28px;border-top:2px solid var(--ink)}.pts li{padding:18px 0;border-bottom:2px solid var(--ink)}.pts p{margin-top:3px}
+</style>
+<section class="band" id="checkout"><div class="in two">
+  <figure><div class="shot"><img src="checkout.png" width="960" height="1242" alt="Hover checkout for 84 euros, offering PayPal, Klarna, Mollie and a simulator"></div><figcaption>The real checkout page in test mode, with a sample order.</figcaption></figure>
+  <div>
+    <h2>A checkout that lives in your own page</h2>
+    <ul class="pts">
+      <li><h3>Two lines of HTML</h3><p>Works in plain HTML, React, Vue and Svelte. Or send customers a link instead.</p></li>
+      <li><h3>Your button color</h3><p>Set the accent, and hide the order summary if your page already shows it.</p></li>
+      <li><h3>Only options that work</h3><p>Channels that cannot take the currency or country are left out.</p></li>
+      <li><h3>Card numbers stay away from you</h3><p>Customers type them into the channel’s own form, never into your server.</p></li>
+    </ul>
+  </div>
+</div></section>
+
+<style>
+#mix{background:#fff;border:2px solid var(--ink);border-radius:4px;padding:clamp(20px,3vw,36px)}
+#mix label{display:block;font-weight:700}#mix input{width:100%;height:44px;accent-color:var(--ink);margin:4px 0 14px}
+.bar{display:grid;grid-template-columns:92px minmax(0,1fr) 64px;gap:12px;align-items:center;margin-top:12px}
+.bar i{display:block;height:34px;background:var(--lilac)}.bar.win i{background:var(--sun)}.bar b{text-align:right}
+#mix small{display:block;font-size:14px;color:var(--soft);margin-top:16px}
+.tick{margin-top:26px;display:grid;gap:14px}.tick li{padding-left:30px;position:relative}
+.tick li::before{content:"";position:absolute;left:0;top:9px;width:16px;height:7px;border:solid var(--ink);border-width:0 0 3px 3px;transform:rotate(-45deg)}
+</style>
+<section class="band" id="routing"><div class="in two">
+  <div>
+    <h2>Routing that counts fees as well as approvals</h2>
+    <p class="lead">Smart routing ranks channels by the share of each payment you can expect to receive: approval rate, minus what the channel charges.</p>
+    <ul class="tick">
+      <li>Learns from your own last 30 days, by currency and country</li>
+      <li>Follows your rules first: by country, currency, amount or your own labels</li>
+      <li>Splits traffic by percentage to test a new channel</li>
+      <li>Moves a failing channel to the end of the line until it recovers</li>
+      <li>Explains every choice, and can simulate one without charging anyone</li>
+    </ul>
+  </div>
+  <div id="mix">
+    <label for="fee">Stripe’s total fee: <span id="feev"></span></label><input id="fee" type="range" min="1" max="8" step="0.1" value="3.6">
+    <label for="rate">Stripe’s approval rate: <span id="ratev"></span></label><input id="rate" type="range" min="70" max="99" step="1" value="92">
+    <div id="bars" aria-live="polite"></div>
+    <small>Share of the amount you can expect to receive. All numbers are samples; move the sliders to change the order.</small>
+  </div>
+</div></section>
+
+<style>
+#safety{background:var(--ink);color:#fff}#safety .lead{color:#d6cbe5}
+.cases{margin-top:44px;border-top:2px solid var(--sun)}
+.cases li{display:grid;grid-template-columns:minmax(0,4fr) minmax(0,7fr);gap:8px 40px;padding:24px 0;border-bottom:1.5px solid #59466f}
+.cases h3{font-size:24px;color:var(--sun)}.cases p{max-width:62ch}
+@media(max-width:760px){.cases li{grid-template-columns:minmax(0,1fr)}}
+</style>
+<section class="band" id="safety"><div class="in">
+  <h2>No answer is not the same as no</h2>
+  <p class="lead">Most double charges start with a lost reply and a quick retry. Hover treats an unknown result as unknown until the channel says what happened.</p>
+  <ul class="cases">
+    <li><h3>The channel times out</h3><p>The payment stays in processing. No other channel is tried, because the first may already have charged the customer.</p></li>
+    <li><h3>The refund reply is lost</h3><p>The amount stays reserved, so nobody can refund it a second time while the first is unclear.</p></li>
+    <li><h3>The customer clicks twice</h3><p>One attempt runs at a time. The second click cannot start another charge.</p></li>
+    <li><h3>Someone forges a webhook</h3><p>Signatures are checked first. For payments, Hover then asks the channel itself for the current state.</p></li>
+  </ul>
+</div></section>
+
+<style>
+.jobs{margin-top:44px;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:clamp(24px,3vw,44px)}
+.jobs svg{display:block;width:100%;height:auto;margin-bottom:22px}.jobs p{margin-top:8px;color:var(--soft)}
+@media(max-width:820px){.jobs{grid-template-columns:minmax(0,1fr)}.jobs li{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr);gap:20px;align-items:center}.jobs svg{margin:0}}
+</style>
+<section class="band" id="solutions"><div class="in">
+  <h2>Built around how you sell</h2>
+  <ul class="jobs">
+    <li><svg viewBox="0 0 360 220" aria-hidden="true"><path fill="#ffc82e" d="M0 0h360v220H0z"/><path fill="#22103a" d="M110 82h140l-14 118H124z"/><path fill="none" stroke="#22103a" stroke-width="10" d="M146 82V64a34 34 0 0 1 68 0v18"/><path fill="none" stroke="#e3d9ff" stroke-width="9" d="m156 140 18 18 34-38"/></svg><div><h3>Online shops</h3><p>Put the checkout in your page, offer the next card channel after a decline, and refund part of an order.</p></div></li>
+    <li><svg viewBox="0 0 360 220" aria-hidden="true"><path fill="#e3d9ff" d="M0 0h360v220H0z"/><path fill="#22103a" d="M70 60h220v36a16 16 0 0 0 0 32v36H70v-36a16 16 0 0 0 0-32z"/><path stroke="#e3d9ff" stroke-width="4" stroke-dasharray="7 8" d="M222 62v100"/><path stroke="#ffc82e" stroke-width="9" d="M100 94h92M100 124h58"/></svg><div><h3>Travel and bookings</h3><p>Hold the amount when a guest books. Collect it, or part of it, at check-in, or void it if they cancel.</p></div></li>
+    <li><svg viewBox="0 0 360 220" aria-hidden="true"><path fill="#22103a" d="M0 0h360v220H0z"/><circle cx="180" cy="110" r="72" fill="#ffc82e"/><path fill="none" stroke="#22103a" stroke-width="5" d="M108 110h144M180 38c-44 40-44 104 0 144 44-40 44-104 0-144z"/><path fill="none" stroke="#e3d9ff" stroke-width="6" d="M44 170C90 20 270 20 316 170"/><circle cx="44" cy="172" r="11" fill="#e3d9ff"/><circle cx="316" cy="172" r="11" fill="#e3d9ff"/></svg><div><h3>Selling across borders</h3><p>Send Brazil to a Brazilian channel and Indonesia to an Indonesian one, with a rule for each country.</p></div></li>
+  </ul>
+</div></section>
+
+<style>
+#developers{background:var(--lilac)}
+.tabs{display:flex;flex-wrap:wrap;gap:0 4px}
+.tabs button{font:inherit;font-weight:500;min-height:46px;padding:0 16px;border:0;background:none;color:inherit;cursor:pointer;border-radius:4px 4px 0 0}
+.tabs button[aria-selected=true]{background:var(--ink);color:#fff;font-weight:700}
+.code{background:var(--ink);color:#fff;border-radius:0 4px 4px 4px;position:relative}
+.code pre{margin:0;padding:26px 24px 30px;overflow-x:auto;font:15px/1.65 ui-monospace,Menlo,Consolas,monospace;min-height:290px}
+.code button{font:inherit;font-size:15px;font-weight:700;min-height:44px;padding:0 18px;border:0;background:var(--sun);color:var(--ink);cursor:pointer;margin:0 0 20px 24px;border-radius:4px}
+</style>
+<section class="band" id="developers"><div class="in two">
+  <div>
+    <h2>Small enough to read in an afternoon</h2>
+    <p class="lead">TypeScript that Node runs directly, with no build step and no web framework. If you know Stripe’s API, you know most of this one.</p>
+    <ul class="tick">
+      <li>One file per channel, against one shared contract</li>
+      <li>Test and live keys never mix</li>
+      <li>Repeat any request safely with an idempotency key</li>
+      <li>A command that checks each channel on its real sandbox</li>
+    </ul>
+    <p style="margin-top:28px;font-weight:700"><a href="https://github.com/crabxmz/hover_payment_orchestration_platform#api">Read the API reference</a></p>
+  </div>
+  <div><div class="tabs" role="tablist" aria-label="Code samples" id="tabs"></div><div class="code"><pre id="code" role="tabpanel" tabindex="0"></pre><button id="copy" type="button">Copy code</button></div></div>
+</div></section>
+
+<style>
+.proof{margin-top:40px;border-top:2px solid var(--ink)}
+.proof li{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,9fr);gap:4px 32px;padding:20px 0;border-bottom:1.5px solid var(--line);align-items:baseline}
+.proof b{font-size:26px;letter-spacing:-.02em;line-height:1.2}
+@media(max-width:680px){.proof li{grid-template-columns:minmax(0,1fr)}}
+</style>
+<section class="band" id="tested"><div class="in">
+  <h2>What has been tested, and what has not</h2>
+  <p class="lead">“Supported” can mean many things. This is what ran against the providers’ real sandboxes. No live money has moved yet.</p>
+  <ul class="proof">
+    <li><b>Stripe</b><span>Payments, 3D Secure, refunds and a chargeback, plus seven local and wallet methods</span></li>
+    <li><b>Airwallex</b><span>Payments, 3D Secure, declines, capture later, void. Refunds were accepted and are waiting to settle</span></li>
+    <li><b>PayPal</b><span>Payments, refunds and declines with a test card. No buyer has paid on its page yet</span></li>
+    <li><b>Google Pay</b><span>Payment, decline and refund with a test token, not yet with a real wallet</span></li>
+    <li><b>The other 16</b><span>Their servers were reached, but without an account. Payment calls ran only against our own stand-ins, so check them with your keys first</span></li>
+  </ul>
+  <p class="lead">Not included: storing cards, subscriptions, splitting payouts between sellers, and webhooks to your own server.</p>
+</div></section>
+
+<style>
+#start{background:var(--sun)}
+.steps{counter-reset:s;display:grid;gap:0;border-top:2px solid var(--ink)}
+.steps li{counter-increment:s;display:grid;grid-template-columns:44px minmax(0,1fr);padding:18px 0;border-bottom:2px solid var(--ink)}
+.steps li::before{content:counter(s);font-size:26px;font-weight:800;line-height:1.1}
+.steps code{display:block;margin-top:8px;background:var(--ink);color:#fff;padding:10px 14px;border-radius:4px;font:15px/1.5 ui-monospace,Menlo,Consolas,monospace;overflow-wrap:anywhere}
+</style>
+<section class="band" id="start"><div class="in two">
+  <div><h2>Take a test payment today</h2><p class="lead" style="color:inherit">The simulator is built in, so you can try payments, declines and refunds before you sign up with anyone.</p><p style="margin-top:28px"><a class="btn" href="https://github.com/crabxmz/hover_payment_orchestration_platform#start">Open the setup guide</a></p></div>
+  <ol class="steps" style="margin:0;padding:0;list-style:none">
+    <li><div><h3>Get the code</h3><code>git clone https://github.com/crabxmz/hover_payment_orchestration_platform</code></div></li>
+    <li><div><h3>Copy the settings, then set TEST_API_KEY in .env</h3><code>cp .env.example .env</code></div></li>
+    <li><div><h3>Start it</h3><code>npm install &amp;&amp; npm start</code></div></li>
+  </ol>
+</div></section>
+</main>
+
+<style>
+footer{background:var(--ink);color:#fff;padding:64px 0 36px}
+.cols{display:grid;grid-template-columns:2fr repeat(4,minmax(0,1fr));gap:36px 28px}
+.cols h3{font-size:16px;color:var(--sun);margin-bottom:8px}.cols li a{display:inline-flex;min-height:36px;align-items:center;text-decoration:none}.cols li a:hover{text-decoration:underline}
+.legal{margin-top:48px;padding-top:22px;border-top:1.5px solid #59466f;font-size:15px;color:#c9bcdb}
+@media(max-width:900px){.cols{grid-template-columns:repeat(2,minmax(0,1fr))}.cols>:first-child{grid-column:1/-1}}
+</style>
+<footer><div class="in"><div class="cols">
+  <div><a class="logo" href="#home"><svg viewBox="0 0 30 30" fill="none" stroke="#ffc82e" stroke-width="4" aria-hidden="true"><path d="M2 15h8c6 0 5-9 11-9h7M10 15c6 0 5 9 11 9h7"/></svg>Hover</a><p style="margin-top:12px;max-width:28ch;color:#d6cbe5">Payment orchestration you can read, run and change yourself.</p></div>
+  <div><h3>Products</h3><ul><li><a href="#payments">Payments</a></li><li><a href="#checkout">Checkout</a></li><li><a href="#routing">Smart routing</a></li><li><a href="#safety">Double-charge protection</a></li></ul></div>
+  <div><h3>Solutions</h3><ul><li><a href="#solutions">Online shops</a></li><li><a href="#solutions">Travel and bookings</a></li><li><a href="#solutions">Cross-border</a></li></ul></div>
+  <div><h3>Developers</h3><ul><li><a href="#developers">Code samples</a></li><li><a href="https://github.com/crabxmz/hover_payment_orchestration_platform#api">API reference</a></li><li><a href="https://github.com/crabxmz/hover_payment_orchestration_platform/blob/main/docs/adding-a-channel.md">Add a channel</a></li></ul></div>
+  <div><h3>Resources</h3><ul><li><a href="#channels">Channels</a></li><li><a href="#tested">Test results</a></li><li><a href="https://github.com/crabxmz/hover_payment_orchestration_platform">GitHub</a></li></ul></div>
+</div><p class="legal">Hover is not affiliated with the payment providers named here. Their names are trademarks of their owners.</p></div></footer>
+
+<script>
+{
+const $ = (id) => document.getElementById(id);
+const press = (box, on) => box.querySelectorAll('button').forEach((b, i) => b.setAttribute('aria-pressed', i === on));
+
+// --- Routing board. Rows: Stripe, Adyen, Airwallex, Mercado Pago, dLocal
+const names = ['Stripe', 'Adyen', 'Airwallex', 'Mercado Pago', 'dLocal'];
+const good = '#5fe0a4', bad = '#ff8f78', wait = '#ffc82e';
+const usual = ['You keep 88.7%', 'You keep 90.1%', 'You keep 87.1%', 'Not for US dollars', 'Lower ranked'];
+const runs = [
+  { name: 'Card in the US', amt: '$42.00', who: 'Card, United States', rest: usual, hops: [[1, good, 'Paid']],
+    said: 'Adyen wins: 94% approved, minus a 4.1% fee, leaves the largest share of the money.' },
+  { name: 'Bank says no', amt: '$42.00', who: 'Card, United States', rest: usual, hops: [[1, bad, 'Declined by bank'], [0, good, 'Paid']],
+    said: 'Another bank connection may see this decline differently, so the next channel gets a try. It needs a card token for that channel; otherwise the customer enters the card again.' },
+  { name: 'Customer in Brazil', amt: 'R$240.00', who: 'Card, Brazil', rest: ['Not in this rule', 'Not in this rule', 'Not in this rule', 'First in the rule', 'Next in the rule'], hops: [[3, good, 'Paid']],
+    said: 'Your rule “Brazil goes local” decides before any ranking does.' },
+  { name: 'Stolen card', amt: '$42.00', who: 'Card, United States', rest: usual, hops: [[1, bad, 'Stolen card']],
+    said: 'Hover stops here. Every other channel would say the same, and repeated tries look like fraud.' },
+  { name: 'No answer', amt: '$42.00', who: 'Card, United States', rest: usual, hops: [[1, wait, 'Waiting']],
+    said: 'The charge may have gone through. Hover keeps asking about it when you sync, and never charges the card anywhere else meanwhile.' },
+];
+const rail = (i) => { // from the payment to the middle of row i, in the drawing's own pixels
+  const w = $('rails').clientWidth, h = $('rails').clientHeight, y = (i + 0.5) * h / 5;
+  return `M0 ${h / 2}C${w * 0.55} ${h / 2} ${w * 0.45} ${y} ${w} ${y}`;
+};
+let turn = 0;
+const still = matchMedia('(prefers-reduced-motion:reduce)').matches;
+const play = async (n) => {
+  const me = ++turn, r = runs[n];
+  press($('picks'), n);
+  $('amt').textContent = r.amt; $('who').textContent = r.who; $('said').textContent = r.said;
+  $('to').innerHTML = names.map((x, i) => `<li><b>${x}</b><span>${r.rest[i]}</span></li>`).join('');
+  $('rails').innerHTML = names.map((_, i) => `<path data-i="${i}" d="${rail(i)}"/>`).join('');
+  for (const [i, c, t] of r.hops) {
+    $('rails').insertAdjacentHTML('beforeend', `<path class="go" data-i="${i}" pathLength="1" style="--c:${c}" d="${rail(i)}"/>`);
+    if (still) $('rails').lastChild.style.strokeDashoffset = 0;
+    else await new Promise((ok) => setTimeout(ok, 700));
+    if (me !== turn) return;
+    const li = $('to').children[i];
+    li.className = 'hit'; li.style.setProperty('--c', c); li.lastChild.textContent = t;
+    if (!still) await new Promise((ok) => setTimeout(ok, 450));
+    if (me !== turn) return;
+  }
+};
+$('picks').innerHTML = runs.map((r) => `<button type="button">${r.name}</button>`).join('');
+$('picks').querySelectorAll('button').forEach((b, i) => b.addEventListener('click', () => play(i)));
+play(1);
+addEventListener('resize', () => $('rails').querySelectorAll('path').forEach((x) => x.setAttribute('d', rail(+x.dataset.i))));
+
+// --- Channels
+const own = 'Card form in your checkout', page = 'Payment page of its own';
+const all = 'NA EU LA AF AS';
+const channels = [['Stripe', own, 'NA EU AS'], ['Adyen', page, all], ['Airwallex', page, 'NA EU AS'], ['Checkout.com', page, 'NA EU AS'], ['PayPal', page, 'NA EU LA AS'],
+  ['Apple Pay', 'Charged by Stripe or Yuno', 'NA EU AS'], ['Google Pay', 'Charged by Stripe', all], ['Worldpay', page, 'NA EU'], ['Square', page, 'NA'], ['Klarna', page, 'NA EU'], ['Mollie', page, 'EU'],
+  ['Yuno', own, 'LA'], ['Mercado Pago', page, 'LA'], ['dLocal', page, 'LA AF AS'], ['Paystack', page, 'AF'], ['Flutterwave', page, 'AF'],
+  ['Alipay', page, 'AS'], ['Razorpay', page, 'AS'], ['Xendit', page, 'AS'], ['Rapyd', page, 'EU AS LA']];
+const places = [['Everywhere', ''], ['North America', 'NA'], ['Europe', 'EU'], ['Latin America', 'LA'], ['Africa', 'AF'], ['Asia', 'AS']];
+$('grid').innerHTML = channels.map(([n, how]) => `<li><b>${n}</b><span>${how}</span></li>`).join('');
+$('chips').innerHTML = places.map(([n]) => `<button type="button">${n}</button>`).join('');
+const pick = (k) => { press($('chips'), k); [...$('grid').children].forEach((li, i) => li.classList.toggle('off', !channels[i][2].includes(places[k][1]))); };
+$('chips').querySelectorAll('button').forEach((b, i) => b.addEventListener('click', () => pick(i)));
+pick(0);
+
+// --- Expected share: approval rate x (1 - cost), as in src/core/routing.ts
+const rank = () => {
+  const fee = +$('fee').value, rate = +$('rate').value;
+  $('feev').textContent = fee.toFixed(1) + '%'; $('ratev').textContent = rate + '%';
+  const rows = [['Stripe', rate, fee], ['Adyen', 94, 4.1], ['Airwallex', 90, 3.2]].map(([n, r, f]) => [n, r * (1 - f / 100)]).sort((a, b) => b[1] - a[1]);
+  $('bars').innerHTML = rows.map(([n, s], i) => `<div class="bar${i ? '' : ' win'}"><span>${n}</span><i style="width:${s}%"></i><b>${s.toFixed(1)}%</b></div>`).join('');
+};
+$('fee').addEventListener('input', rank); $('rate').addEventListener('input', rank); rank();
+
+// --- Code samples
+const samples = {
+  'Create a payment': `curl localhost:8080/v1/payments \\
+  -H "Authorization: Bearer $TEST_API_KEY" \\
+  -d '{
+    "amount": 1050,
+    "currency": "USD",
+    "description": "Order 7"
+  }'
+
+# The answer holds a checkout_url.
+# Send your customer there, or embed it.`,
+  'Embed': `<hover-checkout url="CHECKOUT_URL"></hover-checkout>
+<script src="https://pay.example.com/assets/embed.js"><\/script>
+<script>
+  document.querySelector('hover-checkout')
+    .addEventListener('paid', (e) =>
+      location.assign('/thanks?payment=' + e.detail.payment));
+<\/script>`,
+  'Routing rules': `curl -X PUT localhost:8080/v1/routing \\
+  -H "Authorization: Bearer $TEST_API_KEY" \\
+  -d '{
+    "rules": [{
+      "name": "Brazil goes local",
+      "when": { "country": ["BR"] },
+      "route": ["mercado_pago", "dlocal"]
+    }],
+    "default": { "strategy": "smart" }
+  }'`,
+  'Refund': `curl localhost:8080/v1/refunds \\
+  -H "Authorization: Bearer $TEST_API_KEY" \\
+  -H "Idempotency-Key: order-7-refund" \\
+  -d '{
+    "payment": "pay_...",
+    "amount": 500
+  }'`,
+};
+const keys = Object.keys(samples);
+const show = (k) => { $('code').textContent = samples[keys[k]]; $('copy').textContent = 'Copy code'; [...$('tabs').children].forEach((b, i) => { b.setAttribute('aria-selected', i === k); b.tabIndex = i === k ? 0 : -1; }); };
+$('tabs').innerHTML = keys.map((k) => `<button type="button" role="tab" aria-controls="code">${k}</button>`).join('');
+[...$('tabs').children].forEach((b, i, l) => {
+  b.addEventListener('click', () => show(i));
+  b.addEventListener('keydown', (e) => { const d = { ArrowRight: 1, ArrowLeft: -1 }[e.key]; if (d) { const n = (i + d + l.length) % l.length; show(n); l[n].focus(); } });
+});
+show(0);
+$('copy').addEventListener('click', async () => {
+  try { await navigator.clipboard.writeText($('code').textContent); $('copy').textContent = 'Copied'; }
+  catch { $('copy').textContent = 'Select the text to copy it'; }
+});
+
+// --- Menus close on a choice, a click elsewhere, or Escape
+const shut = () => document.querySelectorAll('.top details[open]').forEach((d) => (d.open = false));
+document.addEventListener('click', (e) => { if (!e.target.closest('.top details') || e.target.closest('.drop a')) shut(); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') shut(); });
+}
+</script>
+</body>
+</html>

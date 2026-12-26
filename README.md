@@ -192,7 +192,7 @@ The checkout hides a channel that does not take the payment's currency, lacks a 
 Good to know:
 
 - **PayPal** money moves only when we collect it after the customer's approval. That happens when they come back, on the webhook, or on `sync`.
-- **Adyen** reports results only by webhook, so set it up first..
+- **Adyen** reports results only by webhook, so set it up first.
 - **Airwallex** uses its Checkout Sessions. Refunds stay `pending` until Airwallex has settled them. Subscribe the webhook to `checkout_session.*`, `payment_intent.*`, `refund.*` and `payment_dispute.*`.
 - **Checkout.com, Worldpay, Rapyd, dLocal, Paystack, Flutterwave:** an open payment page cannot be closed from outside. Until it is paid or expires, the customer cannot switch to another channel for that payment. This prevents double charges.
 - **Razorpay, Worldpay, Paystack, Flutterwave** cannot tell a repeated refund request from a new one. If the reply to a refund is lost, we do not send it again; check their dashboard.
@@ -226,6 +226,7 @@ src/core/       payments, refunds, disputes, webhooks: the rules, once; routing.
 src/app.ts      HTTP API and checkout endpoints
 src/db.ts       SQLite and Postgres
 public/         the checkout page; channels/ holds plugins, one shared by all hosted pages
+site/           the product website: static files, ready for any web host
 ```
 
 - **An unanswered request is never treated as a failure.** After a timeout the payment stays `processing` and a refund stays `pending`, with its amount reserved, until the channel says what happened.
