@@ -1,5 +1,27 @@
 import { rest } from './http.ts';
+import type { ChannelErrorKind } from '../errors.ts';
 import type { ChannelDefinition, ChannelPayment } from './types.ts';
+
+/** Klarna answers 403 for three very different things. */
+function explain(b: any): { code?: string; message?: string; kind?: ChannelErrorKind } {
+  const code = b?.error_code;
+  const message = b?.error_messages?.filter(Boolean).join('; ') || b?.error_message || undefined;
+  if ((code === 'INVALID_OPERATION' && !message) || code === 'MERCHANT_INACTIVE')
+    return { code, kind: 'auth', message: 'The Klarna login works, but the account may not take payments yet. Turn on Klarna Payments in the Klarna portal or ask Klarna support' };
+  if (code === 'REJECTED') return { code, kind: 'declined', message: message ?? 'Klarna declined the payment' };
+  if (/NOT_ALLOWED$/.test(code)) return { code, kind: 'invalid', message: message ?? 'Klarna does not allow this for the order' };
+  return { code, message };
+}
+
+/** An order exists once the customer has been approved. */
+function fromOrder(o: any): ChannelPayment {
+  const reference = o.order_id;
+  if (o.fraud_status === 'REJECTED') return { reference, status: 'failed', error: { code: 'fraud_rejected', message: 'Klarna could not approve the payment' } };
+  if (o.captured_amount > 0) return { reference, status: 'succeeded', captured: o.captured_amount };
+  if (o.status === 'CANCELLED' || o.status === 'EXPIRED' || o.status === 'CLOSED') return { reference, status: 'canceled' };
+  if (o.fraud_status === 'PENDING') return { reference, status: 'processing' };
+  return { reference, status: 'approved' };
+}
 
 export const klarna: ChannelDefinition = {
   id: 'klarna',
@@ -17,12 +39,16 @@ export const klarna: ChannelDefinition = {
     if (region === undefined) throw new Error('Klarna region must be eu, na or oc');
     const base = `https://api${region}${mode === 'live' ? '' : '.playground'}.klarna.com`;
     const auth = `Basic ${Buffer.from(`${config.username}:${config.password}`).toString('base64')}`;
-    const send = rest('Klarna', base, () => ({ authorization: auth }), (b) => ({ code: b?.error_code, message: b?.error_messages?.join('; ') ?? b?.error_message }));
+    const send = rest('Klarna', base, () => ({ authorization: auth }), explain);
+    const order = (id: string) => send('GET', `/ordermanagement/v1/orders/${id}`);
+    const once = (key: string) => ({ headers: { 'klarna-idempotency-key': key } });
 
-    function toPayment(s: any, reference: string): ChannelPayment {
+    async function toPayment(s: any, reference: string): Promise<ChannelPayment> {
       switch (s.status) {
-        case 'COMPLETED':
-          return s.order_id ? { reference: s.order_id, status: 'succeeded' } : { reference, status: 'processing' };
+        case 'COMPLETED': {
+          const o = s.order_id && (await order(s.order_id));
+          return o ? fromOrder(o) : { reference, status: 'processing' };
+        }
         case 'CANCELLED':
         case 'FAILED':
         case 'DISABLED':
@@ -48,21 +74,31 @@ export const klarna: ChannelDefinition = {
         const page = await send('POST', '/hpp/v1/sessions', {
           payment_session_url: `${base}/payments/v1/sessions/${session.session_id}`,
           merchant_urls: { success: p.returnUrl, cancel: p.returnUrl, back: p.returnUrl, failure: p.returnUrl, error: p.returnUrl, status_update: `${webhookUrl}?attempt=${encodeURIComponent(p.attempt)}` },
-          options: { place_order_mode: 'CAPTURE_ORDER' },
+          options: { place_order_mode: p.capture ? 'CAPTURE_ORDER' : 'PLACE_ORDER' },
         });
         return { reference: page.session_id, status: 'requires_action', nextAction: { type: 'redirect', url: page.redirect_url } };
       },
       async retrieve(reference) {
         const s = await send('GET', `/hpp/v1/sessions/${reference}`);
-        return s && toPayment(s, reference);
+        if (s) return toPayment(s, reference);
+        const o = await order(reference); // paid: the reference is the order by now
+        return o && fromOrder(o);
       },
-      async void({ reference }) {
-        await send('DELETE', `/hpp/v1/sessions/${reference}`);
+      async capture({ reference, amount, key }) {
+        await send('POST', `/ordermanagement/v1/orders/${reference}/captures`, { captured_amount: amount }, once(key));
+        // Free what is left of the customer's credit. It would expire by itself, so a failure here does not matter.
+        const o = await order(reference).catch(() => null);
+        if (o?.remaining_authorized_amount > 0) await send('POST', `/ordermanagement/v1/orders/${reference}/release-remaining-authorization`, undefined, once(`${key}:release`)).catch(() => {});
+        return { reference, status: 'succeeded', captured: amount };
+      },
+      async void({ reference, key }) {
+        if (await send('GET', `/hpp/v1/sessions/${reference}`)) await send('DELETE', `/hpp/v1/sessions/${reference}`);
+        else await send('POST', `/ordermanagement/v1/orders/${reference}/cancel`, undefined, once(key));
         return { reference, status: 'canceled' };
       },
       async refund(r) {
         // Klarna answers 201 without a body; from then on the refund is done.
-        await send('POST', `/ordermanagement/v1/orders/${r.paymentReference}/refunds`, { refunded_amount: r.amount, reference: r.refundId }, { headers: { 'klarna-idempotency-key': r.refundId } });
+        await send('POST', `/ordermanagement/v1/orders/${r.paymentReference}/refunds`, { refunded_amount: r.amount, reference: r.refundId }, once(r.refundId));
         return { reference: r.refundId, status: 'succeeded' };
       },
       parseWebhook(raw) {

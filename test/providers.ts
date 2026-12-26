@@ -236,6 +236,7 @@ export const providers: Provider[] = [
       if (p === '/hpp/v1/sessions') return { status: 201, body: { session_id: s.page, redirect_url: 'https://pay.playground.klarna.com/x' } };
       if (c.method === 'DELETE') return (s.closed = true), { body: null };
       if (p.endsWith(s.page)) return { body: { session_id: s.page, status: s.paid ? 'COMPLETED' : s.ended ? 'FAILED' : 'WAITING', order_id: s.paid ? s.pay : undefined } };
+      if (p === `/ordermanagement/v1/orders/${s.pay}`) return { body: { order_id: s.pay, status: 'CAPTURED', fraud_status: 'ACCEPTED', captured_amount: s.amount, remaining_authorized_amount: 0 } };
       if (p.endsWith(`${s.pay}/refunds`)) return back(s, j(c).refunded_amount), { status: 201, body: null };
       return no;
     },

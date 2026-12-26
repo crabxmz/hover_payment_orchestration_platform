@@ -250,3 +250,53 @@ test('airwallex: capture later, and a repeated request is not a failure', async 
   const done = (await s.post(`/v1/payments/${p.id}/capture`, { amount: 3000 })).body;
   assert.deepEqual([done.status, done.amount_captured], ['succeeded', 3000]);
 });
+
+test('klarna: capture later, void, and what its three kinds of 403 mean', async () => {
+  let mode = '';
+  let paid = false;
+  const o = { order_id: 'ord', status: 'AUTHORIZED', fraud_status: 'ACCEPTED', captured_amount: 0, remaining_authorized_amount: 4200 };
+  const seen: string[] = [];
+  let deny: string | undefined;
+  const s = await boot({ KLARNA_TEST_USERNAME: 'a', KLARNA_TEST_PASSWORD: 'b' }, (c) => {
+    const p = c.url.pathname;
+    const body = c.body ? JSON.parse(c.body) : {};
+    if (c.method !== 'GET') seen.push(`${c.method} ${p}`);
+    if (deny && c.method === 'POST') return { status: 403, body: { error_code: deny, error_messages: [''] } };
+    if (p === '/payments/v1/sessions') return { body: { session_id: 'kp' } };
+    if (p === '/hpp/v1/sessions') return ((mode = body.options.place_order_mode), (paid = false), { status: 201, body: { session_id: 'page', redirect_url: 'https://pay.test/x' } });
+    if (p === '/hpp/v1/sessions/page') return { body: { status: paid ? 'COMPLETED' : 'WAITING', order_id: paid ? 'ord' : undefined, redirect_url: 'https://pay.test/x' } };
+    if (p === '/ordermanagement/v1/orders/ord') return { body: o };
+    if (p.endsWith('/captures')) return Object.assign(o, { status: 'PART_CAPTURED', captured_amount: body.captured_amount, remaining_authorized_amount: 4200 - body.captured_amount }), { status: 201, body: null };
+    if (/\/(cancel|release-remaining-authorization|refunds)$/.test(p)) return { status: 201, body: null };
+    return { status: 404, body: {} };
+  });
+  const authorize = async () => {
+    const p = (await s.post('/v1/payments', { amount: 4200, currency: 'USD', country: 'US', capture_method: 'manual', channel: 'klarna' })).body;
+    assert.deepEqual([p.status, mode], ['requires_action', 'PLACE_ORDER'], JSON.stringify(p));
+    paid = true;
+    const held = (await s.post(`/v1/payments/${p.id}/sync`)).body;
+    assert.deepEqual([held.status, held.amount_captured, held.reference], ['authorized', 0, 'ord']);
+    return p.id as string;
+  };
+  const a = await authorize();
+  assert.equal((await s.post(`/v1/payments/${a}/void`)).body.status, 'canceled');
+  assert.equal(seen.at(-1), 'POST /ordermanagement/v1/orders/ord/cancel');
+
+  const b = await authorize();
+  const done = (await s.post(`/v1/payments/${b}/capture`, { amount: 3000 })).body;
+  assert.deepEqual([done.status, done.amount_captured], ['succeeded', 3000]);
+  assert.equal(seen.at(-1), 'POST /ordermanagement/v1/orders/ord/release-remaining-authorization');
+  assert.equal((await s.post(`/v1/payments/${b}/sync`)).body.amount_captured, 3000);
+
+  // Klarna will not refund: the amount is free again and nothing was paid back.
+  deny = 'REFUND_NOT_ALLOWED';
+  const refused = await s.post('/v1/refunds', { payment: b, amount: 1000 });
+  assert.match(JSON.stringify(refused.body), /REFUND_NOT_ALLOWED/);
+  assert.equal((await s.get(`/v1/payments/${b}`)).body.amount_refunded, 0);
+  deny = undefined;
+  assert.equal((await s.post('/v1/refunds', { payment: b, amount: 3000 })).body.status, 'succeeded');
+
+  deny = 'INVALID_OPERATION';
+  const off = await s.post('/v1/payments', { amount: 4200, currency: 'USD', country: 'US', channel: 'klarna' });
+  assert.match(JSON.stringify(off.body), /login works, but the account may not take payments/);
+});
