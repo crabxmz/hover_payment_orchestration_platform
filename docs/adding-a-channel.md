@@ -46,6 +46,7 @@ Rules that keep money safe:
 6. Set `resendRefunds: false` and pass `retry: false` if the channel ignores idempotency keys on refunds.
 7. Convert amounts with `toDecimal` and `fromDecimal` if the channel uses decimals.
 8. For recurring payments, set `recurring: true` and handle `p.recurring`: after `first`, return a `recurringToken`; for `repeat`, charge that token and never ask the customer anything.
+9. If the channel can request a 3D Secure challenge, set `threeDSecure: true` and pass it on when `p.challenge` is set.
 
 ## 2. Register it
 

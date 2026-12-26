@@ -16,8 +16,9 @@ import { timedId } from './ids.ts';
  * halfway. A delivery is repeated until the server answers 2xx, which means: at least once, in no fixed order.
  */
 export const WEBHOOK_EVENTS = [
-  'payment.created', 'payment.requires_action', 'payment.processing', 'payment.authorized', 'payment.partially_captured', 'payment.succeeded', 'payment.failed', 'payment.canceled',
+  'payment.created', 'payment.requires_action', 'payment.processing', 'payment.authorized', 'payment.partially_captured', 'payment.succeeded', 'payment.failed', 'payment.reopened', 'payment.canceled',
   'refund.created', 'refund.succeeded', 'refund.failed',
+  'fund_return.created', 'fund_return.reversed',
   'dispute.created', 'dispute.updated', 'dispute.evidence_saved', 'dispute.evidence_submitted', 'dispute.accepted', 'dispute.closed',
   'subscription.created', 'subscription.activated', 'subscription.renewed', 'subscription.payment_failed', 'subscription.updated', 'subscription.canceled', 'subscription.ended',
 ] as const;

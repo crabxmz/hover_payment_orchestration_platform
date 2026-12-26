@@ -30,6 +30,8 @@ jobs:
       # Fonts are smoothed differently here than where the pictures were taken, so this checks layout and use, not pixels.
       - run: npm run test:visual
         env: { VISUAL_BASELINE: ci }
+      - run: npm run test:e2e
+        if: always()
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: screens, path: test/visual/output }
+        with: { name: screens, path: test/*/output }

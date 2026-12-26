@@ -22,7 +22,7 @@
 (() => {
   if (customElements.get('hover-checkout')) return;
   const LOAD_TIMEOUT = 15000;
-  const EVENTS = ['ready', 'paid', 'failed', 'processing', 'canceled', 'error'];
+  const EVENTS = ['ready', 'paid', 'failed', 'processing', 'canceled', 'reopened', 'error'];
 
   class HoverCheckout extends HTMLElement {
     static observedAttributes = ['url', 'accent', 'hide-summary'];

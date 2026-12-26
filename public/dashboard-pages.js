@@ -24,7 +24,7 @@ export function makePages(d) {
     approved: ['Approved', 'good'], declined: ['Declined', 'bad'], error: ['Channel trouble', 'bad'], rejected: ['Refused by channel', 'bad'], abandoned: ['Customer left', 'idle'], open: ['Open', 'wait'],
   };
   const badge = (s) => h('span', { class: `badge ${STATUS[s]?.[1] ?? 'idle'}` }, STATUS[s]?.[0] ?? word(s));
-  const payState = (p) => (p.status === 'requires_payment_method' && !p.channel ? h('span', { class: 'badge idle' }, 'Not started') : p.amount_refunded && p.amount_refunded === p.amount_captured && p.status === 'succeeded' ? h('span', { class: 'badge idle' }, 'Refunded') : p.amount_captured && p.status === 'authorized' ? h('span', { class: 'badge wait' }, 'Partly captured') : badge(p.status));
+  const payState = (p) => (p.amount_returned > 0 && p.amount_returned >= p.amount_captured ? h('span', { class: 'badge bad' }, 'Taken back') : p.status === 'requires_payment_method' && !p.channel ? h('span', { class: 'badge idle' }, 'Not started') : p.amount_refunded && p.amount_refunded + p.amount_returned >= p.amount_captured && p.status === 'succeeded' ? h('span', { class: 'badge idle' }, 'Refunded') : p.amount_captured && p.status === 'authorized' ? h('span', { class: 'badge wait' }, 'Partly captured') : badge(p.status));
   const cardText = (c) => (c?.network ? `${word(c.network)} ${c.funding ?? ''}${c.last4 ? ` ending ${c.last4}` : ''}`.replace('  ', ' ') : null);
   const link = (text, onclick, props = {}) => h('button', { class: 'text', onclick, ...props }, text);
   const REASON = { product_not_received: 'Goods not received', fraudulent: 'Customer says it was not them', duplicate: 'Charged twice', product_unacceptable: 'Goods not as described', credit_not_processed: 'Refund never came', subscription_canceled: 'Subscription was canceled', unrecognized: 'Customer does not recognise it', general: 'No reason given' };
@@ -133,7 +133,7 @@ export function makePages(d) {
       more.hidden = !list.has_more;
       rows.append(...list.data.map((p) => h('tr', { class: 'click', onclick: () => payment(p.id).catch(oops) },
         h('td', {}, h('button', { class: 'text amount', 'aria-label': `Open payment of ${cash(p.amount, p.currency)}` }, cash(p.amount, p.currency)), h('div', { class: 'soft small' }, p.description ?? p.id)),
-        h('td', {}, payState(p), p.amount_refunded > 0 && p.amount_refunded < p.amount_captured && h('div', { class: 'soft small' }, `${cash(p.amount_refunded, p.currency)} refunded`)),
+        h('td', {}, payState(p), p.amount_refunded > 0 && p.amount_refunded < p.amount_captured && h('div', { class: 'soft small' }, `${cash(p.amount_refunded, p.currency)} refunded`), p.amount_returned > 0 && p.amount_returned < p.amount_captured && h('div', { class: 'bad small' }, `${cash(p.amount_returned, p.currency)} taken back`)),
         h('td', {}, p.channel ? d.channelName(p.channel) : h('span', { class: 'soft' }, 'None yet'), p.channels_tried > 1 && h('div', { class: 'soft small' }, `After ${count(p.channels_tried - 1, 'other channel')}`)),
         h('td', {}, cardText(p.card) ?? h('span', { class: 'soft' }, '-'), p.installments && h('div', { class: 'soft small' }, `${p.installments} monthly payments`)),
         h('td', { class: 'soft nowrap', 'data-time': true }, when(p.created)))));
@@ -169,6 +169,9 @@ export function makePages(d) {
       'payment.succeeded': [before ? `Captured${who(e.actor)}` : 'Paid', `${cash(x.amount_captured, c)} collected${x.installments ? `, customer pays in ${x.installments} parts` : ''}`, 'good'],
       'payment.failed': ['Not approved', x.last_error?.message, 'bad'],
       'payment.canceled': [`Canceled${who(e.actor)}`, null, ''],
+      'payment.reopened': [`Hold released${who(e.actor)}`, 'The customer can pay another way in the same checkout', ''],
+      'fund_return.created': [`Money taken back${who(e.actor)}`, `${cash(x.amount, c)}${x.reason === 'chargeback' ? ', chargeback lost' : ', returned by the bank'}. It cannot be refunded any more`, 'bad'],
+      'fund_return.reversed': ['Money given back to you', cash(x.amount, c), 'good'],
       'refund.created': [`Refund of ${cash(x.amount, c)}${who(e.actor)}`, x.reason ? word(x.reason) : null, ''],
       'refund.succeeded': ['Refund completed', cash(x.amount, c), 'good'],
       'refund.failed': ['Refund failed', x.last_error?.message, 'bad'],
@@ -200,7 +203,7 @@ export function makePages(d) {
     const again = () => payment(id).catch(oops);
     const c = p.currency;
     const may = d.me().staff.money;
-    const left = p.amount_captured - p.amount_refunded;
+    const left = Math.max(0, p.amount_captured - p.amount_refunded - p.amount_returned);
     const refund = () => {
       const amount = amountInput(left, c);
       let why = 'requested_by_customer';
@@ -213,9 +216,11 @@ export function makePages(d) {
       const pick = (v, text) => h('label', {}, h('input', { type: 'radio', name: 'final', checked: final === v, onchange: () => (final = v) }), text);
       act(`/dashboard/payments/${id}/capture`, 'Capture this payment', [labeled(`Amount in ${c}, up to ${cash(max, c)}`, amount), p.can.capture_in_parts ? h('div', {}, h('span', { class: 'label' }, 'What about the rest?'), h('div', { class: 'options column' }, pick(true, 'Give the rest back to the customer'), pick(false, 'Keep it on hold, I will capture more later'))) : h('p', { class: 'soft small' }, 'This channel allows one capture. Anything left goes back to the customer.')], 'Capture', () => ({ amount: readAmount(amount, max, c), final }), again);
     };
-    const cancel = () => act(`/dashboard/payments/${id}/void`, p.amount_captured ? 'Release the rest?' : 'Cancel this payment?', h('p', {}, p.amount_captured ? `${cash(p.amount_capturable, c)} is still on hold and goes back to the customer. The ${cash(p.amount_captured, c)} you captured stays yours.` : 'The hold on the customer’s money ends and nothing is collected.'), p.amount_captured ? 'Release the rest' : 'Cancel payment', () => ({}), again, p.amount_captured ? undefined : 'Keep it');
+    let keepOpen = false;
+    const pickOpen = (v, text) => h('label', {}, h('input', { type: 'radio', name: 'open', checked: keepOpen === v, onchange: () => (keepOpen = v) }), text);
+    const cancel = () => act(`/dashboard/payments/${id}/void`, p.amount_captured ? 'Release the rest?' : 'Cancel this payment?', [h('p', {}, p.amount_captured ? `${cash(p.amount_capturable, c)} is still on hold and goes back to the customer. The ${cash(p.amount_captured, c)} you captured stays yours.` : 'The hold on the customer’s money ends and nothing is collected.'), !p.amount_captured && h('div', { class: 'options column' }, pickOpen(false, 'Close the checkout as well'), pickOpen(true, 'Keep the checkout open, so the customer can pay another way'))], p.amount_captured ? 'Release the rest' : 'Cancel payment', () => (p.amount_captured ? {} : { keep_open: keepOpen }), again, p.amount_captured ? undefined : 'Keep it');
     const facts = [
-      ['Amount', cash(p.amount, c)], p.amount_captured > 0 && ['Collected', cash(p.amount_captured, c)], p.amount_capturable > 0 && ['Still on hold', cash(p.amount_capturable, c)], p.amount_refunded > 0 && ['Refunded', cash(p.amount_refunded, c)],
+      ['Amount', cash(p.amount, c)], p.amount_captured > 0 && ['Collected', cash(p.amount_captured, c)], p.amount_capturable > 0 && ['Still on hold', cash(p.amount_capturable, c)], p.amount_refunded > 0 && ['Refunded', cash(p.amount_refunded, c)], p.amount_returned > 0 && ['Taken back by the bank', cash(p.amount_returned, c)],
       ['Channel', p.channel ? d.channelName(p.channel) : 'None yet'], cardText(p.card) && ['Card', cardText(p.card)], p.recurring && ['Recurring', p.recurring === 'first' ? 'First payment; the customer agreed to more' : 'Charged without the customer'], p.card?.issuer_country && ['Issued in', regions.of(p.card.issuer_country)], p.installments && ['Installments', `${p.installments} monthly payments`], p.country && ['Billing country', regions.of(p.country)], ['Description', p.description ?? 'None'], ['Our ID', h('code', { 'data-id': true }, p.id)], p.reference && ['Channel reference', h('code', { 'data-id': true }, p.reference)],
     ].filter(Boolean);
     let paid = false;
@@ -295,7 +300,7 @@ export function makePages(d) {
 
   // ---------------------------------------------------------------- webhooks
 
-  const GROUPS = { payment: 'Payments', refund: 'Refunds', dispute: 'Chargebacks', subscription: 'Subscriptions' };
+  const GROUPS = { payment: 'Payments', refund: 'Refunds', fund_return: 'Money taken back', dispute: 'Chargebacks', subscription: 'Subscriptions' };
   const admin = () => d.me().staff.role === 'admin';
   const wants = (e) => (e.events[0] === '*' ? 'All events' : count(e.events.length, 'event type'));
   /** Which events to send: everything, or picked by kind. */

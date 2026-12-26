@@ -9,7 +9,7 @@ One small payments API in front of many payment channels. Take a payment, refund
 - **Card forms** that send the number straight to the channel, with installments and a choice of brand on dual-branded cards
 - **Recurring payments** and subscriptions with the token a channel returns; no card is stored
 - **Webhooks** to your own server: signed, retried, with a log
-- **Database:** 17 tables, on Postgres, or on SQLite for testing
+- **Database:** 18 tables, on Postgres, or on SQLite for testing
 
 ## Start
 
@@ -57,6 +57,7 @@ List your site in the platform's settings, or browsers will refuse to show it: `
 | `failed` | A try was declined; the customer can try again | `payment`, `message` |
 | `processing` | The bank has not decided yet | `payment` |
 | `canceled` | The payment was canceled | `payment` |
+| `reopened` | You released an authorization and kept the checkout open; it was `paid`, now it is not | `payment` |
 | `error` | The checkout could not be shown | `message` |
 
 It is a standard custom element without dependencies, so it works in plain HTML, Vue and Svelte as is, and in React 19 (`<hover-checkout url={url} onpaid={...} />`; in older versions, add the listener through a ref). It grows with its content. Card details stay in the channel's own frame and never touch your page.
@@ -140,6 +141,7 @@ Set your rules with `PUT /v1/routing`. The first rule that matches decides:
 | `active` | `false` keeps the rule but skips it |
 | `route` | Channels to try, in order |
 | `split` | Divides payments between routes by `weight`. A payment always stays in its group |
+| `three_d_secure` | For cards: `automatic` (the bank decides), `challenge` (always [ask](#3d-secure)) or `after_decline`. Also in `default` |
 | `strategy` | `order` (as written) or `smart` |
 | `costs` | What each channel charges; used by `smart` |
 | `max_attempts` | Channels to try per payment, default 3 |
@@ -209,7 +211,8 @@ Send your key as `Authorization: Bearer <key>`. As with Stripe, the key decides 
 | `POST /v1/payments/:id/confirm` | Pay with `channel`, or let [routing](#smart-routing) choose. Channels with a hosted page answer with `next_action.url`; the others need `payment_method: {token, session?}` |
 | `POST /v1/payments/:id/capture` | Collect an authorized payment, in full or `amount`. With `final: false` the rest stays on hold for [more captures](#capture-in-parts) |
 | `GET /v1/payments/:id/captures` | Each capture so far |
-| `POST /v1/payments/:id/void` | Cancel a payment, or release what has not been captured |
+| `POST /v1/payments/:id/void` | Cancel a payment, or release what has not been captured. With `keep_open: true` the customer can [pay another way](#release-a-hold-and-keep-the-sale) |
+| `POST /v1/payments/:id/returns`, `GET` | Record [money the bank took back](#money-the-bank-takes-back): `amount`, `reference` |
 | `POST /v1/payments/:id/installments` | Installment plans for a card: `channel`, `payment_method: {token}` |
 | `POST /v1/payments/:id/sync` | Ask the channel for the current state |
 | `POST /v1/refunds` | Refund `payment`, in full or `amount`; optional `reason` |
@@ -229,7 +232,7 @@ Send your key as `Authorization: Bearer <key>`. As with Stripe, the key decides 
 | `GET /v1/channels` | What is switched on, what it can do, and its webhook URL |
 | `POST /v1/channels/:id/verify` | Check a channel against its sandbox |
 
-Fields for `POST /v1/payments`: `amount`, `currency`, `capture_method` (`automatic` for a sale, `manual` to authorize now and capture later), `max_installments` (at checkout), `recurring` (`first` or `repeat`), `channels` (limit the choice at checkout), `description`, `country`, `customer` (`email`, `first_name`, `last_name`, `document`), `metadata`, `routing_data`, `return_url`.
+Fields for `POST /v1/payments`: `amount`, `currency`, `capture_method` (`automatic` for a sale, `manual` to authorize now and capture later), `max_installments` (at checkout), `recurring` (`first` or `repeat`), `three_d_secure` (outranks the routing rule), `channels` (limit the choice at checkout), `description`, `country`, `customer` (`email`, `first_name`, `last_name`, `document`), `metadata`, `routing_data`, `return_url`.
 
 **Status:** `requires_payment_method`, `processing`, `requires_action`, `authorized`, `succeeded`, `canceled`. A decline answers HTTP 402 and puts the payment back to `requires_payment_method`, so the customer can try again. Refunds show in `amount_refunded`, which includes pending ones.
 
@@ -250,6 +253,24 @@ The customer types the card on your checkout page, and the number goes from the 
 - **Installments:** allow them for the channel, then set `max_installments` on the payment. The channel says which plans the card gets. With your own token, send `payment_method.installments`.
 
 This usually means the short PCI questionnaire (SAQ A), but your acquirer decides that. Not legal advice.
+
+### 3D Secure
+
+By default the bank decides whether the customer must confirm a card payment. You can ask for it, on the payment or in a routing rule: `challenge` asks every time, `after_decline` once a card was declined for this payment. The second is a middle way: most customers are not bothered, and a second card gets a closer look.
+
+- **It is a request.** The customer's bank has the last word and may approve without asking.
+- **Works with** Stripe, Checkout.com with its public key, and the simulator. While a payment needs it, other card channels are left out, because their pages cannot be told to ask.
+- **Not for wallets**, which check the customer themselves, nor for repeat charges, where nobody is there to confirm.
+
+### Release a hold and keep the sale
+
+`POST /v1/payments/:id/void` with `{"keep_open": true}` gives an authorized amount back without ending the payment. The same `checkout_url` works again, and a checkout page that is still open notices by itself and lets the customer pay another way. Only before the first capture. Some channels, such as Checkout.com, confirm the release by webhook a moment later; until then nothing can be captured or paid. The event is `payment.reopened`.
+
+### Money the bank takes back
+
+When you lose a chargeback, the bank takes the money. It shows in `amount_returned`, with the event `fund_return.created`, and counts like a refund: only what is left can still be refunded, so the customer is not paid twice. If the chargeback is won after all, the amount comes back with `fund_return.reversed`.
+
+Lost chargebacks are counted by themselves for channels that report them. For any other return, such as one your acquirer tells you about by letter, record it with `POST /v1/payments/:id/returns`. The `reference` counts once, so repeating the call is safe.
 
 ### Capture in parts
 
@@ -360,7 +381,7 @@ It runs against the channel's real sandbox. Where the channel has test tokens (S
 
 "Login only" means the real server refused a made-up key as expected. The payment calls were tested against stand-ins of our own (`test/providers.ts`), so run `npm run verify` with your keys before you rely on a channel.
 
-**Newer and not yet run against any real account:** recurring payments at Stripe, Stripe's new card form with brand choice and installments, captures in parts at every channel, and the card forms of Checkout.com and Mercado Pago. They were built from the channels' documentation and tested with stand-ins and the simulator.
+**Newer and not yet run against any real account:** asking for 3D Secure, recurring payments at Stripe, Stripe's new card form with brand choice and installments, captures in parts at every channel, and the card forms of Checkout.com and Mercado Pago. They were built from the channels' documentation and tested with stand-ins and the simulator.
 
 The checkout hides a channel that does not take the payment's currency, lacks a field it needs, or cannot capture later when you ask for that. `GET /v1/channels` lists these limits.
 
@@ -415,11 +436,14 @@ To add a channel, see [docs/adding-a-channel.md](docs/adding-a-channel.md).
 
 `test/scenarios.test.ts` puts every hosted-page channel through the same bad day: triple webhooks, forged webhooks, webhooks that never come, customers who go back or switch channel, declines, outages, rate limits, partial and excess refunds, lost refund replies, and chargebacks.
 
+`npm run test:e2e` runs a drone shop in Brazil through a whole sale, in BRL, USD and CNY: card declined at Stripe, 3D Secure at Checkout.com, authorized, released, Google Pay in the same checkout, captured, partly taken back by the bank, and the rest refunded. The acquirers are stand-ins that keep their own books, which must agree with ours.
+
 `npm run test:visual` uses the dashboard and the checkout in a real browser, on a computer and a phone: it drags rules and channels, captures, refunds, answers a chargeback, imports a file and pays with a dual-branded card. On every page it checks that nothing overflows, overlaps, is cut off, too pale to read or without a name for screen readers, and compares it with the picture in `test/visual/baseline`. After a change you meant to make, run `npm run test:visual -- --update` and look at the pictures before you commit them.
 
 ```sh
 npm run typecheck
 npm test
 npm run test:visual     # needs Chrome
+npm run test:e2e        # needs Chrome
 TEST_DATABASE_URL=postgres://user:password@localhost/hover_test npm test
 ```

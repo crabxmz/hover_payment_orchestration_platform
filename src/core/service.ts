@@ -5,7 +5,7 @@ import type { CardInfo, Channel, ChannelEvent, ChannelPayment, ChannelRefund, Di
 import type { Db, Row, Stmt } from '../db.ts';
 import type { Actor } from './staff.ts';
 import { deliveries } from './webhooks.ts';
-import { DEFAULT_RULES, describeChanges, isHardDecline, plan, type Facts, type Plan, type Ruleset, type Tally } from './routing.ts';
+import { DEFAULT_RULES, describeChanges, isHardDecline, plan, type Facts, type Plan, type Ruleset, type Tally, type ThreeDSecure } from './routing.ts';
 import { FIELDS, NO_LIMITS, parseChannelSettings, type ChannelSettings, type RoutingData } from './fields.ts';
 import { ApiError, ChannelError, invalid, toApiError } from '../errors.ts';
 
@@ -54,6 +54,8 @@ export interface CreateParams {
   /** `first`: ask the customer to agree to later charges. `repeat`: such a later charge, without the customer. */
   recurring?: 'first' | 'repeat' | null;
   subscription_id?: string | null;
+  /** Overrides what the routing rule says. */
+  three_d_secure?: ThreeDSecure | null;
   return_url: string | null;
 }
 
@@ -116,11 +118,13 @@ export class Service {
       amount_captured: p.amount_captured,
       amount_capturable: p.status === 'authorized' ? p.amount - p.amount_captured : 0,
       amount_refunded: p.amount_refunded,
+      amount_returned: p.amount_returned,
       currency: p.currency,
       capture_method: p.capture_method,
       max_installments: p.max_installments ?? null,
       installments: p.installments ?? null,
       card: parse(p.card ?? null),
+      three_d_secure: p.three_d_secure ?? null,
       recurring: p.recurring ?? null,
       subscription: p.subscription_id ?? null,
       channel: p.channel,
@@ -275,6 +279,9 @@ export class Service {
       amount: c.amount,
       amount_captured: 0,
       amount_refunded: 0,
+      amount_returned: 0,
+      three_d_secure: c.three_d_secure ?? null,
+      reopen: 0,
       currency: c.currency,
       status: 'requires_payment_method',
       capture_method: c.capture_method,
@@ -333,6 +340,8 @@ export class Service {
       p = await this.sync(p!);
       if (p.status !== 'requires_payment_method') return p;
     }
+    const challenge = await this.#challenge(p!, channelId, repeat);
+    if (challenge && !ch.threeDSecure) throw new ApiError(400, 'three_d_secure_unavailable', `Channel "${channelId}" cannot ask for 3D Secure, which this payment needs now`, { param: 'channel' });
     if (p!.reference) await this.#retire(p!);
     const before = p!.attempt;
 
@@ -348,7 +357,7 @@ export class Service {
 
     let result: ChannelPayment;
     try {
-      result = await this.#timed(p!, channelId, 'pay', () => ch.create({ ...this.info(p!, own), ...(repeat ? { recurring: 'repeat' as const } : {}), attempt: attemptKey(p!), method }));
+      result = await this.#timed(p!, channelId, 'pay', () => ch.create({ ...this.info(p!, own), ...(repeat ? { recurring: 'repeat' as const } : {}), ...(challenge ? { challenge } : {}), attempt: attemptKey(p!), method }));
       if (repeat && result.status === 'requires_action') {
         // Nobody is here to answer the bank. Close it, and let the merchant ask the customer to pay at the checkout.
         const open = result.reference;
@@ -365,6 +374,25 @@ export class Service {
     const row = await this.#apply(paymentId, attempt, result);
     if (result.status === 'failed') throw new ApiError(402, 'declined', result.error?.message ?? 'The payment was declined', { channel_code: result.error?.code, payment: this.payment(row, false) });
     return row;
+  }
+
+  /** Channels that take a card, as opposed to a wallet or a bank transfer. */
+  takesCards(channelId: string, mode: Mode): boolean {
+    return Boolean(this.registry.definition(channelId)?.cards || this.registry.get(channelId, mode)?.cardForm);
+  }
+  /** Must this channel stay out, now that the payment needs a challenge? */
+  cannotAsk(channelId: string, mode: Mode): boolean {
+    return this.takesCards(channelId, mode) && !this.registry.get(channelId, mode)?.threeDSecure;
+  }
+  /** Should this try ask the bank for a challenge? Only for cards: a wallet has already checked who is paying. */
+  async #challenge(p: Row, channelId: string, repeat: boolean): Promise<boolean> {
+    const mode: Mode = p.livemode ? 'live' : 'test';
+    if (repeat || !this.takesCards(channelId, mode)) return false;
+    if (!p.three_d_secure) {
+      const rules = await this.rules(mode);
+      if (![rules.default, ...rules.rules].some((r) => r.three_d_secure)) return false;
+    }
+    return (await this.route(p)).three_d_secure === 'challenge';
   }
 
   // ---------------------------------------------------------------- routing
@@ -489,7 +517,15 @@ export class Service {
     const failed = new Set(before.filter((a) => a.status === 'error' || a.status === 'rejected' || (a.status === 'declined' && !isHardDecline(a.code, a.message))).map((a) => a.channel));
     return plan(rules, facts, {
       channels: this.registry.enabled(mode).map((d) => d.id),
-      unfit: (id) => (allowed && !allowed.includes(id) ? 'is not allowed for this payment' : (this.unfit(p, id, limits)?.message ?? null)),
+      challenge: (rule) => {
+        const wanted = p.three_d_secure ?? rule;
+        return wanted === 'challenge' || (wanted === 'after_decline' && before.some((a) => a.status === 'declined' && this.takesCards(a.channel, mode)));
+      },
+      unfit: (id, challenge) => {
+        if (allowed && !allowed.includes(id)) return 'is not allowed for this payment';
+        if (challenge && this.cannotAsk(id, mode)) return 'cannot ask for 3D Secure';
+        return this.unfit(p, id, limits)?.message ?? null;
+      },
       tallies,
       unhealthy,
       failed,
@@ -518,11 +554,16 @@ export class Service {
     if (first && (order.includes(first) || opts.first)) order = [first, ...order.filter((c) => c !== first)];
     if (!order.length) throw new ApiError(400, 'no_route', 'No channel can take this payment. Channels without a hosted page need a token in payment_methods', { rule });
 
+    let declined: ApiError | undefined;
     for (const [i, channel] of order.slice(0, max_attempts).entries()) {
       try {
         return await this.confirm(paymentId, channel, methods[channel] ?? { token: '' }, rule, opts.customer);
       } catch (e) {
         const last = i === Math.min(order.length, max_attempts) - 1;
+        // After a decline, the next one may not be able to ask for 3D Secure. The decline is then the answer.
+        const unable = e instanceof ApiError && e.code === 'three_d_secure_unavailable';
+        if (e instanceof ApiError && e.code === 'declined') declined = e;
+        if (unable && last && declined) throw declined;
         if (last || !(e instanceof ApiError) || !this.#worthAnother(e, opts.afterDecline ?? true)) throw e;
       }
     }
@@ -530,7 +571,7 @@ export class Service {
   }
   #worthAnother(e: ApiError, afterDecline: boolean): boolean {
     if (e.code === 'declined') return afterDecline && !isHardDecline(e.extra.channel_code, e.message);
-    return ['channel_unavailable', 'channel_auth_failed', 'channel_rejected_request'].includes(e.code);
+    return ['channel_unavailable', 'channel_auth_failed', 'channel_rejected_request', 'three_d_secure_unavailable'].includes(e.code);
   }
 
   async attempts(paymentId: string) {
@@ -603,7 +644,12 @@ export class Service {
           set.routing_data = JSON.stringify({ ...JSON.parse(JSON.stringify(named)), ...parse(p.routing_data) });
         }
         if (s.recurringToken && p.recurring && (status === 'succeeded' || status === 'authorized')) set.recurring_token = s.recurringToken;
-        if (status !== p.status) {
+        if (status === 'canceled' && p.reopen) {
+          // The merchant let go of this authorization, not of the sale: the same checkout can be paid another way.
+          Object.assign(set, { status: 'requires_payment_method', reopen: 0, reference: null, card: null, installments: null, last_error: null });
+          event = 'payment.reopened';
+          ended = [outcome(p, 'abandoned')];
+        } else if (status !== p.status) {
           set.status = status;
           event = `payment.${status === 'requires_payment_method' ? 'failed' : status}`;
           if (status === 'succeeded') set.amount_captured = Math.max(s.captured ?? p.amount, p.amount_captured);
@@ -632,11 +678,11 @@ export class Service {
   }
 
   /** Capture and void: claim the payment, call the channel, apply the answer. */
-  async #operate(paymentId: string, op: 'capture' | 'void', from: PaymentStatus[], by: Actor | null, run: (p: Row) => Promise<ChannelPayment>): Promise<Row> {
+  async #operate(paymentId: string, op: 'capture' | 'void', from: PaymentStatus[], by: Actor | null, run: (p: Row) => Promise<ChannelPayment>, reopen = false): Promise<Row> {
     const p = await this.#mutate(paymentId, (p) => {
       if (!from.includes(p.status)) throw stateError(p, op);
       if (p.pending_op && p.op_started >= now() - OP_STALE) throw new ApiError(409, 'operation_in_progress', `A ${p.pending_op} of this payment is still running`);
-      return { set: { pending_op: op, op_started: now() } };
+      return { set: { pending_op: op, op_started: now(), reopen: Number(reopen) } };
     });
     try {
       const s = await this.#timed(p, p.processor, op, () => run(p));
@@ -645,7 +691,7 @@ export class Service {
     } catch (e) {
       if (e instanceof ChannelError && e.ambiguous)
         throw new ApiError(502, 'outcome_unknown', `${e.message}. The ${op} may have gone through; call sync on the payment to find out`, { payment: this.payment(p, false) });
-      await this.#mutate(paymentId, (p) => (p.pending_op ? { set: { pending_op: null, op_started: null } } : null));
+      await this.#mutate(paymentId, (p) => (p.pending_op ? { set: { pending_op: null, op_started: null, reopen: 0 } } : null));
       throw e instanceof ChannelError ? toApiError(e) : e;
     }
   }
@@ -674,8 +720,11 @@ export class Service {
     return { object: 'list', data: rows.map((c) => ({ id: c.id, object: 'capture', payment: c.payment_id, amount: c.amount, created: c.created })), has_more: false };
   }
 
-  async void(p: Row, by: Actor | null = null): Promise<Row> {
+  /** `keepOpen`: give the hold back, but let the customer pay the same checkout another way. */
+  async void(p: Row, by: Actor | null = null, keepOpen = false): Promise<Row> {
+    if (keepOpen && p.amount_captured > 0) throw invalid('Part of this payment is already captured, so its checkout cannot be opened again. Refund it instead', 'keep_open');
     if (p.status === 'requires_payment_method') {
+      if (keepOpen) return p; // it is open
       if (p.reference) await this.#retire(p);
       return this.#mutate(p.id, (now) => {
         if (now.attempt !== p.attempt || now.status !== 'requires_payment_method') throw new ApiError(409, 'conflict', 'The customer just started paying; try again');
@@ -689,7 +738,7 @@ export class Service {
       return this.#operate(p.id, 'void', ['authorized'], by, (p) => ch.release({ reference: p.reference, key: `${attemptKey(p)}:release`, captured: p.amount_captured }));
     }
     const ch = this.#processor(p, 'void');
-    return this.#operate(p.id, 'void', ['authorized', 'requires_action'], by, (p) => ch.void({ reference: p.reference, key: `${attemptKey(p)}:void` }));
+    return this.#operate(p.id, 'void', ['authorized', 'requires_action'], by, (p) => ch.void({ reference: p.reference, key: `${attemptKey(p)}:void` }), keepOpen);
   }
 
   /** Ask the channel for the truth. Repairs anything a lost reply or webhook left open. */
@@ -726,9 +775,9 @@ export class Service {
     // Reserve the amount and record the refund together, before any money moves.
     await this.#mutate(p.id, (p) => {
       if (p.status !== 'succeeded' && !(p.status === 'authorized' && p.amount_captured > 0)) throw stateError(p, 'refund');
-      const left = p.amount_captured - p.amount_refunded;
+      const left = Math.max(0, p.amount_captured - p.amount_refunded - p.amount_returned);
       const value = amount ?? left;
-      if (value <= 0 || value > left) throw new ApiError(400, 'amount_too_large', `Only ${left} of this payment can still be refunded`, { param: 'amount' });
+      if (value <= 0 || value > left) throw new ApiError(400, 'amount_too_large', `Only ${left} of this payment can still be refunded${p.amount_returned ? `, because the bank already took ${p.amount_returned} back` : ''}`, { param: 'amount' });
       const t = now();
       refund = { id: id('re'), payment_id: p.id, livemode: p.livemode, amount: value, currency: p.currency, status: 'pending', reason, processor: p.processor, reference: null, last_error: null, created: t, updated: t };
       return { set: { amount_refunded: p.amount_refunded + value }, also: () => [insert('refunds', refund), ...this.event('refund.created', p.livemode, refundView(refund), by)] };
@@ -786,6 +835,60 @@ export class Service {
     }
   }
 
+  // --------------------------------------------------- money taken back
+
+  /**
+   * The bank took money back from the merchant, usually to give it to the customer. It counts like a refund:
+   * what is gone cannot be paid out a second time. Refunds made before stay as they are, even if both add up
+   * to more than was collected, because then the merchant really has paid twice and should see it.
+   */
+  async returnFunds(p: Row, r: { amount: number; reference: string; reason: 'chargeback' | 'bank_return' }, by: Actor | null = null): Promise<Row> {
+    const known = async () => (await this.db.all('SELECT * FROM fund_returns WHERE processor = ? AND reference = ?', [p.processor, r.reference]))[0];
+    let row = await known();
+    if (row) {
+      if (row.payment_id !== p.id) throw invalid('This reference belongs to another payment', 'reference');
+      return row;
+    }
+    try {
+      await this.#mutate(p.id, (p) => {
+        const left = p.amount_captured - p.amount_returned;
+        if (r.amount > left) throw new ApiError(400, 'amount_too_large', `Only ${left} of this payment can have been taken back`, { param: 'amount' });
+        row = { id: id('ret'), payment_id: p.id, livemode: p.livemode, amount: r.amount, currency: p.currency, reason: r.reason, status: 'taken', processor: p.processor, reference: r.reference, created: now() };
+        return { set: { amount_returned: p.amount_returned + r.amount }, also: () => [insert('fund_returns', row!), ...this.event('fund_return.created', p.livemode, returnView(row!), by)] };
+      });
+    } catch (e) {
+      const first = await known(); // a parallel delivery recorded it
+      if (!first) throw e;
+      return first;
+    }
+    return row!;
+  }
+  /** A chargeback that was lost and then won after all. */
+  async #restoreFunds(processor: string, reference: string) {
+    const [r] = await this.db.all("SELECT * FROM fund_returns WHERE processor = ? AND reference = ? AND status = 'taken'", [processor, reference]);
+    if (!r) return;
+    await this.db.batch([
+      { sql: "UPDATE fund_returns SET status = 'reversed' WHERE id = ? AND status = 'taken'", params: [r.id], expect: 1 },
+      { sql: 'UPDATE payments SET amount_returned = amount_returned - ?, version = version + 1, updated = ? WHERE id = ?', params: [r.amount, now(), r.payment_id], expect: 1 },
+      ...this.event('fund_return.reversed', r.livemode, returnView({ ...r, status: 'reversed' })),
+    ]);
+  }
+  /** Keep the money in line with how a chargeback stands. Safe to repeat, so an interrupted webhook is made good by the next one. */
+  async #disputeMoney(d: Row): Promise<Row> {
+    if (d.status === 'won') await this.#restoreFunds(d.processor, d.reference);
+    if (d.status !== 'lost') return d;
+    const p = await this.#paymentOf(d);
+    const most = p.amount_captured - p.amount_returned;
+    // In another currency the figure means nothing here; assume the whole payment is gone.
+    const amount = d.currency === p.currency ? Math.min(d.amount, most) : most;
+    if (amount > 0) await this.returnFunds(p, { amount, reference: d.reference, reason: 'chargeback' });
+    return d;
+  }
+  async returns(paymentId: string) {
+    const rows = await this.db.all('SELECT * FROM fund_returns WHERE payment_id = ? ORDER BY id', [paymentId]);
+    return { object: 'list', data: rows.map(returnView), has_more: false };
+  }
+
   // ---------------------------------------------------------------- disputes
 
   async submitEvidence(d: Row, evidence: Evidence, by: Actor | null = null): Promise<Row> {
@@ -824,13 +927,13 @@ export class Service {
     const same = status === d.status && next.amount === d.amount && next.evidence_due_by === d.evidence_due_by;
     // Webhooks can arrive late: never go from an outcome back to an open dispute.
     const backwards = (d.status === 'won' || d.status === 'lost') && status !== 'won' && status !== 'lost';
-    if (same || backwards) return d;
+    if (same || backwards) return this.#disputeMoney(d);
     const type = status === 'won' || status === 'lost' ? 'dispute.closed' : 'dispute.updated';
     const failed = await this.db.batch([
       { sql: 'UPDATE disputes SET status = ?, amount = ?, evidence_due_by = ?, updated = ? WHERE id = ? AND status = ?', params: [status, next.amount, next.evidence_due_by, next.updated, d.id, d.status], expect: 1 },
       ...this.event(type, d.livemode, disputeView(next)),
     ]);
-    if (failed === -1) return next;
+    if (failed === -1) return this.#disputeMoney(next);
     const [fresh] = await this.db.all('SELECT * FROM disputes WHERE id = ?', [d.id]);
     return this.#settleDispute(fresh!, status, more);
   }
@@ -876,6 +979,13 @@ export class Service {
       return;
     }
 
+    if (e.type === 'return') {
+      const p = await byReference(e.paymentReference);
+      const amount = p && e.currency === p.currency ? Math.min(e.amount, p.amount_captured - p.amount_returned) : 0;
+      if (p && amount > 0) await this.returnFunds(p, { amount, reference: e.reference, reason: 'bank_return' });
+      return;
+    }
+
     const [known] = await this.db.all('SELECT * FROM disputes WHERE processor = ? AND reference = ? AND livemode = ?', [processor, e.reference, live]);
     if (known) return void (await this.#settleDispute(known, e.status, { amount: e.amount, evidence_due_by: e.evidenceDueBy ?? known.evidence_due_by }));
     const p = await byReference(e.paymentReference);
@@ -883,7 +993,8 @@ export class Service {
     const t = now();
     const d: Row = { id: id('dp'), payment_id: p.id, livemode: p.livemode, amount: e.amount, currency: e.currency, status: e.status, reason: e.reason ?? null, processor, reference: e.reference, evidence_due_by: e.evidenceDueBy ?? null, created: t, updated: t };
     const failed = await this.db.batch([{ ...insert('disputes', d, 'ON CONFLICT DO NOTHING'), expect: 1 }, ...this.event('dispute.created', p.livemode, disputeView(d))]);
-    if (failed !== -1) await this.handleEvent(processor, mode, e);
+    if (failed !== -1) return this.handleEvent(processor, mode, e);
+    await this.#disputeMoney(d);
   }
 }
 
@@ -919,6 +1030,10 @@ const stateError = (row: Row, verb: string) => new ApiError(400, 'invalid_state'
 
 function refundView(r: Row) {
   return { id: r.id, object: 'refund', livemode: Boolean(r.livemode), payment: r.payment_id, amount: r.amount, currency: r.currency, status: r.status, reason: r.reason, processor: r.processor, reference: r.reference, last_error: parse(r.last_error), created: r.created };
+}
+
+function returnView(r: Row) {
+  return { id: r.id, object: 'fund_return', livemode: Boolean(r.livemode), payment: r.payment_id, amount: r.amount, currency: r.currency, reason: r.reason, status: r.status, processor: r.processor, reference: r.reference, created: r.created };
 }
 
 function disputeView(d: Row) {

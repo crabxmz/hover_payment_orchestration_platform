@@ -45,8 +45,11 @@ export const simulator: ChannelDefinition = {
         const rest = String(p.method.token).split('.').slice(1);
         const recurringToken = p.recurring === 'first' ? [`simr_${/^sim_later_(\w+)$/.exec(token)?.[1] ?? 'success'}`, ...rest].join('.') : undefined;
         const paid: ChannelPayment = p.capture ? { reference, card, recurringToken, status: 'succeeded', captured: p.amount } : { reference, card, recurringToken, status: 'authorized' };
+        // As a bank would: asked for a challenge, it answers with one. sim_verified is the card after the customer confirmed.
+        if (p.challenge && token !== 'sim_verified' && (paid.status === 'succeeded' || paid.status === 'authorized') && /^sim_(success|dispute|later_)/.test(token)) return save({ reference, card, status: 'requires_action', nextAction: { type: 'sdk' } });
         switch (token) {
           case 'sim_success':
+          case 'sim_verified':
           case 'simr_success':
           case 'sim_later_decline':
           case 'sim_later_stolen':
@@ -82,6 +85,7 @@ export const simulator: ChannelDefinition = {
       capture: async ({ reference, amount, final, before }) => save({ reference, status: final ? 'succeeded' : 'authorized', captured: before + amount }),
       release: async ({ reference, captured }) => save({ reference, status: 'succeeded', captured }),
       cardForm: true,
+      threeDSecure: true,
       recurring: true,
       forget: async () => {},
       // Interest-free up to 6 parts, 10% on top after that, for credit cards.

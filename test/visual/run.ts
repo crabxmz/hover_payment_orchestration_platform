@@ -218,7 +218,9 @@ try {
   await look(page, 'routing-changed');
   await page.getByRole('button', { name: 'Edit France and Germany' }).click();
   await look(page, 'edit-rule');
-  await page.getByRole('button', { name: 'Cancel' }).click();
+  await page.getByLabel('3D Secure, where').selectOption('after_decline');
+  await page.locator('dialog').getByRole('button', { name: 'Done' }).click();
+  await page.getByText('Asks for 3D Secure once a card was declined').waitFor();
   await page.getByText('Save routing').click();
   await page.getByText('Routing saved').waitFor();
   const saved = (await shop.get('/v1/routing')).body.rules.map((r: any) => [r.name, r.route?.join()]);
@@ -275,6 +277,18 @@ try {
   await page.getByText('Order system').click();
   await page.getByText('It answered 503').waitFor();
   await look(page, 'webhook');
+
+  const ask = (await shop.get('/v1/routing')).body.rules[0];
+  say(ask.three_d_secure === 'after_decline', 'rule: 3D Secure after a decline is saved');
+  const held = (await shop.post('/v1/payments', { amount: 7_700, currency: 'EUR', country: 'US', capture_method: 'manual', channel: 'simulator', payment_method: { token: 'sim_success' } })).body;
+  await to(page, 'Payments');
+  await page.getByText('€77.00').click();
+  await page.getByRole('button', { name: 'Cancel payment' }).click();
+  await page.getByLabel('Keep the checkout open').check();
+  await look(page, 'release-hold');
+  await page.locator('dialog').getByRole('button', { name: 'Cancel payment' }).click();
+  await page.getByText('Hold released by Ana Silva').waitFor();
+  say((await shop.get(`/v1/payments/${held.id}`)).body.status === 'requires_payment_method', 'payment: hold released, checkout still open');
 
   // -------------------------------------------------------------- without permission, and on a phone
   const viewer = await open();

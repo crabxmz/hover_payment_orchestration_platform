@@ -74,11 +74,13 @@ $('channels').addEventListener('input', () => showError());
 /** Show the payment's state. Returns true when the customer is done here. */
 function settle(p) {
   if (p.status === 'succeeded' || p.status === 'authorized') {
+    $('notice').hidden = true;
     const back = p.return_url && new URL(p.return_url);
     if (back) back.searchParams.set('payment', p.id);
     finish('Payment complete', `${money(p.amount, p.currency)} has been ${p.status === 'authorized' ? 'approved' : 'paid'}.`, embedded ? undefined : back?.href);
     tell('paid', { payment: p.id, status: p.status });
     if (back && !embedded) setTimeout(() => location.assign(back.href), 1800);
+    else if (p.status === 'authorized') watch();
     return true;
   }
   if (p.status === 'canceled') {
@@ -87,6 +89,30 @@ function settle(p) {
     return true;
   }
   return false;
+}
+
+/** Money is only on hold so far. While this page stays open, the shop may release it and let the customer pay another way. */
+let watching = false;
+async function watch() {
+  if (watching) return;
+  watching = true;
+  const until = Date.now() + 30 * 60_000;
+  while (Date.now() < until) {
+    await new Promise((r) => setTimeout(r, 3000));
+    if (document.hidden) continue;
+    const view = await api('').catch(() => null);
+    if (!view || view.payment.status === 'authorized' || view.payment.status === 'processing') continue;
+    watching = false;
+    if (view.payment.status !== 'requires_payment_method') return void (view.payment.status === 'canceled' && settle(view.payment));
+    $('result').hidden = true;
+    $('pay').hidden = false;
+    $('notice').textContent = 'The shop released your earlier payment, so you have not been charged. Choose how to pay.';
+    $('notice').hidden = false;
+    setBusy(false);
+    draw(view);
+    tell('reopened', { payment: id });
+    return;
+  }
 }
 
 /** Wait until the channel has decided. */
@@ -203,8 +229,6 @@ async function start() {
   // The embedded checkout sent the tab here on its way to a bank page (see embed.js).
   if (query.has('continue') && p.next_action?.type === 'redirect') return location.assign(p.next_action.url);
 
-  $('loading').hidden = true;
-  $('submit').textContent = `Pay ${money(p.amount, p.currency)}`;
   // Coming back unpaid can change what routing recommends, so ask again.
   draw(p === view.payment ? view : await api(''));
   if (p.last_error) showError(p.last_error.message);
@@ -221,6 +245,8 @@ function terms({ agreement: a, payment: p, merchant }) {
 
 let offered = '';
 function draw(view, prefer) {
+  $('loading').hidden = true;
+  $('submit').textContent = `Pay ${money(view.payment.amount, view.payment.currency)}`;
   offered = view.channels.map((c) => c.id).join();
   plugins.clear();
   for (const el of document.querySelectorAll('.channel')) el.remove();

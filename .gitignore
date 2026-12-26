@@ -8,3 +8,4 @@ node_modules/
 *.log
 *.key
 test/visual/output/
+test/e2e/output/

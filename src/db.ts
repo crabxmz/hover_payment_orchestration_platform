@@ -49,6 +49,9 @@ const SCHEMA = [
     recurring TEXT,
     recurring_token TEXT,
     subscription_id TEXT,
+    three_d_secure TEXT,
+    reopen BIGINT NOT NULL DEFAULT 0,
+    amount_returned BIGINT NOT NULL DEFAULT 0,
     return_url TEXT,
     client_secret TEXT NOT NULL,
     next_action TEXT,
@@ -129,6 +132,21 @@ const SCHEMA = [
     created BIGINT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS captures_payment ON captures (payment_id)`,
+  // Money the bank took back from the merchant: lost chargebacks and other returns. One row each.
+  `CREATE TABLE IF NOT EXISTS fund_returns (
+    id TEXT PRIMARY KEY,
+    payment_id TEXT NOT NULL REFERENCES payments (id),
+    livemode BIGINT NOT NULL,
+    amount BIGINT NOT NULL,
+    currency TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    status TEXT NOT NULL,
+    processor TEXT NOT NULL,
+    reference TEXT NOT NULL,
+    created BIGINT NOT NULL,
+    UNIQUE (processor, reference)
+  )`,
+  `CREATE INDEX IF NOT EXISTS fund_returns_payment ON fund_returns (payment_id)`,
   // Every request to a channel about a payment: what for, how long it took, how it ended. Kept for 90 days. `at` in milliseconds.
   `CREATE TABLE IF NOT EXISTS channel_calls (
     id TEXT PRIMARY KEY,
@@ -285,6 +303,9 @@ const LATER = [
   ['payments', 'recurring'],
   ['payments', 'recurring_token'],
   ['payments', 'subscription_id'],
+  ['payments', 'three_d_secure'],
+  ['payments', 'reopen', 'BIGINT NOT NULL DEFAULT 0'],
+  ['payments', 'amount_returned', 'BIGINT NOT NULL DEFAULT 0'],
   ['events', 'actor'],
   ['events', 'payment_id'],
   ['staff', 'money', 'BIGINT NOT NULL DEFAULT 0'],
@@ -294,10 +315,19 @@ export async function openDb(url: string): Promise<Db> {
   const db = /^postgres(ql)?:/.test(url) ? await postgres(url) : sqlite(url.replace(/^sqlite:/, ''));
   for (const sql of SCHEMA) await db.run(sql);
   // Columns that came later. Only Postgres knows ADD COLUMN IF NOT EXISTS, and only there can two servers start at once.
+  let returnsAreNew = false;
   for (const [table, column, type = 'TEXT'] of LATER) {
     const has = await db.all(`SELECT ${column} FROM ${table} LIMIT 1`).then(() => true, () => false);
+    if (!has && column === 'amount_returned') returnsAreNew = true;
     if (!has) await db.run(`ALTER TABLE ${table} ADD COLUMN ${db.kind === 'postgres' ? 'IF NOT EXISTS ' : ''}${column} ${type}`);
   }
+  // Chargebacks lost before we kept count.
+  if (returnsAreNew)
+    await db.batch([
+      { sql: `INSERT INTO fund_returns SELECT REPLACE(d.id, 'dp_', 'ret_'), d.payment_id, d.livemode, CASE WHEN d.currency = p.currency AND d.amount < p.amount_captured THEN d.amount ELSE p.amount_captured END, p.currency, 'chargeback', 'taken', d.processor, d.reference, d.updated
+              FROM disputes d JOIN payments p ON p.id = d.payment_id WHERE d.status = 'lost' ON CONFLICT DO NOTHING`, params: [] },
+      { sql: "UPDATE payments SET amount_returned = (SELECT COALESCE(SUM(r.amount), 0) FROM fund_returns r WHERE r.payment_id = payments.id AND r.status = 'taken')", params: [] },
+    ]);
   await db.run('CREATE INDEX IF NOT EXISTS events_payment ON events (payment_id)');
   await db.run('CREATE INDEX IF NOT EXISTS payments_subscription ON payments (subscription_id)');
   return db;

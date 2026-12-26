@@ -47,6 +47,8 @@ export interface PaymentInfo {
    * `repeat`: nobody is here. `method.token` is such a token; if the bank wants the customer, the payment fails.
    */
   recurring?: 'first' | 'repeat';
+  /** Ask the bank to make the customer confirm. The bank has the last word. Only set for channels with `threeDSecure`. */
+  challenge?: boolean;
   /** Where the channel sends the customer back to after a redirect. */
   returnUrl: string;
 }
@@ -96,6 +98,8 @@ export type ChannelEvent =
   // Only a channel that cannot be asked may send `state`, and only with a verified signature.
   | { type: 'payment'; reference: string; attempt?: string; state?: ChannelPayment }
   | ({ type: 'refund'; reference: string; paymentReference: string; refundId?: string; amount: number; reason?: string } & Pick<ChannelRefund, 'status' | 'error'>)
+  /** Money the bank took back without a chargeback. A lost chargeback needs no such event. `reference` names this one return. */
+  | { type: 'return'; reference: string; paymentReference: string; amount: number; currency: string }
   | { type: 'dispute'; reference: string; paymentReference: string; amount: number; currency: string; reason?: string; status: DisputeStatus; evidenceDueBy?: number };
 
 export interface RefundInput {
@@ -136,6 +140,8 @@ export interface Channel {
   release?(input: { reference: string; key: string; captured: number }): Promise<ChannelPayment>;
   /** Which monthly plans this card can have. Empty if none. */
   installmentPlans?(input: { payment: PaymentInfo; method: PaymentMethod }): Promise<InstallmentPlan[]>;
+  /** True if `create` can ask for a 3D Secure challenge. */
+  threeDSecure?: true;
   /** True if `create` understands `recurring`. */
   recurring?: true;
   /** Make a `recurringToken` useless, because it is no longer needed. */

@@ -13,6 +13,7 @@
     "verify": "node --env-file-if-exists=.env src/verify-cli.ts",
     "staff": "node --env-file-if-exists=.env src/staff-cli.ts",
     "test:visual": "node test/visual/run.ts",
+    "test:e2e": "node test/e2e/drones.ts",
     "demo": "node test/visual/demo.ts",
     "example": "node --env-file-if-exists=.env examples/shop.ts",
     "typecheck": "tsc",

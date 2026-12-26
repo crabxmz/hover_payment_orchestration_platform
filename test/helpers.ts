@@ -9,13 +9,13 @@ import { openDb } from '../src/db.ts';
 export const KEY = 'test_key_0123456789abcdef0123456789';
 
 /** A running server on SQLite in memory, or on TEST_DATABASE_URL. */
-export async function start(env: Record<string, string> = {}, { key = KEY } = {}) {
+export async function start(env: Record<string, string> = {}, { key = KEY, port = 0 } = {}) {
   const all = { TEST_API_KEY: key, SIMULATOR_TEST_WEBHOOK_SECRET: 'simsecret', DATABASE_URL: process.env.TEST_DATABASE_URL ?? ':memory:', ...env };
   const config = loadConfig(all);
   const registry = new Registry(all, config.modes);
   const db = await openDb(config.databaseUrl);
   const { handler, service, subscriptions, webhooks, start: background } = createApp(config, db, registry);
-  const server = createServer(handler).listen(0);
+  const server = createServer(handler).listen(port);
   await new Promise((r) => server.once('listening', r));
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 

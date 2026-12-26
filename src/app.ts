@@ -13,7 +13,7 @@ import { policies } from './core/policies.ts';
 import { MAPPED, Settlements, type Mapping } from './core/settlements.ts';
 import { INTERVALS, Subscriptions, type SubscriptionParams } from './core/subscriptions.ts';
 import { WEBHOOK_EVENTS, Webhooks } from './core/webhooks.ts';
-import { parseRuleset, type Ruleset } from './core/routing.ts';
+import { parseRuleset, THREE_D_SECURE, type Ruleset } from './core/routing.ts';
 import { actorOf, allows, Staff, type Actor, type Role } from './core/staff.ts';
 import type { Db, Row } from './db.ts';
 import { ApiError, ChannelError, invalid, toApiError } from './errors.ts';
@@ -128,7 +128,13 @@ export function createApp(config: Config, db: Db, registry: Registry) {
     const c = confirmParams(r.body);
     return ok({ object: 'list', data: await service.installmentPlans(p, c.channel, c.method), has_more: false });
   });
-  api('POST', '/v1/payments/:id/void', async (r) => ok(service.payment(await service.void(await service.find('payments', r.params[0]!, r.mode)))));
+  api('POST', '/v1/payments/:id/void', async (r) => ok(service.payment(await service.void(await service.find('payments', r.params[0]!, r.mode), null, bool(r.body.keep_open ?? false, 'keep_open')))));
+  /** For acquirers that tell the merchant about money taken back by letter or file, not by webhook. */
+  api('POST', '/v1/payments/:id/returns', async (r) => {
+    const p = await service.find('payments', r.params[0]!, r.mode);
+    return ok(await service.returnFunds(p, { amount: amount(r.body.amount), reference: str(r.body.reference, 'reference', 200), reason: oneOf(r.body.reason ?? 'bank_return', 'reason', ['bank_return', 'chargeback'] as const) }, by(r)).then(() => service.returns(p.id)), 201);
+  });
+  api('GET', '/v1/payments/:id/returns', async (r) => ok(await service.returns((await service.find('payments', r.params[0]!, r.mode)).id)));
   api('POST', '/v1/payments/:id/sync', async (r) => ok(service.payment(await service.sync(await service.find('payments', r.params[0]!, r.mode)))));
 
   // Charges that repeat, with the token the channel returned after the first one.
@@ -234,7 +240,7 @@ export function createApp(config: Config, db: Db, registry: Registry) {
           enabled: Boolean(ch),
           settings: ch ? (limits[d.id] ?? NO_LIMITS) : null,
           processor: ch ? (ch.processor ?? d.id) : null,
-          capabilities: mover ? { capture: !!mover.capture, multiple_captures: !!mover.multiCapture, recurring: !!ch!.recurring, installments: !!(mover.installmentPlans || ch!.cardForm && d.id === 'mercado_pago'), card_form: !!ch!.cardForm, void: !!mover.void, refund: !!mover.refund, dispute_evidence: !!mover.submitEvidence, dispute_accept: !!mover.acceptDispute } : null,
+          capabilities: mover ? { capture: !!mover.capture, multiple_captures: !!mover.multiCapture, three_d_secure: !!ch!.threeDSecure, recurring: !!ch!.recurring, installments: !!(mover.installmentPlans || ch!.cardForm && d.id === 'mercado_pago'), card_form: !!ch!.cardForm, void: !!mover.void, refund: !!mover.refund, dispute_evidence: !!mover.submitEvidence, dispute_accept: !!mover.acceptDispute } : null,
           webhook_url: ch && !ch.processor ? `${config.baseUrl}/webhooks/${r.mode}/${d.id}` : null,
         };
       }),
@@ -306,10 +312,10 @@ export function createApp(config: Config, db: Db, registry: Registry) {
     const isCard = (id: string) => Boolean(registry.definition(id)!.cards);
     // An open payment page stays the choice; a new one elsewhere could be paid as well.
     if (p.status === 'requires_action' && isCard(p.channel)) return { best: true, card: p.channel };
-    const { options } = await service.route(p, { method: 'card' });
+    const { options, three_d_secure } = await service.route(p, { method: 'card' });
     const limits = await service.limits(mode);
     // A route without any card channel must not take the card option away from the customer.
-    const card = options.find((o) => isCard(o.channel))?.channel ?? registry.enabled(mode).find((d) => d.cards && !service.unfit(p, d.id, limits))?.id;
+    const card = options.find((o) => isCard(o.channel))?.channel ?? registry.enabled(mode).find((d) => d.cards && !service.unfit(p, d.id, limits) && !(three_d_secure === 'challenge' && service.cannotAsk(d.id, mode)))?.id;
     return { best: true, card };
   }
 
@@ -318,6 +324,8 @@ export function createApp(config: Config, db: Db, registry: Registry) {
     const mode: Mode = p.livemode ? 'live' : 'test';
     const allowed: string[] | null = p.channels ? JSON.parse(p.channels) : null;
     const { best, card } = await cardChoice(p);
+    // Once this payment needs a 3D Secure challenge, card channels that cannot ask for one are out.
+    const challenge = (await service.route(p)).three_d_secure === 'challenge';
     const sub = p.subscription_id ? await subscriptions.find(p.subscription_id, mode) : null;
     // What the customer agrees to by paying.
     const agreement = p.recurring ? { interval: sub?.unit ?? null, interval_count: sub?.unit_count ?? null, max_charges: sub?.max_charges ?? null } : null;
@@ -328,7 +336,7 @@ export function createApp(config: Config, db: Db, registry: Registry) {
       .filter((d) => !best || !d.cards || d.id === card)
       .sort((a, b) => (best ? Number(b.cards ?? false) - Number(a.cards ?? false) : 0)) // it keeps its place when the processor changes
       .filter((d) => !allowed || allowed.includes(d.id))
-      .filter((d) => !service.unfit(p, d.id, limits))
+      .filter((d) => !service.unfit(p, d.id, limits) && !(challenge && service.cannotAsk(d.id, mode)))
       .map((d) => {
         const ch = registry.get(d.id, mode)!;
         const own = service.info(p, limits[d.id]);
@@ -463,7 +471,7 @@ export function createApp(config: Config, db: Db, registry: Registry) {
   const dispute = (r: Req) => service.find('disputes', r.params[0]!, r.mode);
   move('/dashboard/payments/:id/refund', async (r, by) => service.refund(await payment(r), optionalAmount(r.body), oneOf(r.body.reason, 'reason', ['duplicate', 'fraudulent', 'requested_by_customer'] as const), by));
   move('/dashboard/payments/:id/capture', async (r, by) => service.capture(await payment(r), optionalAmount(r.body), bool(r.body.final ?? true, 'final'), by));
-  move('/dashboard/payments/:id/void', async (r, by) => service.void(await payment(r), by));
+  move('/dashboard/payments/:id/void', async (r, by) => service.void(await payment(r), by, bool(r.body.keep_open ?? false, 'keep_open')));
   move('/dashboard/subscriptions/:id/cancel', async (r, by) => subscriptions.cancel(await subscriptions.find(r.params[0]!, r.mode), bool(r.body.at_period_end, 'at_period_end'), by));
   move('/dashboard/disputes/:id/evidence', async (r, by) => service.submitEvidence(await dispute(r), evidenceParams(r.body), by), 8 * 1024 * KB);
   move('/dashboard/disputes/:id/accept', async (r, by) => service.acceptDispute(await dispute(r), by));
@@ -695,6 +703,7 @@ function createParams(b: Record<string, any>, registry: Registry, mode: Mode): C
     }),
     metadata,
     routing_data: optional(b.routing_data, parseRoutingData),
+    three_d_secure: optional(b.three_d_secure, (v) => oneOf(v, 'three_d_secure', THREE_D_SECURE)),
     recurring: optional(b.recurring, (v) => oneOf(v, 'recurring', ['first', 'repeat'] as const)),
     max_installments: optional(b.max_installments, (v) => int(v, 'max_installments', 1, 48)),
     return_url: optional(b.return_url, (v) => webUrl(v, 'return_url')),
@@ -702,7 +711,7 @@ function createParams(b: Record<string, any>, registry: Registry, mode: Mode): C
 }
 
 function subscriptionParams(b: Record<string, any>, registry: Registry, mode: Mode): SubscriptionParams {
-  for (const k of ['capture_method', 'max_installments', 'recurring', 'routing_data']) if (b[k] !== undefined) throw invalid(`${k} does not work with subscriptions`, k);
+  for (const k of ['capture_method', 'max_installments', 'recurring', 'routing_data', 'three_d_secure']) if (b[k] !== undefined) throw invalid(`${k} does not work with subscriptions`, k);
   const { amount, currency, channels, description, country, customer, metadata, return_url } = createParams(b, registry, mode);
   const start = b.channel === undefined && b.payment_method === undefined ? null : confirmParams(b);
   if (start) {

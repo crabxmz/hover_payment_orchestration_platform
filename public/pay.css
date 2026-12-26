@@ -82,3 +82,5 @@ noscript { display: block; text-align: center; padding: 24px; }
 .embedded #test { border-radius: 6px; }
 
 #agreement { margin: 16px 0; font-size: 14px; line-height: 1.5; }
+#notice { margin: 0 0 16px; padding: 12px 14px; border-radius: 6px; background: #e8effb; font-size: 14px; line-height: 1.5; }
+#notice[hidden] { display: none; }

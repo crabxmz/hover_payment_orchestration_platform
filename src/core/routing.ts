@@ -16,6 +16,9 @@ export type Conditions = {
   metadata?: Record<string, string[]>;
 } & { [field: string]: string[] | Range | Record<string, string[]> | undefined };
 export type Strategy = 'order' | 'smart';
+/** When to ask the bank for a 3D Secure challenge: never on our own account, always, or once a card was declined. */
+export type ThreeDSecure = 'automatic' | 'challenge' | 'after_decline';
+export const THREE_D_SECURE: ThreeDSecure[] = ['automatic', 'challenge', 'after_decline'];
 export interface Rule {
   name: string;
   /** False: kept, but skipped. */
@@ -27,11 +30,12 @@ export interface Rule {
   split?: { route: string[]; weight: number }[];
   /** `order` keeps the route as written, `smart` sorts it by expected result. */
   strategy: Strategy;
+  three_d_secure?: ThreeDSecure;
 }
 export interface Ruleset {
   rules: Rule[];
   /** When no rule matches. Without a route: every channel that fits. */
-  default: { route?: string[]; strategy: Strategy };
+  default: { route?: string[]; strategy: Strategy; three_d_secure?: ThreeDSecure };
   /** What each channel charges, for `smart`. `fixed` is in the smallest unit of each currency. */
   costs: Record<string, { percent: number; fixed: Record<string, number> }>;
   max_attempts: number;
@@ -76,6 +80,8 @@ export interface Plan {
   /** The rules before it that did not match: the first condition that failed, and what the payment has there. */
   passed: { rule: string; field: string | null; value: string | number | null }[];
   max_attempts: number;
+  /** Whether the next card payment asks for a challenge. */
+  three_d_secure: 'automatic' | 'challenge';
 }
 
 /** What changed between two rulesets, in words, for the change log. */
@@ -156,7 +162,7 @@ const round = (n: number) => Math.round(n * 1e4) / 1e4;
 export function plan(
   rules: Ruleset,
   f: Facts,
-  ctx: { channels: string[]; unfit: (channel: string) => string | null; tallies: Tally[]; unhealthy: Set<string>; failed: Set<string> },
+  ctx: { channels: string[]; challenge?: (rule: ThreeDSecure) => boolean; unfit: (channel: string, challenge: boolean) => string | null; tallies: Tally[]; unhealthy: Set<string>; failed: Set<string> },
 ): Plan {
   const passed: Plan['passed'] = [];
   const rule = rules.rules.find((r) => {
@@ -171,11 +177,12 @@ export function plan(
     route = (rule.split.find((s) => (at -= s.weight) < 0) ?? rule.split.at(-1)!).route;
   }
   const strategy = (rule ?? rules.default).strategy;
+  const challenge = ctx.challenge?.((rule ?? rules.default).three_d_secure ?? 'automatic') ?? false;
 
   const skipped: Plan['skipped'] = [];
   let options: Option[] = [];
   for (const channel of route ?? ctx.channels) {
-    const reason = ctx.channels.includes(channel) ? ctx.unfit(channel) : 'is not enabled';
+    const reason = ctx.channels.includes(channel) ? ctx.unfit(channel, challenge) : 'is not enabled';
     if (reason) skipped.push({ channel, reason });
     else options.push({ channel });
   }
@@ -198,7 +205,7 @@ export function plan(
   // Troubled channels go last instead of out: if all are in trouble, trying one still beats refusing the customer.
   for (const o of options) if (ctx.failed.has(o.channel)) o.demoted = 'failed_before'; else if (ctx.unhealthy.has(o.channel)) o.demoted = 'unhealthy';
   options = [...options.filter((o) => !o.demoted), ...options.filter((o) => o.demoted === 'unhealthy'), ...options.filter((o) => o.demoted === 'failed_before')];
-  return { rule: rule?.name ?? 'default', strategy, options, skipped, passed, max_attempts: rules.max_attempts };
+  return { rule: rule?.name ?? 'default', strategy, options, skipped, passed, max_attempts: rules.max_attempts, three_d_secure: challenge ? 'challenge' : 'automatic' };
 }
 
 /**
@@ -248,7 +255,7 @@ export function parseRuleset(body: unknown, known: string[]): Ruleset {
   if (b.rules !== undefined && (!Array.isArray(b.rules) || b.rules.length > 200)) throw invalid('rules must be a list of up to 200 rules', 'rules');
   const rules = ((b.rules ?? []) as unknown[]).map((raw, i): Rule => {
     const at = `rules[${i}]`;
-    const r = object(raw, at, ['name', 'active', 'when', 'route', 'split', 'strategy']);
+    const r = object(raw, at, ['name', 'active', 'when', 'route', 'split', 'strategy', 'three_d_secure']);
     if (typeof r.name !== 'string' || !r.name.trim() || r.name.length > 100) throw invalid(`${at}.name must be text of 1 to 100 characters`, `${at}.name`);
     if (r.name === 'default') throw invalid('"default" is taken; name the rule differently', `${at}.name`);
     if ((r.route === undefined) === (r.split === undefined)) throw invalid(`${at} needs either route or split`, at);
@@ -280,6 +287,7 @@ export function parseRuleset(body: unknown, known: string[]): Ruleset {
     const rule: Rule = { name: r.name, when, strategy: choice(r.strategy ?? 'order', `${at}.strategy`, ['order', 'smart']) };
     if (r.active !== undefined && typeof r.active !== 'boolean') throw invalid(`${at}.active must be true or false`, `${at}.active`);
     if (r.active === false) rule.active = false;
+    if (r.three_d_secure !== undefined && choice(r.three_d_secure, `${at}.three_d_secure`, THREE_D_SECURE) !== 'automatic') rule.three_d_secure = r.three_d_secure;
     if (r.route !== undefined) rule.route = route(r.route, `${at}.route`);
     else {
       if (!Array.isArray(r.split) || r.split.length < 2) throw invalid(`${at}.split must list at least two routes`, `${at}.split`);
@@ -292,7 +300,8 @@ export function parseRuleset(body: unknown, known: string[]): Ruleset {
   });
   if (new Set(rules.map((r) => r.name)).size !== rules.length) throw invalid('Every rule needs its own name', 'rules');
 
-  const d = object(b.default ?? {}, 'default', ['route', 'strategy']);
+  const d = object(b.default ?? {}, 'default', ['route', 'strategy', 'three_d_secure']);
+  const ask = choice(d.three_d_secure ?? 'automatic', 'default.three_d_secure', THREE_D_SECURE);
   if (b.costs !== undefined && (typeof b.costs !== 'object' || b.costs === null || Array.isArray(b.costs))) throw invalid('costs must be an object', 'costs');
   const costs = Object.fromEntries(
     Object.entries(b.costs ?? {}).map(([id, raw]) => {
@@ -304,7 +313,7 @@ export function parseRuleset(body: unknown, known: string[]): Ruleset {
   );
   return {
     rules,
-    default: { ...(d.route !== undefined ? { route: route(d.route, 'default.route') } : {}), strategy: choice(d.strategy ?? (d.route ? 'order' : 'smart'), 'default.strategy', ['order', 'smart']) },
+    default: { ...(d.route !== undefined ? { route: route(d.route, 'default.route') } : {}), strategy: choice(d.strategy ?? (d.route ? 'order' : 'smart'), 'default.strategy', ['order', 'smart']), ...(ask === 'automatic' ? {} : { three_d_secure: ask }) },
     costs,
     max_attempts: number(b.max_attempts ?? 3, 'max_attempts', 1, 10, true),
     explore: number(b.explore ?? 5, 'explore', 0, 50),

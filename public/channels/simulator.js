@@ -77,7 +77,7 @@ export function mount(box, ctx) {
       const p = await pay();
       if (p.status !== 'requires_action') return ctx.follow(p);
       const yes = window.confirm('Simulated bank check. Approve this payment?');
-      return ctx.follow(await pay(yes ? 'sim_success' : 'sim_decline'));
+      return ctx.follow(await pay(yes ? 'sim_verified' : 'sim_decline'));
     },
   };
 }

@@ -228,6 +228,7 @@ function editRule(index) {
     h('div', {}, h('h2', {}, 'When all of these are true'), condBox),
     h('div', {}, h('h2', {}, 'Send the payment to'), h('div', { class: 'options' }, kind(false, 'One route'), kind(true, 'Split between routes')), h('br'), routeBox),
     labeled('Try the channels', strategy),
+    askInput(rule),
   ], {
     remove: old && (() => {
       draft.rules.splice(index, 1);
@@ -236,7 +237,7 @@ function editRule(index) {
     }),
     done: drawRouting,
     submit: () => {
-      const next = { name: name.value.trim(), when: {}, strategy: rule.strategy };
+      const next = { name: name.value.trim(), when: {}, strategy: rule.strategy, ...asked(rule) };
       if (!next.name) throw new Error('Give the rule a name.');
       if (next.name === 'default' || draft.rules.some((r, i) => i !== index && r.name === next.name)) throw new Error(`Another rule is already called "${next.name}". Choose a different name.`);
       if (old?.active === false) next.active = false;
@@ -271,14 +272,16 @@ function editDefault() {
   const route = [...(draft.default.route ?? [])];
   let all = !draft.default.route;
   let strategy = draft.default.strategy;
+  const ask = { three_d_secure: draft.default.three_d_secure };
   const box = h('div', { class: 'branch', hidden: all }, routeInput(route));
   const kind = (value, text) => h('label', {}, h('input', { type: 'radio', name: 'kind', checked: all === value, onchange: () => ((all = value), (box.hidden = all)) }), text);
   openDialog('All other payments', [
     h('div', { class: 'options' }, kind(true, 'Every channel that can take the payment'), kind(false, 'Only these channels')), box,
     labeled('Try the channels', select([['smart', 'Best expected result first'], ['order', 'In the order written']], strategy, (v) => (strategy = v))),
+    askInput(ask),
   ], { done: drawRouting, submit: () => {
     if (!all && !route.length) throw new Error('Choose at least one channel.');
-    draft.default = { ...(all ? {} : { route }), strategy };
+    draft.default = { ...(all ? {} : { route }), strategy, ...asked(ask) };
   } });
 }
 
@@ -312,6 +315,10 @@ function pathOf(route, changed) {
   }
   return el;
 }
+const ASK = [['automatic', 'Let the bank decide'], ['after_decline', 'Ask once a card was declined'], ['challenge', 'Always ask']];
+const askInput = (o) => h('div', {}, labeled('3D Secure, where the customer confirms at their bank', select(ASK, o.three_d_secure ?? 'automatic', (v) => (o.three_d_secure = v))), h('p', { class: 'soft small' }, 'For cards. The bank has the last word. Channels that cannot ask are left out while it applies.'));
+const asked = (o) => (o.three_d_secure && o.three_d_secure !== 'automatic' ? { three_d_secure: o.three_d_secure } : {});
+const askText = (o) => o.three_d_secure && h('p', { class: 'soft small' }, o.three_d_secure === 'challenge' ? 'Always asks for 3D Secure' : 'Asks for 3D Secure once a card was declined');
 let routeZones = []; // where a channel can land; made anew with every drawing
 let dragging;
 function dragChannel(el, what, outside) {
@@ -352,6 +359,7 @@ function drawRouting() {
         h('button', { class: 'text', 'aria-label': `Edit ${r.name}`, onclick: () => editRule(i) }, 'Edit')])),
       h('p', { class: 'when' }, parts.length ? parts.flatMap(([label, text], k) => [k ? ', and ' : 'If ', h('b', {}, label.replace(/^[A-Z](?=[a-z])/, (c) => c.toLowerCase())), ` ${text}`]) : 'Every payment that gets this far'),
       (r.split ?? [r]).map((s) => h('div', { class: 'way' }, r.split && h('span', { class: 'share' }, `${Math.round((s.weight / total) * 1000) / 10}%`), pathOf(s.route, drag), smart(r.strategy))),
+      askText(r),
       miss && r.active !== false && h('p', { class: 'missed' }, missText(miss, r))));
     ruleItems.push(li);
     draggable(grip, li, { label: r.name, zones: () => [{ el: list, items: ruleItems, vertical: true, drop: (to) => {
@@ -368,7 +376,7 @@ function drawRouting() {
     h('li', { class: 'stop start' }, h('p', { class: 'soft' }, draft.rules.length ? 'New payment' : 'New payment. You have no rules yet, so all of them go to the last stop.')),
     listAll,
     h('li', { class: `stop last${tested?.rule === 'default' ? ' hit' : ''}` }, h('div', { class: 'body' }, h('div', { class: 'row' }, h('h2', {}, 'All other payments'), canEdit() && h('button', { class: 'text', 'aria-label': 'Edit all other payments', onclick: editDefault }, 'Edit')),
-      h('div', { class: 'way' }, draft.default.route ? pathOf(draft.default.route, drag) : h('span', {}, 'Every channel that can take the payment'), smart(draft.default.strategy)))),
+      h('div', { class: 'way' }, draft.default.route ? pathOf(draft.default.route, drag) : h('span', {}, 'Every channel that can take the payment'), smart(draft.default.strategy)), askText(draft.default))),
   ].flat());
   const tray = canEdit() && h('div', { class: 'tray' }, h('p', {}, h('strong', {}, 'Channels. '), 'Drag one onto a rule. Drag it off to remove it.'), h('div', { class: 'path' }, connected().map((c) => {
     const chip = h('span', { class: `chan${c.settings.active ? '' : ' gone'}` }, c.name);

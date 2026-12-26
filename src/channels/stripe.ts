@@ -182,6 +182,7 @@ export const stripe: ChannelDefinition = {
               ...(parts > 1 || p.recurring ? {} : { wechat_pay: { client: 'web' } }), // WeChat Pay fails without it
               card: {
                 network: p.method.network,
+                request_three_d_secure: p.challenge ? 'challenge' : undefined,
                 request_multicapture: p.capture ? undefined : 'if_available',
                 installments: parts > 1 ? { enabled: true, plan: { type: 'fixed_count', interval: 'month', count: parts } } : undefined,
               },
@@ -231,6 +232,7 @@ export const stripe: ChannelDefinition = {
         return plans.filter((x) => x.type === 'fixed_count' && x.interval === 'month').map((x) => ({ count: x.count }));
       },
       cardForm: true,
+      threeDSecure: true,
       recurring: true,
       async forget(token) {
         // Without its customer the card cannot be charged by anyone.
