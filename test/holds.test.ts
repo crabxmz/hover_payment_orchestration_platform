@@ -94,6 +94,52 @@ test('checkout.com: a decline after 3D Secure gives the reason', async () => {
   }
 });
 
+test('checkout.com: a customer who leaves the bank page or the checkout does not leave the payment open', async () => {
+  const s = await start({ CHECKOUT_COM_TEST_SECRET_KEY: 'sk_sbox_x', CHECKOUT_COM_TEST_PROCESSING_CHANNEL_ID: 'pc_x', CHECKOUT_COM_TEST_PUBLIC_KEY: 'pk_sbox_x', CHECKOUT_COM_TEST_WEBHOOK_SECRET: 'w' });
+  let [ref, status] = ['', 'Pending'];
+  const api = fakeApi((c) => {
+    if (c.url.pathname === '/hosted-payments') return { status: 201, body: { id: `hpp_${ref}`, _links: { redirect: { href: 'https://page.test/' } } } };
+    if (c.method === 'POST') return { status: 202, body: { id: ref, status: 'Pending', _links: { redirect: { href: 'https://3ds.test/' } } } };
+    return { body: c.url.pathname.endsWith('/actions') ? [] : { id: ref, payment_id: ref, status, amount: 1000, currency: 'USD' } };
+  });
+  const hook = (type: string, data: object) => {
+    const body = JSON.stringify({ type, data });
+    return s.post('/webhooks/test/checkout_com', body, { 'cko-signature': createHmac('sha256', 'w').update(body).digest('hex') });
+  };
+  try {
+    // Shapes as the real sandbox sends them: a decline names the payment `id`, an ended bank check `payment_id`.
+    for (const [type, field, at] of [['payment_declined', 'id', 'Declined'], ['authentication_expired', 'payment_id', 'Expired']] as const) {
+      for (const [token, want] of [['tok_1', 'requires_payment_method'], ['', 'requires_action']] as const) {
+        [ref, status] = [`pay_${rand()}`, 'Pending'];
+        const p = (await s.post('/v1/payments', { amount: 1000, currency: 'USD', country: 'BR', channel: 'checkout_com', ...(token ? { payment_method: { token } } : {}) })).body;
+        assert.equal(p.status, 'requires_action', JSON.stringify(p));
+        status = at;
+        assert.equal((await hook(type, { [field]: ref, reference: `${p.id}:1` })).status, 200);
+        assert.equal((await read(s, p.id)).status, want, `${type}, ${token ? 'our form' : 'their page, where another card may follow'}`);
+      }
+    }
+
+    // A refund that went out and bounced, and a chargeback lost, then won in arbitration.
+    [ref, status] = [`pay_${rand()}`, 'Captured'];
+    const p = (await s.post('/v1/payments', { amount: 1000, currency: 'USD', country: 'BR', channel: 'checkout_com', payment_method: { token: 'tok_1' } })).body;
+    assert.equal((await s.post(`/v1/payments/${p.id}/sync`)).body.status, 'succeeded');
+    const refund = (await s.post('/v1/refunds', { payment: p.id, amount: 400 })).body;
+    const about = { id: ref, action_id: refund.reference, reference: refund.id, amount: 400, currency: 'USD' };
+    await hook('payment_refunded', about);
+    assert.equal((await read(s, p.id)).amount_refunded, 400);
+    await hook('payment_refund_returned', { ...about, action_id: 'act_other' });
+    assert.equal((await read(s, p.id)).amount_refunded, 0);
+    const dispute = { id: `dsp_${rand()}`, payment_id: ref, amount: 1000, currency: 'USD', category: 'fraudulent' };
+    for (const [type, taken] of [['dispute_lost', 1000], ['dispute_arbitration_sent_to_scheme', 1000], ['dispute_arbitration_won', 0]] as const) {
+      await hook(type, dispute);
+      assert.equal((await read(s, p.id)).amount_returned, taken, type);
+    }
+  } finally {
+    api.restore();
+    await s.stop();
+  }
+});
+
 test('keep_open: the hold is given back and the same checkout takes another payment, once', async () => {
   const s = await start();
   try {

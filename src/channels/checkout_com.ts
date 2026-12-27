@@ -45,7 +45,11 @@ const DISPUTE: Record<string, DisputeStatus> = {
   dispute_received: 'needs_response',
   dispute_evidence_required: 'needs_response',
   dispute_evidence_submitted: 'under_review',
+  dispute_evidence_acknowledged_by_scheme: 'under_review',
   dispute_arbitration_sent_to_scheme: 'under_review',
+  dispute_arbitration_evidence_submitted: 'under_review',
+  dispute_arbitration_won: 'won',
+  dispute_arbitration_lost: 'lost',
   dispute_won: 'won',
   dispute_canceled: 'won',
   dispute_lost: 'lost',
@@ -172,13 +176,16 @@ export const checkoutCom: ChannelDefinition = {
         if (!safeEqual(header(h, 'cko-signature'), hmac(config.webhook_secret, raw, 'hex'))) throw new Error('bad signature');
         const { type, data: d } = JSON.parse(raw.toString('utf8'));
         const out: ChannelEvent[] = [];
-        if (type === 'payment_refunded' || type === 'payment_refund_declined') {
+        if (type === 'payment_refunded' || type === 'payment_refund_declined' || type === 'payment_refund_returned') {
           const ok = type === 'payment_refunded';
-          out.push({ type: 'refund', reference: d.action_id, paymentReference: d.id, refundId: d.reference, amount: fromCko(d.amount, d.currency), status: ok ? 'succeeded' : 'failed', error: ok ? undefined : { code: d.response_code, message: d.response_summary ?? 'The refund was declined' } });
+          out.push({ type: 'refund', reference: d.action_id, paymentReference: d.id, refundId: d.reference, amount: fromCko(d.amount, d.currency), status: ok ? 'succeeded' : 'failed', error: ok ? undefined : { code: d.response_code, message: type === 'payment_refund_returned' ? 'The refund came back from the customer’s bank' : (d.response_summary ?? 'The refund was declined') } });
         } else if (DISPUTE[type]) {
           out.push({ type: 'dispute', reference: d.id, paymentReference: d.payment_id, amount: fromCko(d.amount, d.currency), currency: d.currency, reason: d.category, status: DISPUTE[type], evidenceDueBy: d.evidence_required_by ? Math.floor(Date.parse(d.evidence_required_by) / 1000) : undefined });
-        } else if (type.startsWith('payment_') && type !== 'payment_declined') {
-          // Not on declines: the hosted page lets the customer try another card.
+        } else if (type === 'payment_declined' || type === 'authentication_expired' || type === 'authentication_failed') {
+          // Found by the payment's own id only. On Checkout.com's page we hold the page's id instead, and there the
+          // customer may still try another card.
+          out.push({ type: 'payment', reference: d.payment_id ?? d.id });
+        } else if (type.startsWith('payment_')) {
           out.push({ type: 'payment', reference: d.id, attempt: d.reference });
         }
         return out;

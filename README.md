@@ -362,7 +362,7 @@ It runs against the channel's real sandbox. Where the channel has test tokens (S
 | Yuno | our checkout | `country` | yes | yes | login only |
 | PayPal | its page | | | yes | **payments, refunds, declines** with PayPal's test card; its page opens, but no buyer has paid on it yet |
 | Adyen | its page | | yes | yes | login only |
-| Checkout.com | its page, or our checkout | `country` | yes, in parts | yes | **card form, 3D Secure with and without a challenge, failed challenge, decline, capture in parts, cancel, keep open** in BRL, USD, CNY; refunds were refused because the test account had no balance |
+| Checkout.com | its page, or our checkout | `country` | yes, in parts | yes | **card form, 3D Secure with and without a challenge, failed challenge, decline, capture in parts, cancel, keep open, refund** in BRL, most also in USD and CNY. Its real event messages were replayed into the webhook handler; delivery over the internet is not tried yet |
 | Airwallex | its page | | yes | yes | **payments, 3D Secure, declines, capture later, void, refunds** |
 | Square | its page | | | yes | login only |
 | Klarna | its page | `country` | yes, in parts | | real login works; payments **not yet**: our test account may not take any |
@@ -385,8 +385,18 @@ It runs against the channel's real sandbox. Where the channel has test tokens (S
 
 The checkout hides a channel that does not take the payment's currency, lacks a field it needs, or cannot capture later when you ask for that. `GET /v1/channels` lists these limits.
 
+To receive real webhooks on your own computer, give it a public address for the time of the test:
+
+```sh
+cloudflared tunnel --url http://localhost:8080    # prints https://<something>.trycloudflare.com
+BASE_URL=https://<something>.trycloudflare.com npm start
+```
+
+Then enter `https://<something>.trycloudflare.com/webhooks/test/<channel>` at the channel. While the tunnel runs, anyone with the address can reach your server, so use test keys only and stop it afterwards.
+
 Good to know:
 
+- **Checkout.com:** add the webhook as a workflow, with its signature key as `CHECKOUT_COM_TEST_WEBHOOK_SECRET`. Subscribe it to the payment (`gateway`), `dispute` and authentication (`sessions`) events; the last ones close a payment when the customer leaves the bank's page.
 - **PayPal** money moves only when we collect it after the customer's approval. That happens when they come back, on the webhook, or on `sync`.
 - **Adyen** reports results only by webhook, so set it up first.
 - **Airwallex** uses its Checkout Sessions. Refunds stay `pending` until Airwallex has settled them. Subscribe the webhook to `checkout_session.*`, `payment_intent.*`, `refund.*` and `payment_dispute.*`.
