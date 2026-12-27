@@ -29,6 +29,7 @@ const books = { stripe: new Map<string, Charge>(), checkout_com: new Map<string,
 const cko = (c: Charge) => ({ id: c.id, amount: c.amount, currency: c.currency, reference: c.attempt, status: c.status, balances: { total_captured: c.collected }, source: { scheme: 'Visa', card_type: 'CREDIT', issuer_country: 'BR', last4: '3220' }, _links: c.status === 'Pending' ? { redirect: { href: `https://bank.example/3ds/${c.id}` } } : {} });
 const pi = (c: Charge) => ({ id: c.id, object: 'payment_intent', amount: c.amount, amount_received: c.collected, currency: c.currency.toLowerCase(), status: c.status, latest_charge: { payment_method_details: { type: 'card', card: { brand: 'mastercard', funding: 'credit', country: 'BR', last4: '4444' } } } });
 
+const spent = new Set<string>(); // Stripe takes each card token once, even if it was only shown to it
 const api = fakeApi(({ method, url, body }) => {
   const path = url.pathname.split('/').slice(1);
   if (url.host === 'api.stripe.com') {
@@ -42,6 +43,11 @@ const api = fakeApi(({ method, url, body }) => {
     }
     if (path[1] !== 'payment_intents') return { status: 404, body: {} };
     if (method === 'POST' && !path[2]) {
+      const token = f.get('payment_method');
+      if (token && spent.has(token)) return { status: 400, body: { error: { type: 'invalid_request_error', message: 'The provided PaymentMethod was previously used' } } };
+      if (token) spent.add(token);
+      if (!f.has('confirm')) return { body: { id: 'pi_plans', status: 'requires_confirmation', payment_method_options: { card: { installments: { available_plans: [3, 6].map((count) => ({ type: 'fixed_count', interval: 'month', count })) } } } } };
+      if (f.get('payment_method_options[card][installments][plan][count]') === '3') return { body: { id: `pi_${rand()}`, amount: Number(f.get('amount')), amount_received: Number(f.get('amount')), currency: 'jpy', status: 'succeeded' } };
       const c: Charge = { id: `pi_${rand()}`, amount: Number(f.get('amount')), currency: f.get('currency')!.toUpperCase(), status: 'requires_capture', collected: 0, refunded: 0, attempt: f.get('metadata[hover_attempt]')!, asked: f.get('payment_method_options[card][request_three_d_secure]') };
       books.stripe.set(c.id, c);
       assert.equal(f.get('capture_method'), 'manual');
@@ -52,6 +58,7 @@ const api = fakeApi(({ method, url, body }) => {
       assert.equal(f.get('payment_method_data[card][token]'), 'tok_googlepay');
       return { body: pi(c) };
     }
+    if (path[2] === 'pi_plans') return { body: { id: 'pi_plans', status: 'canceled' } };
     const c = books.stripe.get(path[2]!)!;
     if (path[3] === 'capture') Object.assign(c, { status: 'succeeded', collected: Number(f.get('amount_to_capture')) });
     if (path[3] === 'cancel') c.status = 'canceled';
@@ -239,6 +246,19 @@ try {
   assert.deepEqual([captured.status, captured.amount_captured, charge.collected], ['succeeded', 499_900, 499_900]);
   await page.close();
   step('BRL: an authorized card is captured');
+
+  // In yen, in three parts. Stripe names the plans once it has seen the card.
+  await shop.put('/v1/channels/stripe', { installments: 12 });
+  const yen = (await shop.post('/v1/payments', { amount: 30_000, currency: 'JPY', country: 'JP', channels: ['stripe'] })).body;
+  const inParts = await open();
+  await inParts.goto(yen.checkout_url);
+  for (const [k, v] of [[STRIPE[0], card], [STRIPE[1], '12/34'], [STRIPE[2], '123']] as const) await inParts.getByLabel(k, { exact: true }).fill(v);
+  await inParts.getByLabel('How to pay').selectOption('3');
+  await inParts.locator('#submit').click();
+  await inParts.getByText('Payment complete').waitFor();
+  assert.deepEqual(((p) => [p.status, p.installments])(await read(yen.id)), ['succeeded', 3]);
+  await inParts.close();
+  step('JPY: paid in three installments');
 
   // ------------------------------------------------------------ what is left behind
   assert.equal(books.mercado_pago, 0, 'the third acquirer cannot ask for 3D Secure, so it was left out');

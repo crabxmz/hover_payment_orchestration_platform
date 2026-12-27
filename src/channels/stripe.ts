@@ -97,6 +97,7 @@ export const stripe: ChannelDefinition = {
     { name: 'secret_key', required: true, help: 'API secret key', pattern: { test: /^(sk|rk)_test_/, live: /^(sk|rk)_live_/ } },
     { name: 'publishable_key', required: true, help: 'Publishable key, used by the checkout page', pattern: { test: /^pk_test_/, live: /^pk_live_/ } },
     { name: 'webhook_secret', help: 'Signing secret of the webhook endpoint (whsec_...)' },
+    { name: 'multicapture', help: '"true" if Stripe enabled multicapture for the account: allows several captures per payment', pattern: { test: /^(true|false)$/, live: /^(true|false)$/ } },
   ],
   csp: {
     script: ['https://js.stripe.com', 'https://*.js.stripe.com'],
@@ -130,6 +131,7 @@ export const stripe: ChannelDefinition = {
       return status < 300 ? body : fail(body, status);
     }
 
+    const multicapture = config.multicapture === 'true';
     return {
       wallets: ['apple_pay', 'google_pay'],
       async ping() {
@@ -177,13 +179,14 @@ export const stripe: ChannelDefinition = {
             currency: p.currency.toLowerCase(),
             confirm: true,
             capture_method: p.capture ? undefined : 'manual',
-            ...(parts > 1 ? { payment_method_types: ['card'] } : { automatic_payment_methods: { enabled: true } }),
+            automatic_payment_methods: { enabled: true },
             payment_method_options: {
               ...(parts > 1 || p.recurring ? {} : { wechat_pay: { client: 'web' } }), // WeChat Pay fails without it
               card: {
                 network: p.method.network,
                 request_three_d_secure: p.challenge ? 'challenge' : undefined,
-                request_multicapture: p.capture ? undefined : 'if_available',
+                // An account without the feature is refused altogether, "if available" or not, and the card token is spent.
+                request_multicapture: multicapture && !p.capture ? 'if_available' : undefined,
                 installments: parts > 1 ? { enabled: true, plan: { type: 'fixed_count', interval: 'month', count: parts } } : undefined,
               },
             },
@@ -215,7 +218,7 @@ export const stripe: ChannelDefinition = {
       },
 
       // Several captures need the feature on the Stripe account and a card that allows it; otherwise Stripe says no.
-      multiCapture: true,
+      ...(multicapture ? { multiCapture: true as const } : {}),
       async capture({ reference, amount, currency, key, final }) {
         return toPayment(await post(`/payment_intents/${reference}/capture`, { amount_to_capture: toStripe(amount, currency), final_capture: final ? undefined : false }, key));
       },
@@ -226,7 +229,7 @@ export const stripe: ChannelDefinition = {
       /** Stripe names the plans only on a payment, so make one, read them and throw it away. */
       async installmentPlans({ payment: p, method }) {
         if (p.currency !== 'MXN' && p.currency !== 'JPY') return [];
-        const pi = await post('/payment_intents', { amount: toStripe(p.amount, p.currency), currency: p.currency.toLowerCase(), payment_method: String(method.token), payment_method_types: ['card'], payment_method_options: { card: { installments: { enabled: true } } }, metadata: { hover_lookup: p.id } }, `${p.id}:plans:${method.token}`);
+        const pi = await post('/payment_intents', { amount: toStripe(p.amount, p.currency), currency: p.currency.toLowerCase(), payment_method: String(method.token), automatic_payment_methods: { enabled: true }, payment_method_options: { card: { installments: { enabled: true } } }, metadata: { hover_lookup: p.id } }, `${p.id}:plans:${method.token}`);
         await post(`/payment_intents/${pi.id}/cancel`, {}, `${pi.id}:cancel`).catch(() => {});
         const plans: any[] = pi.payment_method_options?.card?.installments?.available_plans ?? [];
         return plans.filter((x) => x.type === 'fixed_count' && x.interval === 'month').map((x) => ({ count: x.count }));

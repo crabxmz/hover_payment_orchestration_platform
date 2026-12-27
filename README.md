@@ -250,7 +250,7 @@ The customer types the card on your checkout page, and the number goes from the 
 | Simulator | A made-up card form for testing. Use only its test cards |
 
 - **Dual-branded cards** (such as Cartes Bancaires with Visa): the customer picks the brand, as EU rules ask. With your own token, send `payment_method.network`.
-- **Installments:** allow them for the channel, then set `max_installments` on the payment. The channel says which plans the card gets. With your own token, send `payment_method.installments`.
+- **Installments:** allow them for the channel, then set `max_installments` on the payment. The channel says which plans the card gets. With your own token, send `payment_method.installments`. At Stripe, asking for the plans uses the token up; make a new one for the payment.
 
 This usually means the short PCI questionnaire (SAQ A), but your acquirer decides that. Not legal advice.
 
@@ -259,7 +259,7 @@ This usually means the short PCI questionnaire (SAQ A), but your acquirer decide
 By default the bank decides whether the customer must confirm a card payment. You can ask for it, on the payment or in a routing rule: `challenge` asks every time, `after_decline` once a card was declined for this payment. The second is a middle way: most customers are not bothered, and a second card gets a closer look.
 
 - **It is a request.** The customer's bank has the last word and may approve without asking.
-- **Works with** Stripe, Checkout.com with its public key, and the simulator. While a payment needs it, other card channels are left out, because their pages cannot be told to ask.
+- **Works with** Stripe, Checkout.com and the simulator. While a payment needs it, other card channels are left out, because their pages cannot be told to ask.
 - **Not for wallets**, which check the customer themselves, nor for repeat charges, where nobody is there to confirm.
 
 ### Release a hold and keep the sale
@@ -278,7 +278,7 @@ Lost chargebacks are counted by themselves for channels that report them. For an
 curl localhost:8080/v1/payments/$ID/capture -H "Authorization: Bearer $TEST_API_KEY" -d '{"amount": 1000, "final": false}'
 ```
 
-Repeat it for each delivery; the last one without `final`, or release the rest with `void`. Works with Stripe (for accounts that have multicapture), Checkout.com, Klarna and the simulator. Channels that allow one capture say so and leave the payment as it was. What has been captured can be refunded, in full or in part, while the rest is on hold.
+Repeat it for each delivery; the last one without `final`, or release the rest with `void`. Works with Stripe (if your account has multicapture: set `STRIPE_*_MULTICAPTURE=true`), Checkout.com, Klarna and the simulator. Channels that allow one capture say so and leave the payment as it was. What has been captured can be refunded, in full or in part, while the rest is on hold.
 
 ## Recurring payments
 
@@ -358,7 +358,7 @@ It runs against the channel's real sandbox. Where the channel has test tokens (S
 
 | Channel | Customer pays on | Needs on the payment | Capture later | Chargebacks reported | Tested against the real sandbox |
 | --- | --- | --- | --- | --- | --- |
-| Stripe | our checkout | | yes, in parts | yes | **payments, 3D Secure, refunds, chargeback**; also Bancontact, EPS, KakaoPay, Naver Pay, PAYCO, Samsung Pay and WeChat Pay |
+| Stripe | our checkout | | yes; in parts if enabled | yes | **card form, 3D Secure, decline, authorize, capture, cancel, refund, chargeback, brand choice, installments (JPY), recurring, subscriptions** in BRL, USD, CNY; event messages replayed into the webhook handler |
 | Yuno | our checkout | `country` | yes | yes | login only |
 | PayPal | its page | | | yes | **payments, refunds, declines** with PayPal's test card; its page opens, but no buyer has paid on it yet |
 | Adyen | its page | | yes | yes | login only |
@@ -381,7 +381,7 @@ It runs against the channel's real sandbox. Where the channel has test tokens (S
 
 "Login only" means the real server refused a made-up key as expected. The payment calls were tested against stand-ins of our own (`test/providers.ts`), so run `npm run verify` with your keys before you rely on a channel.
 
-**Newer and not yet run against any real account:** asking for 3D Secure at Stripe, recurring payments at Stripe, Stripe's new card form with brand choice and installments, captures in parts at other channels than Checkout.com, and Mercado Pago's card form. They were built from the channels' documentation and tested with stand-ins and the simulator.
+**Not yet run against any real account:** Google Pay's own payment sheet (its charge at Stripe is), captures in parts at Stripe and Klarna, Mercado Pago's card form, and webhooks arriving over the internet. These were built from the channels' documentation and tested with stand-ins.
 
 The checkout hides a channel that does not take the payment's currency, lacks a field it needs, or cannot capture later when you ask for that. `GET /v1/channels` lists these limits.
 

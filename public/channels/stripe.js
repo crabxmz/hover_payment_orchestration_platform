@@ -38,6 +38,7 @@ export async function mount(box, ctx) {
     const parts = { number: elements.create('cardNumber', { style: STYLE }), expiry: elements.create('cardExpiry', { style: STYLE }), cvc: elements.create('cardCvc', { style: STYLE }) };
     const complete = {};
     let method; // the token for what is in the fields now
+    let edits = 0;
     const tokenize = () =>
       (method ??= stripe.createPaymentMethod({ type: 'card', card: parts.number }).then(({ paymentMethod, error }) => {
         if (error) throw problem(error.message);
@@ -48,15 +49,17 @@ export async function mount(box, ctx) {
       part.on('change', async (e) => {
         complete[k] = e.complete;
         method = undefined;
+        const edit = ++edits;
         if (k === 'number') form.setBrands(e.brand && e.brand !== 'unknown' ? [e.brand] : []);
         if (!complete.number || !complete.expiry || !complete.cvc) return form.setPlans([]);
-        const mine = tokenize();
-        const pm = await mine.catch(() => null);
-        if (!pm || mine !== method) return; // changed meanwhile, or Stripe says no; submitting will tell why
+        const pm = await tokenize().catch(() => null);
+        if (!pm || edit !== edits) return; // changed meanwhile, or Stripe says no; submitting will tell why
         const names = pm.card.networks?.available ?? [];
         if (names.length > 1) form.setBrands(names);
-        const plans = ctx.maxInstallments > 1 ? await ctx.plans({ token: pm.id }).catch(() => []) : [];
-        if (mine === method) form.setPlans(plans);
+        if (!(ctx.maxInstallments > 1)) return form.setPlans([]);
+        method = undefined; // asking for the plans spends this token; paying makes a new one
+        const plans = await ctx.plans({ token: pm.id }).catch(() => []);
+        if (edit === edits) form.setPlans(plans);
       });
     }
     return {

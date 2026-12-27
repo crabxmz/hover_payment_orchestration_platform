@@ -83,7 +83,8 @@ export const checkoutCom: ChannelDefinition = {
     return {
       ping: async () => void (await send('GET', '/payments?reference=hover-credentials-check')),
 
-      ...(config.public_key ? { cardForm: true as const, threeDSecure: true as const, clientConfig: () => ({ public_key: config.public_key }) } : {}),
+      threeDSecure: true,
+      ...(config.public_key ? { cardForm: true as const, clientConfig: () => ({ public_key: config.public_key }) } : {}),
 
       async create(p) {
         if (p.method.token !== '') {
@@ -121,6 +122,7 @@ export const checkoutCom: ChannelDefinition = {
             capture: p.capture,
             processing_channel_id: config.processing_channel_id,
             billing: { address: { country: p.country } },
+            '3ds': { enabled: true, challenge_indicator: p.challenge ? 'challenge_requested' : undefined },
             customer: p.customer?.email ? { email: p.customer.email } : undefined,
             success_url: p.returnUrl,
             failure_url: p.returnUrl,

@@ -281,7 +281,7 @@ C,M,,,,${day} 00:00:00,CET,MerchantPayout,,EUR,24.60,,1,EUR,24.60,,,,,
 });
 
 test('Stripe, Checkout.com and Mercado Pago get tokens, brands, plans and partial captures in their own words', async () => {
-  const s = await start({ STRIPE_TEST_SECRET_KEY: 'sk_test_x', STRIPE_TEST_PUBLISHABLE_KEY: 'pk_test_x', CHECKOUT_COM_TEST_SECRET_KEY: 'sk_sbox_x', CHECKOUT_COM_TEST_PUBLIC_KEY: 'pk_sbox_x', CHECKOUT_COM_TEST_PROCESSING_CHANNEL_ID: 'pc_1', MERCADO_PAGO_TEST_ACCESS_TOKEN: 'x', MERCADO_PAGO_TEST_PUBLIC_KEY: 'y' });
+  const s = await start({ STRIPE_TEST_SECRET_KEY: 'sk_test_x', STRIPE_TEST_PUBLISHABLE_KEY: 'pk_test_x', STRIPE_TEST_MULTICAPTURE: 'true', CHECKOUT_COM_TEST_SECRET_KEY: 'sk_sbox_x', CHECKOUT_COM_TEST_PUBLIC_KEY: 'pk_sbox_x', CHECKOUT_COM_TEST_PROCESSING_CHANNEL_ID: 'pc_1', MERCADO_PAGO_TEST_ACCESS_TOKEN: 'x', MERCADO_PAGO_TEST_PUBLIC_KEY: 'y' });
   let got = 0;
   const card = { brand: 'visa', network: 'cartes_bancaires', funding: 'credit', country: 'FR', last4: '1001' };
   const run = Math.random().toString(36).slice(2);
@@ -322,7 +322,7 @@ test('Stripe, Checkout.com and Mercado Pago get tokens, brands, plans and partia
     assert.deepEqual((await s.post(`/v1/payments/${m.id}/installments`, { channel: 'stripe', payment_method: { token: 'pm_mx' } })).body.data, [{ count: 3 }]);
     await s.post(`/v1/payments/${m.id}/confirm`, { channel: 'stripe', payment_method: { token: 'pm_mx', installments: 3 } });
     q = new URLSearchParams(last('stripe.com', '/payment_intents').body);
-    assert.deepEqual([q.get('payment_method_options[card][installments][plan][count]'), q.get('payment_method_types[0]'), q.get('automatic_payment_methods[enabled]')], ['3', 'card', null]);
+    assert.deepEqual([q.get('payment_method_options[card][installments][plan][count]'), q.get('payment_method_types[0]'), q.get('automatic_payment_methods[enabled]')], ['3', null, 'true'], 'newer accounts refuse payment_method_types');
 
     const c = (await s.post('/v1/payments', { amount: 1000, currency: 'GBP', country: 'GB', capture_method: 'manual', channel: 'checkout_com', payment_method: { token: 'tok_1', network: 'visa' } })).body;
     assert.deepEqual([c.status, c.card.category, c.card.funding], ['authorized', 'commercial', 'credit'], JSON.stringify(c));

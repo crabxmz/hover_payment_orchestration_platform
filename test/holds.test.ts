@@ -53,7 +53,7 @@ test('3D Secure: asked for by the payment or the rule, always or after a decline
 
 test('3D Secure: what Stripe and Checkout.com are sent; a wallet at Stripe is not asked', async () => {
   const s = await start({ STRIPE_TEST_SECRET_KEY: 'sk_test_x', STRIPE_TEST_PUBLISHABLE_KEY: 'pk_test_x', GOOGLE_PAY_TEST_MERCHANT_NAME: 'x', CHECKOUT_COM_TEST_SECRET_KEY: 'sk_sbox_x', CHECKOUT_COM_TEST_PROCESSING_CHANNEL_ID: 'pc_x', CHECKOUT_COM_TEST_PUBLIC_KEY: 'pk_sbox_x' });
-  const api = fakeApi((c) => (c.url.host === 'api.stripe.com' ? { body: { id: `pi_${rand()}`, currency: 'usd', amount: 1000, amount_received: 1000, status: 'succeeded' } } : { body: { id: `pay_${rand()}`, status: 'Authorized', amount: 1000, currency: 'USD' } }));
+  const api = fakeApi((c) => (c.url.pathname === '/hosted-payments' ? { status: 201, body: { id: `hpp_${rand()}`, _links: { redirect: { href: 'https://page.test/' } } } } : c.url.host === 'api.stripe.com' ? { body: { id: `pi_${rand()}`, currency: 'usd', amount: 1000, amount_received: 1000, status: 'succeeded' } } : { body: { id: `pay_${rand()}`, status: 'Authorized', amount: 1000, currency: 'USD' } }));
   try {
     for (const [three_d_secure, stripe, cko] of [['challenge', 'challenge', 'challenge_requested'], ['automatic', null, undefined]] as const) {
       await s.pay('pm_1', { three_d_secure }, 'stripe');
@@ -61,6 +61,14 @@ test('3D Secure: what Stripe and Checkout.com are sent; a wallet at Stripe is no
       await s.pay('tok_1', { three_d_secure, country: 'BR' }, 'checkout_com');
       assert.equal(JSON.parse(api.calls.at(-1)!.body)['3ds'].challenge_indicator, cko);
     }
+    // Checkout.com's own page can be told as well.
+    const page = (await s.post('/v1/payments', { amount: 1000, currency: 'USD', country: 'BR', channel: 'checkout_com', three_d_secure: 'challenge' })).body;
+    assert.ok(page.id, JSON.stringify(page));
+    assert.equal(JSON.parse(api.calls.findLast((c) => c.url.pathname === '/hosted-payments')!.body)['3ds'].challenge_indicator, 'challenge_requested');
+    // Stripe refuses every authorization that mentions multicapture if the account does not have it.
+    const hold = await s.pay('pm_1', { capture_method: 'manual' }, 'stripe');
+    assert.ok(!api.calls.at(-1)!.body.includes('multicapture'));
+    assert.ok(hold.id);
     assert.equal((await s.pay('{"id":"tok_1"}', { three_d_secure: 'challenge' }, 'google_pay')).status, 'succeeded');
     assert.equal(new URLSearchParams(api.calls.at(-1)!.body).get('payment_method_options[card][request_three_d_secure]'), null);
   } finally {
