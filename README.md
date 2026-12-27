@@ -358,7 +358,7 @@ It runs against the channel's real sandbox. Where the channel has test tokens (S
 
 | Channel | Customer pays on | Needs on the payment | Capture later | Chargebacks reported | Tested against the real sandbox |
 | --- | --- | --- | --- | --- | --- |
-| Stripe | our checkout | | yes; in parts if enabled | yes | **card form, 3D Secure, decline, authorize, capture, cancel, refund, chargeback, brand choice, installments (JPY), recurring, subscriptions** in BRL, USD, CNY; event messages replayed into the webhook handler |
+| Stripe | our checkout | | yes; in parts if enabled | yes | **card form, 3D Secure, decline, authorize, capture, cancel, refund, chargeback, brand choice, installments (JPY), recurring, subscriptions** in BRL, USD, CNY; event messages replayed into the webhook handler; also Bancontact, EPS, KakaoPay, Naver Pay, PAYCO, Samsung Pay and WeChat Pay |
 | Yuno | our checkout | `country` | yes | yes | login only |
 | PayPal | its page | | | yes | **payments, refunds, declines** with PayPal's test card; its page opens, but no buyer has paid on it yet |
 | Adyen | its page | | yes | yes | login only |

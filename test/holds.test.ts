@@ -107,6 +107,7 @@ test('checkout.com: a customer who leaves the bank page or the checkout does not
   let [ref, status] = ['', 'Pending'];
   const api = fakeApi((c) => {
     if (c.url.pathname === '/hosted-payments') return { status: 201, body: { id: `hpp_${ref}`, _links: { redirect: { href: 'https://page.test/' } } } };
+    if (c.url.pathname.endsWith('/refunds')) return { status: 202, body: { action_id: `act_${rand()}` } };
     if (c.method === 'POST') return { status: 202, body: { id: ref, status: 'Pending', _links: { redirect: { href: 'https://3ds.test/' } } } };
     return { body: c.url.pathname.endsWith('/actions') ? [] : { id: ref, payment_id: ref, status, amount: 1000, currency: 'USD' } };
   });
@@ -135,7 +136,7 @@ test('checkout.com: a customer who leaves the bank page or the checkout does not
     const about = { id: ref, action_id: refund.reference, reference: refund.id, amount: 400, currency: 'USD' };
     await hook('payment_refunded', about);
     assert.equal((await read(s, p.id)).amount_refunded, 400);
-    await hook('payment_refund_returned', { ...about, action_id: 'act_other' });
+    await hook('payment_refund_returned', { ...about, action_id: `act_${rand()}` });
     assert.equal((await read(s, p.id)).amount_refunded, 0);
     const dispute = { id: `dsp_${rand()}`, payment_id: ref, amount: 1000, currency: 'USD', category: 'fraudulent' };
     for (const [type, taken] of [['dispute_lost', 1000], ['dispute_arbitration_sent_to_scheme', 1000], ['dispute_arbitration_won', 0]] as const) {
