@@ -20,6 +20,7 @@ export function mount(box, ctx) {
     const i = Object.assign(document.createElement('input'), { inputMode: 'numeric', autocomplete: 'off', ...props });
     i.setAttribute('aria-label', props.label);
     host.append(i);
+    host.classList.add('own'); // the input draws the box, not its host
     return i;
   };
   const number = input(form.number, { label: 'Card number', placeholder: '1234 1234 1234 1234', maxLength: 23 });

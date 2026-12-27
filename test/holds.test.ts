@@ -69,6 +69,31 @@ test('3D Secure: what Stripe and Checkout.com are sent; a wallet at Stripe is no
   }
 });
 
+test('checkout.com: a decline after 3D Secure gives the reason', async () => {
+  const s = await start({ CHECKOUT_COM_TEST_SECRET_KEY: 'sk_sbox_x', CHECKOUT_COM_TEST_PROCESSING_CHANNEL_ID: 'pc_x', CHECKOUT_COM_TEST_PUBLIC_KEY: 'pk_sbox_x' });
+  let reason = ['20005', 'Declined - Do Not Honour'];
+  const pay = `pay_${rand()}`;
+  // As the real sandbox answers: the payment says only "Declined", its actions say why.
+  const api = fakeApi((c) => {
+    if (c.method === 'POST') return { status: 202, body: { id: pay + reason[0], status: 'Pending', _links: { redirect: { href: 'https://3ds.test/' } } } };
+    if (c.url.pathname.endsWith('/actions')) return { body: [{ id: 'act_1', type: 'Authorization', approved: false, response_code: reason[0], response_summary: reason[1] }] };
+    return { body: { id: pay + reason[0], status: 'Declined', amount: 1000, currency: 'USD' } };
+  });
+  try {
+    await s.db.run('DELETE FROM settings');
+    for (const [code, text] of [['20005', 'Declined - Do Not Honour'], ['30043', 'Stolen Card - Pick Up']] as const) {
+      reason = [code, text];
+      const p = await s.pay('tok_1', { country: 'BR' }, 'checkout_com');
+      const after = (await s.post(`/v1/payments/${p.id}/sync`)).body;
+      assert.deepEqual([after.status, after.last_error.code, after.last_error.message], ['requires_payment_method', code, text]);
+      assert.equal((await s.get(`/v1/payments/${p.id}/attempts`)).body.data[0].code, code);
+    }
+  } finally {
+    api.restore();
+    await s.stop();
+  }
+});
+
 test('keep_open: the hold is given back and the same checkout takes another payment, once', async () => {
   const s = await start();
   try {

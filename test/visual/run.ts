@@ -103,7 +103,7 @@ const shop = await demo();
 const browser = await chromium.launch({ ...(process.env.CHROME ? { executablePath: process.env.CHROME } : { channel: 'chrome' }), args: ['--no-sandbox', '--no-proxy-server', '--font-render-hinting=none', '--disable-lcd-text'] });
 const open = async (width = 1360, height = 900) => {
   const context = await browser.newContext({ viewport: { width, height }, locale: 'en-US', timezoneId: 'UTC', hasTouch: width < 600 });
-  await context.clock.install({ time: Date.now() });
+  await context.clock.setFixedTime(Date.now()); // timers go on as usual
   const page = await context.newPage();
   page.setDefaultTimeout(8000);
   page.on('pageerror', (e) => say(false, `script error: ${e.message}`));
@@ -140,6 +140,8 @@ try {
   await page.goto(shop.link);
   await page.getByText('Welcome, Ana Silva').waitFor();
   await look(page, 'sign-in');
+  const seen = await page.evaluate(() => new Date().toISOString()); 
+  say(seen.startsWith('2026-12-26'), `the page lives on the fixed day (${seen})`);
   await join(page, shop.link);
   for (const name of PAGES) {
     await to(page, name);

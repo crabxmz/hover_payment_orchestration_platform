@@ -81,7 +81,8 @@ const SCRIPTS: Record<string, string> = {
       mount: (host) => { host.append(input); input.oninput = () => input.go?.({ complete: input.value.length > 2, brand: 'visa' }); }, on: (e, go) => { input.go = go; } }; } }),
     createPaymentMethod: async () => ({ paymentMethod: { id: 'pm_declined_' + Math.random().toString(36).slice(2), card: { networks: { available: ['visa'] } } } }) }; };`,
   'https://cdn.checkout.com/js/framesv2.min.js': `window.Frames = { Events: { PAYMENT_METHOD_CHANGED: 'x' }, addEventHandler() {}, enableSubmitForm() {}, isCardValid: () => [...document.querySelectorAll('.frame')].every((i) => i.value),
-    submitCard: async () => ({ token: 'tok_card' }), init(o) { for (const k of ['card-number', 'expiry-date', 'cvv']) { const i = document.createElement('input'); i.className = 'frame'; i.setAttribute('aria-label', k); document.querySelector('.' + k + '-frame').append(i); } o.ready(); } };`,
+    submitCard: async () => ({ token: 'tok_card' }), init(o) { for (const k of ['card-number', 'expiry-date', 'cvv']) { const i = document.createElement('input'); i.className = 'frame'; i.setAttribute('aria-label', k); const f = document.querySelector('.' + k + '-frame'); f.append(i); const fill = document.createElement('input'); fill.disabled = true; fill.hidden = true; f.append(fill); } // the real one adds inputs for autofill, too
+ o.ready(); } };`,
   'https://pay.google.com/gp/p/js/pay.js': `window.google = { payments: { api: { PaymentsClient: class {
     async isReadyToPay() { return { result: true }; }
     createButton({ onClick }) { const b = document.createElement('button'); b.type = 'button'; b.textContent = 'Buy with Google Pay'; b.onclick = onClick; return b; }
@@ -160,6 +161,8 @@ async function payByCard(amount: number, currency: string) {
   assert.deepEqual((await shop.get(`/v1/payments/${p.id}/route`)).body.options[0].channel, 'checkout_com');
   step(`${currency}: the first card is declined at Stripe, the checkout moves to Checkout.com`);
 
+  // Each field has its box, whatever the channel's script puts inside.
+  for (const f of ['card-number', 'expiry-date', 'cvv']) assert.equal(await page.locator(`.${f}-frame`).evaluate((e) => getComputedStyle(e).borderTopWidth), '1px', f);
   await typeCard(page, CKO);
   await page.getByRole('button', { name: 'Confirmar compra' }).waitFor();
   const charge = [...books.checkout_com.values()].at(-1)!;

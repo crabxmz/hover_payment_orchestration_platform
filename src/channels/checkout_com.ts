@@ -64,7 +64,7 @@ export const checkoutCom: ChannelDefinition = {
     { name: 'secret_key', required: true, help: 'Secret API key', pattern: { test: /^sk_sbox_/, live: /^sk_(?!sbox_)/ } },
     { name: 'processing_channel_id', required: true, help: 'Processing channel (pc_...)' },
     { name: 'public_key', help: 'Public API key. With it, customers type their card on our checkout instead of a page at Checkout.com', pattern: { test: /^pk_sbox_/, live: /^pk_(?!sbox_)/ } },
-    { name: 'prefix', help: 'The first part of your own API address, from Dashboard > Settings' },
+    { name: 'prefix', help: 'The first 8 characters of your client ID, after cli_. Newer accounts cannot connect without it' },
     { name: 'webhook_secret', help: 'Signature key of the webhook' },
   ],
   csp: { script: ['https://cdn.checkout.com', 'https://js.checkout.com'], frame: ['https://js.checkout.com'], connect: ['https://*.checkout.com'], img: ['https://*.checkout.com'] },
@@ -137,6 +137,12 @@ export const checkoutCom: ChannelDefinition = {
           payment = h.payment_id;
         }
         const p = await send('GET', `/payments/${payment}`);
+        if (p?.status === 'Declined' && !p.response_code) {
+          // Only the answer to the charge itself carries the reason. Later, after 3D Secure, it is with the payment's actions.
+          const actions = [(await send('GET', `/payments/${payment}/actions`)) ?? []].flat();
+          const no = actions.find((a: any) => a.type === 'Authorization' && a.approved === false);
+          return toPayment({ ...p, response_code: no?.response_code, response_summary: no?.response_summary });
+        }
         return p && toPayment(p);
       },
 
