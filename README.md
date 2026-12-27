@@ -362,7 +362,7 @@ It runs against the channel's real sandbox. Where the channel has test tokens (S
 | Yuno | our checkout | `country` | yes | yes | login only |
 | PayPal | its page | | | yes | **payments, refunds, declines** with PayPal's test card; its page opens, but no buyer has paid on it yet |
 | Adyen | its page | | yes | yes | login only |
-| Checkout.com | its page, or our checkout | `country` | yes, in parts | yes | **card form, 3D Secure without a challenge, decline, capture in parts, cancel, keep open** in BRL, USD, CNY; refunds were refused because the test account had no balance |
+| Checkout.com | its page, or our checkout | `country` | yes, in parts | yes | **card form, 3D Secure with and without a challenge, failed challenge, decline, capture in parts, cancel, keep open** in BRL, USD, CNY; refunds were refused because the test account had no balance |
 | Airwallex | its page | | yes | yes | **payments, 3D Secure, declines, capture later, void, refunds** |
 | Square | its page | | | yes | login only |
 | Klarna | its page | `country` | yes, in parts | | real login works; payments **not yet**: our test account may not take any |
@@ -381,7 +381,7 @@ It runs against the channel's real sandbox. Where the channel has test tokens (S
 
 "Login only" means the real server refused a made-up key as expected. The payment calls were tested against stand-ins of our own (`test/providers.ts`), so run `npm run verify` with your keys before you rely on a channel.
 
-**Newer and not yet run against any real account:** a 3D Secure challenge to its end, recurring payments at Stripe, Stripe's new card form with brand choice and installments, captures in parts at other channels than Checkout.com, and Mercado Pago's card form. They were built from the channels' documentation and tested with stand-ins and the simulator.
+**Newer and not yet run against any real account:** asking for 3D Secure at Stripe, recurring payments at Stripe, Stripe's new card form with brand choice and installments, captures in parts at other channels than Checkout.com, and Mercado Pago's card form. They were built from the channels' documentation and tested with stand-ins and the simulator.
 
 The checkout hides a channel that does not take the payment's currency, lacks a field it needs, or cannot capture later when you ask for that. `GET /v1/channels` lists these limits.
 
