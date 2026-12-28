@@ -200,12 +200,12 @@ describe('upkeep', () => {
   });
 
   test('card numbers are refused in every text, long order numbers are not', async () => {
-    for (const body of [{ description: 'paid with 4242 4242 4242 4242' }, { metadata: { note: '378282246310005' } }, { customer: { document: '5555-5555-5555-4444' } }]) {
+    for (const body of [{ description: 'paid with 4242 4242 4242 4242' }, { metadata: { note: '378282246310005' } }, { customer: { document: '5555-5555-5555-4444' } }, { order_id: 'ORD-4242424242424242' }]) {
       const r = await s.post('/v1/payments', { amount: 1000, currency: 'USD', ...body });
       assert.equal(r.status, 400, JSON.stringify(body));
       assert.ok(!JSON.stringify(r.body).includes('4242'));
     }
-    for (const order_id of ['1798452247000000', '9000000000000001', 'ORD-4242424242424242']) assert.equal((await s.post('/v1/payments', { amount: 1000, currency: 'USD', order_id })).status, 201, order_id);
+    for (const order_id of ['1798452247000000', '9000000000000001', 'ORD-2026122800000017']) assert.equal((await s.post('/v1/payments', { amount: 1000, currency: 'USD', order_id })).status, 201, order_id);
   });
 
   test('before any rule is saved, customers see one card option, not a list of processors', async () => {

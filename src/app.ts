@@ -800,7 +800,7 @@ function refuseCardData(v: unknown): void {
 function refuseCardNumbers(v: unknown, at = ''): void {
   if (typeof v === 'string') {
     // Only what a card network issues, so that long order numbers pass.
-    for (const [run] of v.matchAll(/(?<![\w-])\d(?:[ -]?\d){12,18}(?![\w-])/g)) {
+    for (const [run] of v.matchAll(/(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)/g)) {
       const d = run.replace(/[ -]/g, '');
       if (/^(4(\d{12}|\d{15}|\d{18})|(5[1-5]|2[2-7])\d{14}|3[47]\d{13}|(6011|65\d\d|64[4-9]\d|35\d\d|62\d\d)\d{12}|3(0[0-5]|[689]\d)\d{11})$/.test(d) && looksLikeCard(d)) throw invalid(`${at} holds what looks like a card number. Never send card numbers here`, at);
     }
