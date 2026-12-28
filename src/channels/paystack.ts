@@ -20,7 +20,12 @@ export const paystack: ChannelDefinition = {
   currencies: ['NGN', 'GHS', 'ZAR', 'KES', 'XOF', 'USD'],
   config: [{ name: 'secret_key', required: true, help: 'Secret key. It also signs the webhooks', pattern: { test: /^sk_test_/, live: /^sk_live_/ } }],
   create(config) {
-    const send = rest('Paystack', 'https://api.paystack.co', () => ({ authorization: `Bearer ${config.secret_key}` }), (b) => ({ code: b?.code, message: b?.message }));
+    const send = rest('Paystack', 'https://api.paystack.co', () => ({ authorization: `Bearer ${config.secret_key}` }), (b) => ({
+      code: b?.code,
+      message: b?.message,
+      // Sent with HTTP 403, although nothing is wrong with the key.
+      kind: b?.type === 'validation_error' ? ('invalid' as const) : undefined,
+    }));
     // Paystack counts XOF in hundredths although the currency has none.
     const scale = (c: string) => (c === 'XOF' ? 100 : 1);
 
@@ -44,6 +49,7 @@ export const paystack: ChannelDefinition = {
     return {
       resendRefunds: false,
       ping: async () => void (await send('GET', '/transaction?perPage=1')),
+      accountCurrencies: async () => ((await send('GET', '/balance'))?.data ?? []).map((b: any) => b.currency),
       async create(p) {
         const { data } = await send('POST', '/transaction/initialize', { email: p.customer!.email, amount: p.amount * scale(p.currency), currency: p.currency, reference: dashed(p.attempt), callback_url: p.returnUrl });
         return { reference: data.reference, status: 'requires_action', nextAction: { type: 'redirect', url: data.authorization_url } };

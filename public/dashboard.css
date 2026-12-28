@@ -12,6 +12,10 @@ ul, ol { list-style: none; padding: 0; }
 .soft { color: var(--soft); }
 .small { font-size: 14px; }
 .bad { color: var(--stop); }
+.checks { list-style: none; padding: 0; margin: 8px 0; }
+.checks li { padding: 6px 0; overflow-wrap: anywhere; }
+.checks .good strong::before { content: '✓ '; }
+.checks .bad strong::before { content: '✕ '; }
 .in { width: min(1180px, 100% - 64px); margin-inline: auto; }
 
 button, input, select { font: inherit; color: inherit; }
@@ -311,3 +315,4 @@ td.long .text { text-align: left; }
 .eventpick legend { padding: 0 0 6px; font-weight: 700; }
 .eventpick label { display: flex; align-items: center; gap: 8px; padding: 3px 0; }
 .eventpick input { width: auto; }
+.gap { display: inline-block; width: 14px; }

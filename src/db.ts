@@ -52,6 +52,9 @@ const SCHEMA = [
     three_d_secure TEXT,
     reopen BIGINT NOT NULL DEFAULT 0,
     amount_returned BIGINT NOT NULL DEFAULT 0,
+    order_id TEXT,
+    expires_at BIGINT,
+    next_check BIGINT,
     return_url TEXT,
     client_secret TEXT NOT NULL,
     next_action TEXT,
@@ -73,6 +76,7 @@ const SCHEMA = [
     processor TEXT NOT NULL,
     reference TEXT,
     last_error TEXT,
+    next_check BIGINT,
     created BIGINT NOT NULL,
     updated BIGINT NOT NULL,
     UNIQUE (processor, reference)
@@ -105,7 +109,7 @@ const SCHEMA = [
     created BIGINT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS events_created ON events (livemode, created, id)`,
-  // Every try to pay, also the failed ones. Routing learns from these.
+  // Every try to pay, also the failed ones. Routing learns from these. `trouble`: when the channel left us without an answer.
   `CREATE TABLE IF NOT EXISTS attempts (
     id TEXT PRIMARY KEY,
     payment_id TEXT NOT NULL REFERENCES payments (id),
@@ -119,6 +123,8 @@ const SCHEMA = [
     status TEXT NOT NULL,
     code TEXT,
     message TEXT,
+    reference TEXT,
+    trouble BIGINT,
     created BIGINT NOT NULL,
     updated BIGINT NOT NULL
   )`,
@@ -306,6 +312,12 @@ const LATER = [
   ['payments', 'three_d_secure'],
   ['payments', 'reopen', 'BIGINT NOT NULL DEFAULT 0'],
   ['payments', 'amount_returned', 'BIGINT NOT NULL DEFAULT 0'],
+  ['payments', 'order_id'],
+  ['payments', 'expires_at', 'BIGINT'],
+  ['payments', 'next_check', 'BIGINT'],
+  ['refunds', 'next_check', 'BIGINT'],
+  ['attempts', 'reference'],
+  ['attempts', 'trouble', 'BIGINT'],
   ['events', 'actor'],
   ['events', 'payment_id'],
   ['staff', 'money', 'BIGINT NOT NULL DEFAULT 0'],
@@ -329,6 +341,11 @@ export async function openDb(url: string): Promise<Db> {
       { sql: "UPDATE payments SET amount_returned = (SELECT COALESCE(SUM(r.amount), 0) FROM fund_returns r WHERE r.payment_id = payments.id AND r.status = 'taken')", params: [] },
     ]);
   await db.run('CREATE INDEX IF NOT EXISTS events_payment ON events (payment_id)');
+  await db.run('CREATE INDEX IF NOT EXISTS payments_order ON payments (order_id)');
+  await db.run('CREATE INDEX IF NOT EXISTS payments_status ON payments (status, updated)');
+  await db.run('CREATE INDEX IF NOT EXISTS refunds_status ON refunds (status, updated)');
+  await db.run('CREATE INDEX IF NOT EXISTS attempts_reference ON attempts (reference)');
+  await db.run('CREATE INDEX IF NOT EXISTS idempotency_created ON idempotency_keys (created)');
   await db.run('CREATE INDEX IF NOT EXISTS payments_subscription ON payments (subscription_id)');
   return db;
 }

@@ -69,11 +69,15 @@ export function makePages(d) {
   async function overview() {
     const [o, stats, stl, pol, unpaid] = await Promise.all([api('GET', `/dashboard/overview?days=${days}`), api('GET', `/v1/routing/stats?days=${days}`), api('GET', '/v1/settlements'), api('GET', '/v1/policies'), api('GET', '/dashboard/subscriptions?status=past_due')]);
     const sick = [...new Set(stats.data.filter((r) => !r.healthy).map((r) => r.channel))];
+    const deaf = d.connected().filter((c) => c.settings.active && c.webhook_url && !c.state.webhook.ready);
     const differing = stl.data.filter((s) => s.different);
     const recent = pol.data.filter((u) => u.concerns && u.effective && Math.abs(Date.parse(u.effective) - Date.now()) < 120 * 86400_000);
     const todo = [
       o.disputes.to_answer > 0 && ['chargebacks', `${count(o.disputes.to_answer, 'chargeback')} to answer`, o.disputes.first_deadline ? `First deadline: ${day(o.disputes.first_deadline)}` : 'Answer before the deadline or the money is gone'],
       unpaid.data.length > 0 && ['subscriptions', `${count(unpaid.data.length, 'subscription')}${unpaid.has_more ? ' or more' : ''} with a failed payment`, 'The customer may need to pay with another card'],
+      o.late_approvals > 0 && ['payments', `${count(o.late_approvals, 'payment')} collected after all`, 'A channel took money for a try that was given up. Check if the customer paid twice', { status: 'late' }],
+      o.stuck > 0 && ['payments', `${count(o.stuck, 'payment')} without an answer for over an hour`, 'We keep asking the channel. Look them up there if this lasts', { status: 'processing' }],
+      deaf.length > 0 && ['channels', `${deaf.length === 1 ? `${deaf[0].name} cannot` : `${deaf.length} channels cannot`} send us news`, 'Chargebacks never arrive, refunds and slow payments late. Set up the webhook'],
       ...sick.map((c) => ['routing', `${d.channelName(c)} is having trouble`, 'Payments try it last until it recovers']),
       differing.length > 0 && ['settlements', `${count(differing.length, 'settlement file')} with differences`, 'What the channel paid is not what you collected'],
       recent.length > 0 && ['policies', `${count(recent.length, 'recent rule change')} for you`, recent[0].title],
@@ -89,7 +93,7 @@ export function makePages(d) {
     };
     draw(
       head('Overview', null, period(overview)),
-      todo.length > 0 && h('section', { class: 'todo' }, h('h2', {}, 'Needs your attention'), h('ul', {}, todo.map(([to, title, text]) => h('li', {}, h('button', { onclick: () => go(to) }, h('strong', {}, title), h('span', { 'data-time': /deadline/.test(text) }, text)))))),
+      todo.length > 0 && h('section', { class: 'todo' }, h('h2', {}, 'Needs your attention'), h('ul', {}, todo.map(([to, title, text, show]) => h('li', {}, h('button', { onclick: () => (show && Object.assign(filter, { status: '', channel: '', search: '' }, show), go(to)) }, h('strong', {}, title), h('span', { 'data-time': /deadline/.test(text) }, text)))))),
       !a.payments && !o.volume.length
         ? empty('No payments in this period', 'Approval rates, channel switching and response times appear here after the first payment.')
         : [
@@ -132,21 +136,29 @@ export function makePages(d) {
       last = list.data.at(-1)?.id;
       more.hidden = !list.has_more;
       rows.append(...list.data.map((p) => h('tr', { class: 'click', onclick: () => payment(p.id).catch(oops) },
-        h('td', {}, h('button', { class: 'text amount', 'aria-label': `Open payment of ${cash(p.amount, p.currency)}` }, cash(p.amount, p.currency)), h('div', { class: 'soft small' }, p.description ?? p.id)),
+        h('td', {}, h('button', { class: 'text amount', 'aria-label': `Open payment of ${cash(p.amount, p.currency)}` }, cash(p.amount, p.currency)), h('div', { class: 'soft small' }, [p.order_id, p.description].filter(Boolean).join(', ') || p.id)),
         h('td', {}, payState(p), p.amount_refunded > 0 && p.amount_refunded < p.amount_captured && h('div', { class: 'soft small' }, `${cash(p.amount_refunded, p.currency)} refunded`), p.amount_returned > 0 && p.amount_returned < p.amount_captured && h('div', { class: 'bad small' }, `${cash(p.amount_returned, p.currency)} taken back`)),
         h('td', {}, p.channel ? d.channelName(p.channel) : h('span', { class: 'soft' }, 'None yet'), p.channels_tried > 1 && h('div', { class: 'soft small' }, `After ${count(p.channels_tried - 1, 'other channel')}`)),
         h('td', {}, cardText(p.card) ?? h('span', { class: 'soft' }, '-'), p.installments && h('div', { class: 'soft small' }, `${p.installments} monthly payments`)),
         h('td', { class: 'soft nowrap', 'data-time': true }, when(p.created)))));
     }
     await add();
+    /** What the filters show, all of it, for a spreadsheet. */
+    const download = async () => {
+      const res = await fetch(`/dashboard/payments.csv?${new URLSearchParams(Object.entries(filter).filter(([, v]) => v))}`, { headers: { 'x-hover-dashboard': d.mode() } });
+      if (!res.ok) throw new Error('The file could not be made. Try again');
+      const url = URL.createObjectURL(await res.blob());
+      h('a', { href: url, download: `payments-${new Date().toISOString().slice(0, 10)}.csv` }).click();
+      setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    };
     const again = () => payments().catch(oops);
-    const search = h('input', { type: 'search', value: filter.search, placeholder: 'Payment ID, channel reference or description', 'aria-label': 'Search payments' });
+    const search = h('input', { type: 'search', value: filter.search, placeholder: 'Order, payment ID, channel reference or description', 'aria-label': 'Search payments' });
     const any = filter.status || filter.channel || filter.search;
     draw(
-      head('Payments', 'Open a payment to see every step it took, refund it or capture it.'),
+      head('Payments', 'Open a payment to see every step it took, refund it or capture it.', rows.children.length > 0 && h('button', { class: 'btn plain', onclick: () => download().catch(oops) }, 'Download as CSV')),
       h('form', { class: 'filters', onsubmit: (e) => (e.preventDefault(), (filter.search = search.value.trim()), again()) },
         labeled('Search', search, 'grow'),
-        labeled('Show', select([['', 'All payments'], ['succeeded', 'Paid'], ['authorized', 'Authorized, not captured'], ['failed', 'Not paid'], ['switched', 'Switched channel'], ['refunded', 'With refunds'], ['canceled', 'Canceled']], filter.status, (v) => ((filter.status = v), again()))),
+        labeled('Show', select([['', 'All payments'], ['succeeded', 'Paid'], ['authorized', 'Authorized, not captured'], ['failed', 'Not paid'], ['switched', 'Switched channel'], ['refunded', 'With refunds'], ['canceled', 'Canceled'], ['processing', 'Processing'], ['late', 'Collected after all']], filter.status, (v) => ((filter.status = v), again()))),
         labeled('Channel', select([['', 'All channels'], ...d.connected().filter((c) => c.processor === c.id).map((c) => [c.id, c.name])], filter.channel, (v) => ((filter.channel = v), again())))),
       rows.children.length
         ? [h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, ['Amount', 'Status', 'Channel', 'Card', 'Created'].map((t) => h('th', {}, t)))), rows)), h('p', { class: 'more' }, more)]
@@ -168,7 +180,8 @@ export function makePages(d) {
       'payment.partially_captured': [`Captured in part${who(e.actor)}`, `${cash(x.amount_captured, c)} collected so far`, 'good'],
       'payment.succeeded': [before ? `Captured${who(e.actor)}` : 'Paid', `${cash(x.amount_captured, c)} collected${x.installments ? `, customer pays in ${x.installments} parts` : ''}`, 'good'],
       'payment.failed': ['Not approved', x.last_error?.message, 'bad'],
-      'payment.canceled': [`Canceled${who(e.actor)}`, null, ''],
+      'payment.canceled': [`Canceled${who(e.actor)}`, !e.actor && p.expires_at && e.at / 1000 >= p.expires_at ? 'The checkout had expired' : null, ''],
+      'attempt.approved_late': [`Try ${x.attempt} went through after all`, `${d.channelName(x.channel)} ${x.collected ? 'collected' : 'holds'} ${cash(x.amount, c)} (${x.reference}). If the customer has paid another way or the order is off, give it back in the channel’s own dashboard`, 'bad'],
       'payment.reopened': [`Hold released${who(e.actor)}`, 'The customer can pay another way in the same checkout', ''],
       'fund_return.created': [`Money taken back${who(e.actor)}`, `${cash(x.amount, c)}${x.reason === 'chargeback' ? ', chargeback lost' : ', returned by the bank'}. It cannot be refunded any more`, 'bad'],
       'fund_return.reversed': ['Money given back to you', cash(x.amount, c), 'good'],
@@ -205,9 +218,17 @@ export function makePages(d) {
     const may = d.me().staff.money;
     const left = Math.max(0, p.amount_captured - p.amount_refunded - p.amount_returned);
     const refund = () => {
+      const free = Math.max(0, left - p.disputed);
       const amount = amountInput(left, c);
+      if (p.disputed) amount.value = d.toMajor(free || left, c);
+      const sure = h('input', { type: 'checkbox' });
       let why = 'requested_by_customer';
-      act(`/dashboard/payments/${id}/refund`, 'Refund this payment', [labeled(`Amount in ${c}, up to ${cash(left, c)}`, amount), labeled('Reason', select([['requested_by_customer', 'Customer asked for it'], ['duplicate', 'Charged twice'], ['fraudulent', 'Looks like fraud']], why, (v) => (why = v))), h('p', { class: 'soft small' }, 'The money goes back to the card or account the customer paid with. This cannot be undone.')], 'Refund', () => ({ amount: readAmount(amount, left, c), reason: why }), again);
+      act(`/dashboard/payments/${id}/refund`, 'Refund this payment', [labeled(`Amount in ${c}, up to ${cash(left, c)}`, amount), labeled('Reason', select([['requested_by_customer', 'Customer asked for it'], ['duplicate', 'Charged twice'], ['fraudulent', 'Looks like fraud']], why, (v) => (why = v))), h('p', { class: 'soft small' }, 'The money goes back to the card or account the customer paid with. This cannot be undone.'),
+        p.disputed > 0 && h('div', {}, h('p', { class: 'bad' }, `A chargeback over ${cash(p.disputed, c)} is open. If you refund now and lose it, you pay twice. Accept the chargeback instead.`), h('label', {}, sure, ' The channel told me to refund anyway'))], 'Refund', () => {
+        const n = readAmount(amount, left, c);
+        if (p.disputed && n > free && !sure.checked) throw new Error(free ? `Without the disputed part you can refund ${cash(free, c)}. Tick the box to refund more.` : 'Tick the box if the channel told you to refund anyway.');
+        return { amount: n, reason: why, ...(sure.checked ? { despite_dispute: true } : {}) };
+      }, again);
     };
     const capture = () => {
       const max = p.amount_capturable;
@@ -221,7 +242,7 @@ export function makePages(d) {
     const cancel = () => act(`/dashboard/payments/${id}/void`, p.amount_captured ? 'Release the rest?' : 'Cancel this payment?', [h('p', {}, p.amount_captured ? `${cash(p.amount_capturable, c)} is still on hold and goes back to the customer. The ${cash(p.amount_captured, c)} you captured stays yours.` : 'The hold on the customer’s money ends and nothing is collected.'), !p.amount_captured && h('div', { class: 'options column' }, pickOpen(false, 'Close the checkout as well'), pickOpen(true, 'Keep the checkout open, so the customer can pay another way'))], p.amount_captured ? 'Release the rest' : 'Cancel payment', () => (p.amount_captured ? {} : { keep_open: keepOpen }), again, p.amount_captured ? undefined : 'Keep it');
     const facts = [
       ['Amount', cash(p.amount, c)], p.amount_captured > 0 && ['Collected', cash(p.amount_captured, c)], p.amount_capturable > 0 && ['Still on hold', cash(p.amount_capturable, c)], p.amount_refunded > 0 && ['Refunded', cash(p.amount_refunded, c)], p.amount_returned > 0 && ['Taken back by the bank', cash(p.amount_returned, c)],
-      ['Channel', p.channel ? d.channelName(p.channel) : 'None yet'], cardText(p.card) && ['Card', cardText(p.card)], p.recurring && ['Recurring', p.recurring === 'first' ? 'First payment; the customer agreed to more' : 'Charged without the customer'], p.card?.issuer_country && ['Issued in', regions.of(p.card.issuer_country)], p.installments && ['Installments', `${p.installments} monthly payments`], p.country && ['Billing country', regions.of(p.country)], ['Description', p.description ?? 'None'], ['Our ID', h('code', { 'data-id': true }, p.id)], p.reference && ['Channel reference', h('code', { 'data-id': true }, p.reference)],
+      ['Channel', p.channel ? d.channelName(p.channel) : 'None yet'], cardText(p.card) && ['Card', cardText(p.card)], p.recurring && ['Recurring', p.recurring === 'first' ? 'First payment; the customer agreed to more' : 'Charged without the customer'], p.card?.issuer_country && ['Issued in', regions.of(p.card.issuer_country)], p.installments && ['Installments', `${p.installments} monthly payments`], p.country && ['Billing country', regions.of(p.country)], p.order_id && ['Order', p.order_id], ['Description', p.description ?? 'None'], p.expires_at && p.status === 'requires_payment_method' && ['Checkout closes', h('span', { 'data-time': true }, when(p.expires_at))], ['Our ID', h('code', { 'data-id': true }, p.id)], p.reference && ['Channel reference', h('code', { 'data-id': true }, p.reference)],
     ].filter(Boolean);
     let paid = false;
     const steps = p.timeline.map((e) => {
@@ -300,7 +321,7 @@ export function makePages(d) {
 
   // ---------------------------------------------------------------- webhooks
 
-  const GROUPS = { payment: 'Payments', refund: 'Refunds', fund_return: 'Money taken back', dispute: 'Chargebacks', subscription: 'Subscriptions' };
+  const GROUPS = { payment: 'Payments', refund: 'Refunds', fund_return: 'Money taken back', dispute: 'Chargebacks', attempt: 'Late approvals', channel: 'Channel health', subscription: 'Subscriptions' };
   const admin = () => d.me().staff.role === 'admin';
   const wants = (e) => (e.events[0] === '*' ? 'All events' : count(e.events.length, 'event type'));
   /** Which events to send: everything, or picked by kind. */

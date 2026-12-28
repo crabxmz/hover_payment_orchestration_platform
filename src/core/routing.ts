@@ -45,7 +45,7 @@ export interface Ruleset {
   checkout: 'best' | 'all';
 }
 
-export const DEFAULT_RULES: Ruleset = { rules: [], default: { strategy: 'smart' }, costs: {}, max_attempts: 3, explore: 5, checkout: 'all' };
+export const DEFAULT_RULES: Ruleset = { rules: [], default: { strategy: 'smart' }, costs: {}, max_attempts: 3, explore: 5, checkout: 'best' };
 
 export interface Facts extends RoutingData {
   id: string;

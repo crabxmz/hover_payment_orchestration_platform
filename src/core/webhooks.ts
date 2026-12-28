@@ -20,6 +20,7 @@ export const WEBHOOK_EVENTS = [
   'refund.created', 'refund.succeeded', 'refund.failed',
   'fund_return.created', 'fund_return.reversed',
   'dispute.created', 'dispute.updated', 'dispute.evidence_saved', 'dispute.evidence_submitted', 'dispute.accepted', 'dispute.closed',
+  'attempt.approved_late', 'channel.unhealthy', 'channel.recovered',
   'subscription.created', 'subscription.activated', 'subscription.renewed', 'subscription.payment_failed', 'subscription.updated', 'subscription.canceled', 'subscription.ended',
 ] as const;
 const KNOWN = new Set<string>(WEBHOOK_EVENTS);

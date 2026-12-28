@@ -84,3 +84,5 @@ noscript { display: block; text-align: center; padding: 24px; }
 #agreement { margin: 16px 0; font-size: 14px; line-height: 1.5; }
 #notice { margin: 0 0 16px; padding: 12px 14px; border-radius: 6px; background: #e8effb; font-size: 14px; line-height: 1.5; }
 #notice[hidden] { display: none; }
+
+.resume { display: inline; width: auto; font: inherit; font-weight: 600; color: inherit; background: none; border: 0; padding: 0; margin: 0; text-decoration: underline; cursor: pointer; }

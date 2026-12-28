@@ -62,12 +62,33 @@ export class Registry {
         }
         if (missing.length && !any) continue; // not configured at all: off
         if (missing.length) throw new Error(`${def.name} (${mode}) is missing ${missing.join(', ')}`);
+        const keys = def.config.filter((f) => /webhook|hmac/.test(f.name));
+        if (keys.length && !keys.some((f) => config[f.name]) && def.id !== 'simulator') this.#deaf.add(`${mode}:${def.id}`);
         this.#channels.set(`${mode}:${def.id}`, def.create(config, { mode, webhookUrl: `${base}/webhooks/${mode}/${def.id}`, resolve: (id) => this.get(id, mode) }));
       }
   }
 
   get(id: string, mode: Mode): Channel | undefined {
     return this.#channels.get(`${mode}:${id}`);
+  }
+  #deaf = new Set<string>();
+  /** Can we check the channel's webhooks? Without its secret, every message from it is turned away. */
+  webhookReady(id: string, mode: Mode): boolean {
+    return !this.#deaf.has(`${mode}:${id}`);
+  }
+  #takes = new Map<string, string[]>();
+  /** Ask the channels which currencies our accounts can take. Whoever does not answer keeps what was known. */
+  async learnCurrencies(modes: Mode[]): Promise<void> {
+    await Promise.all(modes.flatMap((mode) => this.enabled(mode).map(async ({ id }) => {
+      const list = await this.get(id, mode)!.accountCurrencies?.().catch((e) => void console.warn(`${id} (${mode}): could not read the account's currencies: ${e.message}`));
+      if (list?.length) this.#takes.set(`${mode}:${id}`, list);
+    })));
+  }
+  /** What a channel takes: its own list, narrowed to what our account there can do. Null: most currencies. */
+  currencies(id: string, mode: Mode): string[] | null {
+    const known = this.definition(id)?.currencies;
+    const account = this.#takes.get(`${mode}:${id}`);
+    return account ? account.filter((c) => !known || known.includes(c)) : (known ?? null);
   }
   definition(id: string) {
     return this.definitions.find((d) => d.id === id);

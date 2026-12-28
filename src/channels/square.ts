@@ -1,3 +1,4 @@
+import { ChannelError } from '../errors.ts';
 import { header, hmac, rest, safeEqual } from './http.ts';
 import type { ChannelDefinition, ChannelEvent, ChannelPayment, ChannelRefund, DisputeStatus } from './types.ts';
 
@@ -36,11 +37,18 @@ export const square: ChannelDefinition = {
 
     return {
       ping: async () => void (await send('GET', `/locations/${config.location_id}`)),
+      accountCurrencies: async () => [(await send('GET', `/locations/${config.location_id}`))?.location?.currency].filter(Boolean),
       async create(p) {
         const amount_money = { amount: p.amount, currency: p.currency };
         if (p.method.token) {
-          const { payment } = await send('POST', '/payments', { source_id: p.method.token, idempotency_key: p.attempt, amount_money, autocomplete: p.capture, location_id: config.location_id, note: p.attempt });
-          return toPayment(payment);
+          try {
+            const { payment } = await send('POST', '/payments', { source_id: p.method.token, idempotency_key: p.attempt, amount_money, autocomplete: p.capture, location_id: config.location_id, note: p.attempt });
+            return toPayment(payment);
+          } catch (e) {
+            // A decline comes as an error, with a text for developers.
+            if (!(e instanceof ChannelError) || e.kind !== 'declined') throw e;
+            return { reference: '', status: 'failed', error: { code: e.code, message: 'The card was declined. Try again or pay another way.' } };
+          }
         }
         const { payment_link } = await send('POST', '/online-checkout/payment-links', {
           idempotency_key: p.attempt,

@@ -18,14 +18,13 @@ export async function mount(box, ctx) {
   let open;
   async function show(id) {
     open = id;
-    ctx.showError();
     for (const t of tabs.children) t.setAttribute('aria-selected', String(t.dataset.id === id));
     for (const [k, p] of Object.entries(panels)) p.hidden = k !== id;
     made[id] ??= (id === 'card' ? card : other)(panels[id]);
     await made[id];
   }
   for (const [id, text] of [['card', 'Card'], ['other', 'Other ways to pay']]) {
-    const b = Object.assign(document.createElement('button'), { type: 'button', textContent: text, onclick: () => show(id).catch((e) => ctx.showError(e.message)) });
+    const b = Object.assign(document.createElement('button'), { type: 'button', textContent: text, onclick: () => (ctx.showError(), show(id)).catch((e) => ctx.showError(e.message)) });
     b.setAttribute('role', 'tab');
     b.dataset.id = id;
     tabs.append(b);
@@ -37,6 +36,7 @@ export async function mount(box, ctx) {
     const elements = stripe.elements();
     const parts = { number: elements.create('cardNumber', { style: STYLE }), expiry: elements.create('cardExpiry', { style: STYLE }), cvc: elements.create('cardCvc', { style: STYLE }) };
     const complete = {};
+    const wrong = {}; // what Stripe says about a field
     let method; // the token for what is in the fields now
     let edits = 0;
     const tokenize = () =>
@@ -48,6 +48,7 @@ export async function mount(box, ctx) {
       part.mount(form[k]);
       part.on('change', async (e) => {
         complete[k] = e.complete;
+        wrong[k] = e.error?.message;
         method = undefined;
         const edit = ++edits;
         if (k === 'number') form.setBrands(e.brand && e.brand !== 'unknown' ? [e.brand] : []);
@@ -64,6 +65,8 @@ export async function mount(box, ctx) {
     }
     return {
       async submit() {
+        const fault = wrong.number ?? wrong.expiry ?? wrong.cvc;
+        if (fault) throw problem(fault);
         if (!complete.number || !complete.expiry || !complete.cvc) throw problem('Fill in the card number, expiry date and security code.');
         const choice = { network: form.network(), installments: form.installments() };
         const pm = await tokenize();

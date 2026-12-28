@@ -187,7 +187,7 @@ test('the checkout secret opens one payment and shows nothing private', async ()
   assert.deepEqual(view.channels.map((c: any) => c.id), ['simulator']);
   assert.ok(!('metadata' in view.payment) && !('client_secret' in view.payment) && !('reference' in view.payment));
   const no = await s.post(`/checkout/${a.id}/confirm`, { channel: 'simulator', payment_method: { token: 'sim_decline' } }, as(a));
-  assert.deepEqual([no.status, no.body], [402, { error: { code: 'declined', message: 'The card has insufficient funds' } }]);
+  assert.deepEqual([no.status, no.body], [402, { error: { code: 'declined', message: 'There is not enough money on this card. Try another card or pay another way.' } }]);
   const paid = await s.post(`/checkout/${a.id}/confirm`, { channel: 'simulator', payment_method: { token: 'sim_success' } }, as(a));
   assert.equal(paid.body.status, 'succeeded');
   const page = await s.get(`/pay/${a.id}`);

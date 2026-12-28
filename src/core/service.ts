@@ -24,6 +24,8 @@ export type PaymentStatus = 'requires_payment_method' | 'processing' | 'requires
 const now = () => Math.floor(Date.now() / 1000);
 const json = (v: unknown) => (v === undefined || v === null ? null : JSON.stringify(v));
 const parse = (v: string | null) => (v ? JSON.parse(v) : null);
+/** Tries that say something about the channel. One that follows a decline gets the hard cases, which would make every fallback channel look bad. */
+const FRESH = "NOT EXISTS (SELECT 1 FROM attempts b WHERE b.payment_id = a.payment_id AND b.number < a.number AND b.status = 'declined')";
 const attemptKey = (p: Row) => `${p.id}:${p.attempt}`;
 
 /** How long an unanswered capture or void blocks another one. */
@@ -36,6 +38,10 @@ const REFUND_RESEND = 23 * 3600;
 /** A channel counts as unhealthy when this many recent tries hit trouble on its side, and at least half of all. */
 const TROUBLE = { seconds: 300, errors: 3 };
 const TRACK_RECORD = 30 * 86400;
+/** Or when, out of this many recent payments, less than half as many are approved as usual. */
+const SLUMP = { seconds: 1800, payments: 20 };
+/** Cards tried on one payment by its customer in a day. Real people need two or three; card testers need hundreds. */
+const MOST_CARDS = 10;
 
 /** How one try to pay ended. `error`: the channel's trouble. `rejected`: our request was wrong. */
 type Outcome = 'approved' | 'declined' | 'error' | 'rejected' | 'abandoned';
@@ -56,6 +62,10 @@ export interface CreateParams {
   subscription_id?: string | null;
   /** Overrides what the routing rule says. */
   three_d_secure?: ThreeDSecure | null;
+  /** The merchant's own number for the order. */
+  order_id?: string | null;
+  /** After this time the checkout is closed. */
+  expires_at?: number | null;
   return_url: string | null;
 }
 
@@ -80,13 +90,18 @@ export class Service {
     return row;
   }
 
-  async list(table: 'payments' | 'refunds' | 'disputes' | 'events', mode: Mode, q: { limit: number; after?: string; before?: string; payment?: string }) {
+  async list(table: 'payments' | 'refunds' | 'disputes' | 'events', mode: Mode, q: { limit: number; after?: string; before?: string; payment?: string; status?: string; order_id?: string }) {
     let where = 'livemode = ?';
     const params: unknown[] = [mode === 'live'];
     if (q.payment && (table === 'refunds' || table === 'disputes')) {
       where += ' AND payment_id = ?';
       params.push(q.payment);
     }
+    for (const k of ['status', 'order_id'] as const)
+      if (q[k] !== undefined && table === 'payments') {
+        where += ` AND ${k} = ?`;
+        params.push(q[k]);
+      }
     // Newest first. `after` pages towards older rows, `before` towards newer ones.
     const cursor = q.before ?? q.after;
     const [cmp, dir] = q.before ? ['>', 'ASC'] : ['<', 'DESC'];
@@ -132,6 +147,7 @@ export class Service {
       reference: p.reference,
       channels: parse(p.channels),
       description: p.description,
+      order_id: p.order_id ?? null,
       country: p.country,
       customer: parse(p.customer),
       metadata: parse(p.metadata),
@@ -139,6 +155,7 @@ export class Service {
       return_url: p.return_url,
       next_action: parse(p.next_action),
       last_error: parse(p.last_error),
+      expires_at: p.expires_at ?? null,
       created: p.created,
       // Only for the API key, never in events, webhooks, the checkout or the dashboard.
       ...(secret ? { recurring_token: p.recurring_token ?? null, client_secret: p.client_secret, checkout_url: `${this.baseUrl}/pay/${p.id}#${p.client_secret}` } : {}),
@@ -183,7 +200,8 @@ export class Service {
       if (!own.active) return { message: 'is switched off', param: 'channel' };
       if (own.currencies && !own.currencies.includes(p.currency)) return { message: `is not set up to take ${p.currency}`, param: 'currency' };
       if (own.countries && !own.countries.includes(p.country)) return { message: p.country ? `is not set up to take payments from ${p.country}` : 'needs country on the payment', param: 'country' };
-      if (def.currencies && !def.currencies.includes(p.currency)) return { message: `does not take ${p.currency}`, param: 'currency' };
+      const takes = this.registry.currencies(id, mode);
+      if (takes && !takes.includes(p.currency)) return { message: `does not take ${p.currency}`, param: 'currency' };
       if (p.capture_method === 'manual' && !this.registry.get(id, mode)?.capture && id === (ch.processor ?? channelId)) return { message: 'cannot authorize now and capture later', param: 'capture_method' };
       const info: any = this.info(p);
       const missing = def.needs?.find((path) => !path.split('.').reduce((o, k) => o?.[k], info));
@@ -255,7 +273,7 @@ export class Service {
       if (!p) throw new ApiError(404, 'not_found', `No such payment: ${paymentId}`);
       const change = fn(p);
       if (!change) return p;
-      const set: Row = { ...change.set, version: p.version + 1, updated: now() };
+      const set: Row = { ...change.set, next_check: null, version: p.version + 1, updated: now() };
       const next = { ...p, ...set };
       const cols = Object.keys(set);
       const failed = await this.db.batch([
@@ -281,6 +299,9 @@ export class Service {
       amount_refunded: 0,
       amount_returned: 0,
       three_d_secure: c.three_d_secure ?? null,
+      order_id: c.order_id ?? null,
+      expires_at: c.expires_at ?? null,
+      next_check: null,
       reopen: 0,
       currency: c.currency,
       status: 'requires_payment_method',
@@ -324,6 +345,7 @@ export class Service {
     let [p] = await this.db.all('SELECT * FROM payments WHERE id = ?', [paymentId]);
     const ch = await this.channelFor(p!, channelId);
     assertConfirmable(p!);
+    if (customer) await this.#limitCards(paymentId);
     if (method.token === '' && this.registry.definition(channelId)!.flow !== 'redirect') throw invalid(`Channel "${channelId}" needs a payment_method`, 'payment_method');
     const own = (await this.limits(p!.livemode ? 'live' : 'test'))[channelId];
     const repeat = p!.recurring === 'repeat' && !customer;
@@ -367,13 +389,22 @@ export class Service {
     } catch (e) {
       if (!(e instanceof ChannelError)) throw e; // unknown bug: stay in `processing`, sync decides
       // Without a reply we have no page to send the customer to, so nobody can pay on it: that is a plain failure.
-      if (e.ambiguous && !hosted) return (await this.db.all('SELECT * FROM payments WHERE id = ?', [paymentId]))[0]!;
+      if (e.ambiguous && !hosted) {
+        // Nobody can tell how this one ended, but that the channel left us waiting counts against it.
+        await this.db.run('UPDATE attempts SET trouble = ? WHERE id = ?', [now(), attemptKey(p!)]);
+        return (await this.db.all('SELECT * FROM payments WHERE id = ?', [paymentId]))[0]!;
+      }
       const row = await this.#apply(paymentId, attempt, { reference: '', status: 'failed', error: { code: e.code, message: e.message } }, false, e.kind === 'declined' ? 'declined' : e.kind === 'invalid' ? 'rejected' : 'error');
       throw toApiError(e, { payment: this.payment(row, false) });
     }
     const row = await this.#apply(paymentId, attempt, result);
     if (result.status === 'failed') throw new ApiError(402, 'declined', result.error?.message ?? 'The payment was declined', { channel_code: result.error?.code, payment: this.payment(row, false) });
     return row;
+  }
+
+  async #limitCards(paymentId: string) {
+    const [n] = await this.db.all("SELECT COUNT(*) AS n FROM attempts WHERE payment_id = ? AND status = 'declined' AND updated > ?", [paymentId, now() - 86400]);
+    if (Number(n!.n) >= MOST_CARDS) throw new ApiError(429, 'too_many_tries', 'Too many cards were declined for this payment. Please contact the shop.');
   }
 
   /** Channels that take a card, as opposed to a wallet or a bank transfer. */
@@ -452,7 +483,7 @@ export class Service {
     return parse(await this.#setting(`channels:${mode}`)) ?? {};
   }
   async saveLimits(mode: Mode, channelId: string, change: Record<string, unknown>, by: Actor): Promise<ChannelSettings> {
-    const takes = this.registry.definition(channelId)?.currencies;
+    const takes = this.registry.currencies(channelId, mode) ?? undefined;
     const all = await this.#change(`channels:${mode}`, 'channel.updated', mode === 'live', by, (old) => {
       const limits: Limits = parse(old) ?? {};
       const next = parseChannelSettings(change, limits[channelId] ?? NO_LIMITS, takes);
@@ -484,7 +515,7 @@ export class Service {
     const rows = this.db
       .all(
         `SELECT channel, currency, country, SUM(CASE WHEN status = 'approved' THEN 1 ELSE 0 END) AS approved, SUM(CASE WHEN status = 'declined' THEN 1 ELSE 0 END) AS declined
-         FROM attempts WHERE livemode = ? AND updated > ? AND status IN ('approved', 'declined') GROUP BY channel, currency, country`,
+         FROM attempts a WHERE livemode = ? AND updated > ? AND status IN ('approved', 'declined') AND ${FRESH} GROUP BY channel, currency, country`,
         [live, now() - TRACK_RECORD],
       )
       .then((r) => r.map((t) => ({ ...t, approved: Number(t.approved), declined: Number(t.declined) }) as Tally));
@@ -492,12 +523,77 @@ export class Service {
     this.#tallies.set(live, { at: Date.now(), rows });
     return rows;
   }
+  /** Channels that payments should avoid for now, and why. */
+  async health(live: number): Promise<Map<string, 'no_answer' | 'approval_drop'>> {
+    const t = now();
+    const [rows, recent, usual] = await Promise.all([
+      this.db.all(
+        `SELECT channel, COUNT(*) AS total, SUM(CASE WHEN (status = 'error' AND updated > ?) OR trouble > ? THEN 1 ELSE 0 END) AS errors FROM attempts WHERE livemode = ? AND (updated > ? OR trouble > ?) GROUP BY channel`,
+        [t - TROUBLE.seconds, t - TROUBLE.seconds, live, t - TROUBLE.seconds, t - TROUBLE.seconds],
+      ),
+      this.db.all(`SELECT channel, status, code, message, COUNT(*) AS n FROM attempts a WHERE livemode = ? AND updated > ? AND status IN ('approved', 'declined') AND ${FRESH} GROUP BY channel, status, code, message`, [live, t - SLUMP.seconds]),
+      this.#trackRecord(live),
+    ]);
+    const out = new Map<string, 'no_answer' | 'approval_drop'>();
+    const now30 = new Map<string, { approved: number; total: number }>();
+    for (const r of recent) {
+      if (r.status === 'declined' && isHardDecline(r.code, r.message)) continue; // the card's fault
+      const c = now30.get(r.channel) ?? { approved: 0, total: 0 };
+      c.total += Number(r.n);
+      if (r.status === 'approved') c.approved += Number(r.n);
+      now30.set(r.channel, c);
+    }
+    for (const [channel, c] of now30) {
+      const own = usual.filter((x) => x.channel === channel);
+      const approved = own.reduce((n, x) => n + x.approved, 0);
+      const total = own.reduce((n, x) => n + x.approved + x.declined, 0);
+      if (c.total >= SLUMP.payments && total && c.approved / c.total < approved / total / 2) out.set(channel, 'approval_drop');
+    }
+    for (const r of rows) if (Number(r.errors) >= TROUBLE.errors && Number(r.errors) * 2 >= Number(r.total)) out.set(r.channel, 'no_answer');
+    return out;
+  }
   async #unhealthy(live: number): Promise<Set<string>> {
-    const rows = await this.db.all(
-      `SELECT channel, COUNT(*) AS total, SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS errors FROM attempts WHERE livemode = ? AND updated > ? GROUP BY channel`,
-      [live, now() - TROUBLE.seconds],
-    );
-    return new Set(rows.filter((r) => Number(r.errors) >= TROUBLE.errors && Number(r.errors) * 2 >= Number(r.total)).map((r) => r.channel));
+    return new Set((await this.health(live)).keys());
+  }
+  #heard = new Map<string, number>();
+  /** Remember that a channel called, and whether we could believe it. For people who set a channel up; once a minute is enough. */
+  async heardFrom(mode: Mode, channel: string, refused: string | null): Promise<void> {
+    const key = `heard:${mode}:${channel}`;
+    if ((this.#heard.get(`${key}:${!refused}`) ?? 0) > now() - 60) return;
+    this.#heard.set(`${key}:${!refused}`, now());
+    const known = parse(await this.#setting(key)) ?? {};
+    const value = JSON.stringify(refused ? { ...known, rejected: now(), error: refused } : { ...known, received: now() });
+    await this.db.run('INSERT INTO settings (id, value, updated) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET value = excluded.value, updated = excluded.updated', [key, value, now()]);
+  }
+  /** How each channel does right now: for the list of channels. */
+  async channelStates(mode: Mode) {
+    const live = Number(mode === 'live');
+    const [health, failed, heard] = await Promise.all([
+      this.health(live),
+      this.db.all(`SELECT channel, message, updated FROM attempts a WHERE livemode = ? AND updated > ? AND status IN ('error', 'rejected') AND NOT EXISTS (SELECT 1 FROM attempts b WHERE b.livemode = a.livemode AND b.channel = a.channel AND b.status = 'approved' AND b.updated >= a.updated) ORDER BY updated DESC LIMIT 200`, [live, now() - 7 * 86400]),
+      this.db.all('SELECT id, value FROM settings WHERE id LIKE ?', [`heard:${mode}:%`]),
+    ]);
+    return (id: string) => {
+      const last = failed.find((f) => f.channel === id);
+      const seen = parse(heard.find((x) => x.id === `heard:${mode}:${id}`)?.value ?? null);
+      return { health: health.get(id) ?? 'working', last_failure: last ? { message: last.message, at: last.updated } : null, webhook: { ready: this.registry.webhookReady(id, mode), received: seen?.received ?? null, rejected: seen?.rejected ?? null, error: seen?.error ?? null } };
+    };
+  }
+
+  /** Tell the merchant when a channel gets into trouble, and when it is over. Safe on several servers: one of them tells. */
+  async watchHealth(mode: Mode): Promise<void> {
+    const live = Number(mode === 'live');
+    const key = `health:${mode}`;
+    const [old, health] = await Promise.all([this.#setting(key), this.health(live)]);
+    const before: Record<string, string> = parse(old) ?? {};
+    const next = Object.fromEntries([...health].sort(([a], [b]) => (a < b ? -1 : 1)));
+    const news = [...Object.keys(next).filter((c) => !before[c]).map((channel) => ['channel.unhealthy', { channel, reason: next[channel] }] as const), ...Object.keys(before).filter((c) => !next[c]).map((channel) => ['channel.recovered', { channel }] as const)];
+    if (!news.length) return;
+    const value = JSON.stringify(next);
+    await this.db.batch([
+      old === null ? { sql: 'INSERT INTO settings (id, value, updated) VALUES (?, ?, ?) ON CONFLICT DO NOTHING', params: [key, value, now()], expect: 1 } : { sql: 'UPDATE settings SET value = ?, updated = ? WHERE id = ? AND value = ?', params: [value, now(), key, old], expect: 1 },
+      ...news.flatMap(([type, data]) => this.event(type, live, { object: 'channel_health', ...data })),
+    ]);
   }
 
   /** Which channels should take this payment, best first, and why. */
@@ -576,7 +672,7 @@ export class Service {
 
   async attempts(paymentId: string) {
     const rows = await this.db.all('SELECT * FROM attempts WHERE payment_id = ? ORDER BY number', [paymentId]);
-    return { object: 'list', data: rows.map((a) => ({ object: 'attempt', number: a.number, channel: a.channel, status: a.status, code: a.code, message: a.message, rule: a.rule, created: a.created })), has_more: false };
+    return { object: 'list', data: rows.map((a) => ({ object: 'attempt', number: a.number, channel: a.channel, status: a.status, code: a.code, message: a.message, reference: a.reference ?? null, rule: a.rule, created: a.created })), has_more: false };
   }
 
   async routingStats(mode: Mode, days: number) {
@@ -616,7 +712,8 @@ export class Service {
       });
     }
     if (!state || state.status === 'canceled' || state.status === 'failed') return;
-    await this.#apply(p.id, p.attempt, state);
+    // Still open, so the customer needs the way back to that page.
+    await this.#apply(p.id, p.attempt, { ...state, nextAction: state.nextAction ?? parse(p.next_action) ?? undefined });
     throw new ApiError(409, 'attempt_in_progress', `This payment is still open with ${this.registry.definition(p.channel)?.name ?? p.channel}. Finish it there, or wait for it to expire`);
   }
 
@@ -627,6 +724,7 @@ export class Service {
       const set: Row = {};
       let event: string | undefined;
       let ended: Stmt[] = [];
+      let known: Stmt[] = []; // the channel's id for this try stays with it, also when the payment moves on
       const settled = p.status === 'succeeded' || p.status === 'canceled';
       const status: PaymentStatus =
         s.status === 'failed' ? 'requires_payment_method' : s.status === 'approved' ? (p.capture_method === 'manual' ? 'authorized' : 'succeeded') : s.status;
@@ -634,6 +732,7 @@ export class Service {
       const backwards = settled || abandoned || (p.status === 'authorized' && (status === 'processing' || status === 'requires_action'));
       if (!backwards) {
         if (s.reference && s.reference !== p.reference) set.reference = s.reference;
+        if (set.reference) known = [{ sql: 'UPDATE attempts SET reference = ? WHERE id = ?', params: [set.reference, attemptKey(p)] }];
         const next_action = status === 'requires_action' ? (json(s.nextAction) ?? p.next_action) : null;
         if (next_action !== p.next_action) set.next_action = next_action;
         if (s.card && !p.card) {
@@ -669,12 +768,31 @@ export class Service {
       if (more > 0) ended = [...ended, insert('captures', { id: id('cap'), payment_id: p.id, amount: more, created: now() })];
       const finished = settled || more > 0 || status === 'succeeded' || status === 'canceled';
       if (p.pending_op && (endOp || (finished && !abandoned) || p.op_started < now() - OP_STALE)) Object.assign(set, { pending_op: null, op_started: null });
-      return Object.keys(set).length ? { set, event, by, also: () => ended } : null;
+      return Object.keys(set).length ? { set, event, by, also: () => [...known, ...ended] } : null;
     });
+    // We had closed this payment, and yet the money came.
+    if (row.attempt === attempt && row.status === 'canceled') await this.#late(row, attempt, s);
     for (const e of s.events ?? []) await this.handleEvent(row.processor, row.livemode ? 'live' : 'test', e);
     // The payment is settled either way. If this fails, the subscription catches up on its next run.
     if (row.subscription_id) await this.onSubscriptionPayment?.(row).catch((e) => console.error(`subscription ${row.subscription_id}: ${e.message}`));
     return row;
+  }
+
+  /**
+   * The channel collected money for a try we had given up on: the customer paid on an old page, or after the
+   * payment was canceled. Nothing here may move money by itself, so write it down and tell the merchant, once.
+   */
+  async #late(p: Row, attempt: number, s: ChannelPayment): Promise<void> {
+    const holds = s.status === 'authorized' || (s.status === 'approved' && p.capture_method === 'manual');
+    if (!holds && s.status !== 'succeeded' && s.status !== 'approved') return;
+    if (holds && attempt === p.attempt) return; // a hold that is being released may still show for a moment
+    const [a] = await this.db.all('SELECT * FROM attempts WHERE id = ?', [`${p.id}:${attempt}`]);
+    if (!a) return;
+    const data = { object: 'late_approval', payment: p.id, attempt, channel: a.channel, reference: s.reference, amount: s.captured || p.amount, currency: p.currency, collected: !holds };
+    await this.db.batch([
+      { sql: "UPDATE attempts SET status = 'approved', code = 'late_approval', message = ?, reference = ?, updated = ? WHERE id = ? AND (code IS NULL OR code <> 'late_approval')", params: ['The channel approved this try after we had given up on it', s.reference, now(), a.id], expect: 1 },
+      ...this.event('attempt.approved_late', p.livemode, data),
+    ]);
   }
 
   /** Capture and void: claim the payment, call the channel, apply the answer. */
@@ -769,8 +887,9 @@ export class Service {
 
   // ---------------------------------------------------------------- refunds
 
-  async refund(p: Row, amount: number | undefined, reason: RefundInput['reason'], by: Actor | null = null): Promise<Row> {
+  async refund(p: Row, amount: number | undefined, reason: RefundInput['reason'], by: Actor | null = null, despiteDispute = false): Promise<Row> {
     this.#processor(p, 'refund');
+    const disputed = despiteDispute ? 0 : await this.disputed(p);
     let refund: Row;
     // Reserve the amount and record the refund together, before any money moves.
     await this.#mutate(p.id, (p) => {
@@ -778,11 +897,19 @@ export class Service {
       const left = Math.max(0, p.amount_captured - p.amount_refunded - p.amount_returned);
       const value = amount ?? left;
       if (value <= 0 || value > left) throw new ApiError(400, 'amount_too_large', `Only ${left} of this payment can still be refunded${p.amount_returned ? `, because the bank already took ${p.amount_returned} back` : ''}`, { param: 'amount' });
+      if (value > left - disputed)
+        throw new ApiError(409, 'dispute_open', `A chargeback over ${disputed} is open for this payment. If you refund now and lose it, you pay twice. Accept the chargeback instead, or send despite_dispute: true if the channel told you to refund`, { disputed });
       const t = now();
       refund = { id: id('re'), payment_id: p.id, livemode: p.livemode, amount: value, currency: p.currency, status: 'pending', reason, processor: p.processor, reference: null, last_error: null, created: t, updated: t };
       return { set: { amount_refunded: p.amount_refunded + value }, also: () => [insert('refunds', refund), ...this.event('refund.created', p.livemode, refundView(refund), by)] };
     });
     return this.#sendRefund(refund!, p.reference);
+  }
+
+  /** How much of a payment an open chargeback may still take. */
+  async disputed(p: Row): Promise<number> {
+    const open = await this.db.all("SELECT amount, currency FROM disputes WHERE payment_id = ? AND status IN ('needs_response', 'under_review')", [p.id]);
+    return Math.min(p.amount_captured, open.reduce((n, d) => n + (d.currency === p.currency ? d.amount : p.amount_captured), 0));
   }
 
   async #sendRefund(r: Row, paymentReference: string): Promise<Row> {
@@ -952,7 +1079,15 @@ export class Service {
         const [paymentId, n] = e.attempt.split(':');
         [p] = await this.db.all('SELECT * FROM payments WHERE id = ? AND attempt = ? AND processor = ? AND livemode = ?', [paymentId, Number(n) || 0, processor, live]);
       }
-      if (!p) return;
+      if (!p) {
+        // Perhaps an earlier try of a payment that has moved on since.
+        const [a] = await this.db.all('SELECT * FROM attempts WHERE livemode = ? AND (reference = ? OR id = ?)', [live, e.reference, e.attempt ?? '']);
+        const ch = this.registry.get(processor, mode);
+        if (!a || (this.registry.get(a.channel, mode)?.processor ?? a.channel) !== processor) return;
+        const s = e.state ?? (await ch?.retrieve?.(a.reference ?? e.reference));
+        if (s) await this.#late(await this.#paymentOf(a), a.number, s);
+        return;
+      }
       const known = p;
       const s = e.state ?? (await this.#timed(p, processor, 'read', () => this.#processor(known, 'retrieve').retrieve(known.reference ?? e.reference)));
       if (s) await this.#apply(p.id, p.attempt, s);
@@ -1021,7 +1156,11 @@ function cleanCard(c: CardInfo): CardInfo {
   };
 }
 
+/** Past its date, and nobody has paid. */
+export const expired = (p: Row) => Boolean(p.expires_at) && p.expires_at <= now() && p.status === 'requires_payment_method';
+
 function assertConfirmable(p: Row) {
+  if (expired(p)) throw new ApiError(400, 'expired', 'This payment has expired. Ask the shop for a new link');
   if (p.pending_op) throw new ApiError(409, 'operation_in_progress', `A ${p.pending_op} of this payment is still running`);
   if (p.status !== 'requires_payment_method' && p.status !== 'requires_action') throw stateError(p, 'pay');
 }

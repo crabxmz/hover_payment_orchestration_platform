@@ -132,7 +132,7 @@ describe('platform', () => {
     for (const [path, body] of [[`payments/${p.id}/refund`, { reason: 'duplicate' }], [`payments/${p.id}/capture`, {}], [`disputes/${d.id}/accept`, {}]] as const) assert.equal((await viewer.call('POST', `/dashboard/${path}`, body)).status, 403, path);
 
     const once = { 'idempotency-key': `k-${p.id}` };
-    for (let i = 0; i < 2; i++) assert.equal((await clerk.call('POST', `/dashboard/payments/${p.id}/refund`, { amount: 100, reason: 'duplicate' }, once)).status, 200);
+    for (let i = 0; i < 2; i++) assert.equal((await clerk.call('POST', `/dashboard/payments/${p.id}/refund`, { amount: 100, reason: 'duplicate', despite_dispute: true }, once)).status, 200);
     assert.equal((await look(p.id)).amount_refunded, 100, 'a double click refunds once');
     assert.equal((await clerk.call('POST', `/dashboard/disputes/${d.id}/evidence`, { text: 'Delivered on 3 May', submit: true })).status, 200);
 

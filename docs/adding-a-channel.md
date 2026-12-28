@@ -47,6 +47,8 @@ Rules that keep money safe:
 7. Convert amounts with `toDecimal` and `fromDecimal` if the channel uses decimals.
 8. For recurring payments, set `recurring: true` and handle `p.recurring`: after `first`, return a `recurringToken`; for `repeat`, charge that token and never ask the customer anything.
 9. If the channel can request a 3D Secure challenge, set `threeDSecure: true` and pass it on when `p.challenge` is set.
+10. If the channel can say which currencies the account takes, implement `accountCurrencies`. Customers are then never offered a channel that will refuse them.
+11. Implement `findAttempt`, or a card charge whose reply was lost stays open until a webhook comes.
 
 ## 2. Register it
 

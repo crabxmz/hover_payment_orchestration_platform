@@ -14,7 +14,7 @@ export async function start(env: Record<string, string> = {}, { key = KEY, port 
   const config = loadConfig(all);
   const registry = new Registry(all, config.modes);
   const db = await openDb(config.databaseUrl);
-  const { handler, service, subscriptions, webhooks, start: background } = createApp(config, db, registry);
+  const { handler, service, subscriptions, webhooks, upkeep, start: background } = createApp(config, db, registry);
   const server = createServer(handler).listen(port);
   await new Promise((r) => server.once('listening', r));
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -43,7 +43,7 @@ export async function start(env: Record<string, string> = {}, { key = KEY, port 
     await new Promise((r) => server.close(r));
     await db.close();
   };
-  return { req, url, db, service, subscriptions, webhooks, background, registry, get, post, put, pay, stop };
+  return { req, url, db, service, subscriptions, webhooks, upkeep, background, registry, get, post, put, pay, stop };
 }
 
 const realFetch = globalThis.fetch;

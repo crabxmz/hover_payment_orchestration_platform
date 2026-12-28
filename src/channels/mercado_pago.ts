@@ -117,6 +117,10 @@ export const mercadoPago: ChannelDefinition = {
         const page = await send('GET', `/checkout/preferences/${reference}`);
         return page && state(reference, page.external_reference, page);
       },
+      async findAttempt(attempt) {
+        const found = await send('GET', `/v1/payments/search?external_reference=${encodeURIComponent(attempt)}&sort=date_created&criteria=desc`);
+        return found?.results?.[0] ? toPayment(found.results[0]) : null;
+      },
       async void({ reference, key: k }) {
         if (isPayment(reference)) return toPayment(await send('PUT', `/v1/payments/${reference}`, { status: 'cancelled' }, key(k)));
         const page = await send('PUT', `/checkout/preferences/${reference}`, { expires: true, expiration_date_to: new Date().toISOString() });

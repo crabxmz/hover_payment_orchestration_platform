@@ -24,7 +24,8 @@ export async function verifyChannel(registry: Registry, channelId: string, mode:
   if (!ch) throw invalid(`Channel "${channelId}" is not configured in ${mode} mode`);
 
   // Regional channels are checked in a currency and country they know.
-  const currency = opts.currency ?? (def.currencies?.includes('USD') === false || channelId === 'razorpay' ? def.currencies![0]! : channelId === 'dlocal' ? 'BRL' : 'USD');
+  const own = await ch.accountCurrencies?.().catch(() => undefined);
+  const currency = opts.currency ?? (own?.length && !own.includes('USD') ? own[0]! : def.currencies?.includes('USD') === false || channelId === 'razorpay' ? def.currencies![0]! : channelId === 'dlocal' ? 'BRL' : 'USD');
   const country = opts.country ?? COUNTRY[currency] ?? 'US';
   const amount = opts.amount ?? (exponent(currency) === 0 || ['IDR', 'VND', 'NGN', 'ARS', 'COP'].includes(currency) ? 1_000_000 : 1000);
   if (amount < 2) throw invalid('amount must be at least 2, so that it can be refunded in two parts', 'amount');
@@ -83,7 +84,11 @@ export async function verifyChannel(registry: Registry, channelId: string, mode:
     }));
     await step('close_payment_page', open(async () => {
       if (!page || !ch.void) throw new Skip(page ? 'This channel cannot close a page; it expires by itself' : 'No page to close');
-      return expect(await ch.void({ reference: page.reference, key: `${run}_9:void` }), 'canceled');
+      const closed = await ch.void({ reference: page.reference, key: `${run}_9:void` }).catch((e) => {
+        if (e instanceof ChannelError && e.code === 'page_open') throw new Skip(e.message);
+        throw e;
+      });
+      return expect(closed, 'canceled');
     }));
   }
 

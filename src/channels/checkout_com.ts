@@ -1,3 +1,4 @@
+import { ChannelError } from '../errors.ts';
 import { exponent, rescale } from '../money.ts';
 import { header, hmac, rest, safeEqual } from './http.ts';
 import type { CardInfo, ChannelDefinition, ChannelEvent, ChannelPayment, DisputeStatus } from './types.ts';
@@ -152,6 +153,12 @@ export const checkoutCom: ChannelDefinition = {
         return p && toPayment(p);
       },
 
+      async findAttempt(attempt) {
+        const found = await send('GET', `/payments?reference=${encodeURIComponent(attempt)}`);
+        const last = found?.data?.at(-1);
+        return last ? this.retrieve!(last.id) : null;
+      },
+
       // All three are accepted first and confirmed by webhook.
       multiCapture: true,
       async capture({ reference, amount, currency, key: k, final }) {
@@ -159,6 +166,7 @@ export const checkoutCom: ChannelDefinition = {
         return { reference, status: 'processing' };
       },
       async void({ reference, key: k }) {
+        if (reference.startsWith('hpp_')) throw new ChannelError('invalid', 'page_open', 'Checkout.com cannot close a payment page that is open. Wait until it is paid or expires');
         await send('POST', `/payments/${reference}/voids`, {}, key(k));
         return { reference, status: 'processing' };
       },

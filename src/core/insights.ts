@@ -1,6 +1,7 @@
 import type { Mode } from '../channels/types.ts';
 import type { Db, Row } from '../db.ts';
 import { ApiError } from '../errors.ts';
+import { toDecimalString } from '../money.ts';
 import type { Service } from './service.ts';
 
 /** Read-only views for the dashboard: payments with their full history, and how channels behave. */
@@ -26,17 +27,41 @@ export class Insights {
     return rest;
   }
 
-  async payments(mode: Mode, q: { status?: string; channel?: string; search?: string; before?: string }) {
+  #where(mode: Mode, q: { status?: string; channel?: string; search?: string; before?: string }) {
     let where = 'p.livemode = ?';
     const params: unknown[] = [mode === 'live'];
     const and = (sql: string, ...v: unknown[]) => ((where += ` AND ${sql}`), params.push(...v));
     if (q.status === 'refunded') and('p.amount_refunded > 0');
     else if (q.status === 'switched') and('(SELECT COUNT(DISTINCT a.channel) FROM attempts a WHERE a.payment_id = p.id) > 1');
     else if (q.status === 'failed') and("p.status = 'requires_payment_method' AND p.attempt > 0");
+    else if (q.status === 'late') and("EXISTS (SELECT 1 FROM attempts x WHERE x.payment_id = p.id AND x.code = 'late_approval')");
     else if (q.status) and('p.status = ?', q.status);
     if (q.channel) and('p.processor = ?', q.channel);
-    if (q.search) and('(p.id = ? OR p.reference = ? OR p.description = ?)', q.search, q.search, q.search);
+    if (q.search) and('(p.id = ? OR p.reference = ? OR p.order_id = ? OR p.description = ? OR EXISTS (SELECT 1 FROM attempts x WHERE x.payment_id = p.id AND x.reference = ?))', q.search, q.search, q.search, q.search, q.search);
     if (q.before) and('p.id < ?', q.before);
+    return { where, params };
+  }
+  /** The same list as a file for a spreadsheet, newest first. Amounts in major units. */
+  async csv(mode: Mode, q: { status?: string; channel?: string; search?: string }): Promise<string> {
+    const { where, params } = this.#where(mode, q);
+    const rows = await this.db.all(`SELECT p.* FROM payments p WHERE ${where} ORDER BY p.id DESC LIMIT ${MOST}`, params);
+    // A spreadsheet runs a cell that starts like a formula.
+    const cell = (v: unknown) => {
+      const s = String(v ?? '');
+      const safe = typeof v === 'string' && /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+      return /[",\n\r]/.test(safe) ? `"${safe.replaceAll('"', '""')}"` : safe;
+    };
+    const head = ['payment', 'order', 'created_utc', 'status', 'currency', 'amount', 'collected', 'refunded', 'taken_back', 'channel', 'channel_reference', 'card_network', 'card_last4', 'country', 'description'];
+    const lines = rows.map((p) => {
+      const card = parse(p.card ?? null);
+      const n = (x: number) => ({ toString: () => toDecimalString(x, p.currency) });
+      return [p.id, p.order_id, new Date(p.created * 1000).toISOString(), p.status, p.currency, n(p.amount), n(p.amount_captured), n(p.amount_refunded), n(p.amount_returned), p.channel, p.reference, card?.network, card?.last4, p.country, p.description].map(cell).join(',');
+    });
+    return `\uFEFF${[head.join(','), ...lines].join('\r\n')}\r\n`;
+  }
+
+  async payments(mode: Mode, q: { status?: string; channel?: string; search?: string; before?: string }) {
+    const { where, params } = this.#where(mode, q);
     const rows = await this.db.all(`SELECT p.*, (SELECT COUNT(DISTINCT a.channel) FROM attempts a WHERE a.payment_id = p.id) AS tried FROM payments p WHERE ${where} ORDER BY p.id DESC LIMIT 26`, params);
     return { object: 'list', data: rows.slice(0, 25).map((p) => ({ ...this.#payment(p), channels_tried: Number(p.tried) })), has_more: rows.length > 25 };
   }
@@ -50,8 +75,8 @@ export class Insights {
     const timeline = [
       ...events.map((e) => {
         const d = parse(e.data);
-        const { amount, amount_captured, amount_refunded, status, channel, installments, reason, last_error, evidence } = d;
-        return { id: e.id, at: Math.floor(madeAt(e.id) / 1000), type: e.type, actor: parse(e.actor), data: { amount, amount_captured, amount_refunded, status, channel, installments, reason, last_error, evidence } };
+        const { amount, amount_captured, amount_refunded, status, channel, installments, reason, last_error, evidence, reference, collected, attempt } = d;
+        return { id: e.id, at: Math.floor(madeAt(e.id) / 1000), type: e.type, actor: parse(e.actor), data: { amount, amount_captured, amount_refunded, status, channel, installments, reason, last_error, evidence, ...(e.type === 'attempt.approved_late' ? { reference, collected, attempt } : {}) } };
       }),
       ...calls.map((c) => ({ id: c.id, at: Number(c.at), type: 'channel.call', channel: c.channel, operation: c.operation, outcome: c.outcome, code: c.code, ms: c.ms })),
     ]
@@ -60,6 +85,7 @@ export class Insights {
     const mover = p.processor ? this.service.registry.get(p.processor, mode) : undefined;
     return {
       ...this.#payment(p),
+      disputed: await this.service.disputed(p),
       attempts: attempts.data,
       captures: captures.data,
       refunds: refunds.map((r) => this.service.view('refunds', r)),
@@ -91,13 +117,15 @@ export class Insights {
   async overview(mode: Mode, days: number) {
     const live = Number(mode === 'live');
     const since = now() - days * 86400;
-    const [volume, daily, attempts, calls, disputes, due] = await Promise.all([
+    const [volume, daily, attempts, calls, disputes, due, stuck, late] = await Promise.all([
       this.db.all('SELECT currency, COUNT(*) AS n, SUM(amount_captured) AS captured, SUM(amount_refunded) AS refunded FROM payments WHERE livemode = ? AND amount_captured > 0 AND created > ? GROUP BY currency ORDER BY n DESC', [live, since]),
       this.db.all("SELECT created - created % 86400 AS day, SUM(CASE WHEN status IN ('succeeded', 'authorized') THEN 1 ELSE 0 END) AS approved, COUNT(*) AS total FROM payments WHERE livemode = ? AND attempt > 0 AND created > ? GROUP BY created - created % 86400 ORDER BY day", [live, since]),
       this.db.all('SELECT payment_id, number, channel, status, code, message FROM attempts WHERE livemode = ? AND created > ? ORDER BY payment_id DESC, number LIMIT ?', [live, since, MOST]),
       this.db.all("SELECT channel, operation, outcome, ms FROM channel_calls WHERE livemode = ? AND at > ? AND operation IN ('pay', 'capture', 'refund') ORDER BY at DESC LIMIT ?", [live, since * 1000, MOST]),
       this.db.all('SELECT status, COUNT(*) AS n FROM disputes WHERE livemode = ? AND created > ? GROUP BY status', [live, since]),
       this.db.all("SELECT COUNT(*) AS n, MIN(evidence_due_by) AS first FROM disputes WHERE livemode = ? AND status = 'needs_response'", [live]),
+      this.db.all("SELECT COUNT(*) AS n FROM payments WHERE livemode = ? AND status = 'processing' AND updated < ?", [live, now() - 3600]),
+      this.db.all("SELECT COUNT(*) AS n FROM attempts WHERE livemode = ? AND code = 'late_approval' AND updated > ?", [live, now() - 7 * 86400]),
     ]);
 
     const byPayment = new Map<string, Row[]>();
@@ -145,6 +173,8 @@ export class Insights {
         })
         .sort((a, b) => a.operation.localeCompare(b.operation) || (a.typical_ms ?? 0) - (b.typical_ms ?? 0)),
       disputes: { by_status: Object.fromEntries(disputes.map((d) => [d.status, Number(d.n)])), to_answer: Number(due[0]!.n), first_deadline: due[0]!.first },
+      stuck: Number(stuck[0]!.n),
+      late_approvals: Number(late[0]!.n),
       cut_off: attempts.length === MOST || calls.length === MOST,
     };
   }

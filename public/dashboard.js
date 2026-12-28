@@ -517,18 +517,48 @@ function drawChannels() {
         return any ? null : list;
       } };
     };
-    const a = part('Currencies', cur, c.currencies ? `All ${c.currencies.length} it takes` : 'All it takes', manyInput(cur, { known: currencyList(c.currencies), label: 'Currencies' }));
+    const a = part('Currencies', cur, few(c), manyInput(cur, { known: currencyList(c.currencies), label: 'Currencies' }));
     const b = part('Billing countries', cou, 'All', countryInput(cou, 'Billing countries'));
     let parts = c.settings.installments;
     const plans = c.capabilities?.installments && h('div', {}, h('h2', {}, 'Installments'), labeled('Let customers pay a credit card in monthly parts', select([['', 'Do not offer'], ...[3, 6, 9, 12, 18, 24].map((n) => [String(n), `Up to ${n} months`])], parts ? String(parts) : '', (v) => (parts = v ? Number(v) : null))), h('p', { class: 'soft small' }, 'You are paid at once; the bank collects the parts. The channel decides which cards qualify and may charge you extra.'));
     openDialog(c.name, [a.el, b.el, plans, h('p', { class: 'soft small' }, 'With a country list, payments that name no billing country skip this channel.')], { done: drawChannels, submit: () => put(c, { currencies: a.get(), countries: b.get(), ...(plans ? { installments: parts } : {}) }) }).button('Save channel');
   };
+  const NAMES = { credentials: 'Sign in', open_payment_page: 'Open a payment page', read_unpaid_payment: 'Look up an unpaid payment', close_payment_page: 'Close a payment page', purchase: 'Take a payment', retrieve: 'Look it up', partial_refund: 'Refund a part', refund_remainder: 'Refund the rest', authorize_and_capture: 'Authorize, then capture', capture_in_two_parts: 'Capture in two parts', authorize_and_void: 'Authorize, then cancel', decline: 'Understand a declined card' };
+  const news = (w) => w.received && (!w.rejected || w.received >= w.rejected) ? `Last message ${when(w.received)}` : w.rejected ? `Turned away a message ${when(w.rejected)}. ${w.error}` : w.ready ? 'No message yet' : 'Not set up: its secret is missing in the server settings';
+  const look = (c) => {
+    const box = h('div', { role: 'status' });
+    const w = c.state.webhook;
+    openDialog(`Test ${c.name}`, [
+      h('p', {}, mode === 'live' ? 'This signs in to the channel. No money moves.' : 'This signs in to the channel’s sandbox and, where that works without a person, takes, refunds and declines test payments.'),
+      box,
+      c.webhook_url && h('div', {}, h('h2', {}, 'Webhook'), h('p', { class: w.ready && !(w.rejected > (w.received ?? 0)) ? 'soft' : 'bad' }, news(w)), h('p', { class: 'small' }, 'Enter this address at the channel: ', h('code', { 'data-id': true }, c.webhook_url))),
+    ], { keepOpen: true, submit: async () => {
+      box.replaceChildren(h('p', { class: 'soft' }, 'Testing. This can take half a minute…'));
+      let r;
+      try {
+        r = await api('POST', `/dashboard/channels/${c.id}/check`, {});
+      } catch (x) {
+        box.replaceChildren();
+        throw x;
+      }
+      const done = r.steps.filter((s) => s.status !== 'skipped');
+      box.replaceChildren(h('p', { class: r.ok ? 'good' : 'bad' }, r.ok ? 'Everything tested works.' : 'Something does not work.'), h('ul', { class: 'checks' }, done.map((s) => h('li', { class: s.status === 'passed' ? 'good' : 'bad' }, h('strong', {}, NAMES[s.name] ?? s.name), s.status === 'passed' ? ' works' : ` failed: ${s.detail}`))),
+        done.length < r.steps.length && mode === 'test' ? h('p', { class: 'soft small' }, 'The rest needs a person, or the channel does not offer it. Pay once through the checkout to be sure.') : '');
+    } }).button('Run the test');
+  };
+  const state = (c) => {
+    const s = c.state;
+    const [text, cls] = s.health !== 'working' ? [s.health === 'approval_drop' ? 'Approvals dropped' : 'Having trouble', 'bad'] : s.last_failure ? ['Last try failed', 'bad'] : ['Working', 'good'];
+    return [h('span', { class: `badge ${cls}` }, text), s.last_failure?.message && h('div', { class: 'soft small' }, s.last_failure.message), c.webhook_url && !s.webhook.ready && h('div', { class: 'bad small' }, 'Webhook not set up'), c.webhook_url && s.webhook.rejected > (s.webhook.received ?? 0) && s.webhook.ready && h('div', { class: 'bad small' }, 'Webhook messages are turned away')];
+  };
+  const few = (c) => (!c.currencies ? 'All it takes' : c.currencies.length <= 3 ? `${c.currencies.join(', ')} only` : `All ${c.currencies.length} it takes`);
   const off = channels.filter((c) => !c.enabled);
   app.replaceChildren(header(), h('main', { class: 'in' },
     h('div', { class: 'head' }, h('div', {}, h('h1', {}, 'Channels'), h('p', {}, 'Choose where each channel may be used. These limits come before every routing rule and apply at once. Refunds and payments already made are not affected.'))),
-    h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, ['Channel', 'New payments', 'Currencies', 'Billing countries', ''].map((t) => h('th', {}, t)))),
+    h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, ['Channel', 'Right now', 'New payments', 'Currencies', 'Billing countries', ''].map((t) => h('th', {}, t)))),
       h('tbody', {}, connected().map((c) => h('tr', {},
         h('td', {}, h('strong', {}, c.name), c.processor !== c.id && h('div', { class: 'soft small' }, `Charged by ${channelName(c.processor)}; its limits apply too`), h('div', { class: 'soft small' }, [c.capabilities?.card_form && 'Card form on your checkout', c.capabilities?.multiple_captures && 'Several captures', c.settings.installments && `Up to ${c.settings.installments} installments`].filter(Boolean).join(', '))),
+        h('td', {}, state(c)),
         h('td', {}, switcher(c.settings.active ? 'On' : 'Off', c.settings.active, async (on, input) => {
           input.disabled = true;
           try {
@@ -538,9 +568,9 @@ function drawChannels() {
           }
           drawChannels();
         })),
-        h('td', {}, c.settings.currencies ? names(c.settings.currencies, (x) => x) : h('span', { class: 'soft' }, c.currencies ? `All ${c.currencies.length} it takes` : 'All it takes')),
+        h('td', {}, c.settings.currencies ? names(c.settings.currencies, (x) => x) : h('span', { class: 'soft' }, few(c))),
         h('td', {}, c.settings.countries ? names(c.settings.countries, (x) => regions.of(x)) : h('span', { class: 'soft' }, 'All')),
-        h('td', {}, canEdit() && h('button', { class: 'text', 'aria-label': `Edit ${c.name}`, onclick: () => edit(c) }, 'Edit'))))))),
+        h('td', { class: 'nowrap' }, canEdit() && h('button', { class: 'text', 'aria-label': `Test ${c.name}`, onclick: () => look(c) }, 'Test'), canEdit() && h('span', { class: 'gap' }), canEdit() && h('button', { class: 'text', 'aria-label': `Edit ${c.name}`, onclick: () => edit(c) }, 'Edit'))))))),
     off.length > 0 && h('div', { class: 'head' }, h('div', {}, h('h2', {}, 'Not connected'), h('p', {}, `${off.map((c) => c.name).join(', ')}. To connect one, add its keys to the server settings and restart.`)))), saveNote());
 }
 /** Leaving the routing page keeps the draft; say so. */
@@ -740,7 +770,7 @@ async function go(id, show = true) {
   history.replaceState(null, '', `#${id}`);
   if (!show) return;
   try {
-    await { routing: drawRouting, channels: drawChannels, activity: drawActivity, staff: drawStaff, ...pages }[id]();
+    await { routing: drawRouting, channels: async () => ((channels = named(await api('GET', '/v1/channels'))), drawChannels()), activity: drawActivity, staff: drawStaff, ...pages }[id]();
     scrollTo(0, 0);
   } catch (x) {
     toast(x.message);
@@ -789,16 +819,18 @@ async function invited(token) {
 /** Pages that need nothing but data. Each draws only while it is still the open one. */
 const pages = {};
 function setPages() {
-  const made = makePages({ h, api, labeled, select, openDialog, toast, when, word, regions, digits, toMajor, toMinor, channelName, connected, canEdit, go, me: () => me,
+  const made = makePages({ h, api, labeled, select, openDialog, toast, when, word, regions, digits, toMajor, toMinor, channelName, connected, canEdit, go, me: () => me, mode: () => mode,
     draw: (...content) => app.replaceChildren(header(), h('main', { class: 'in' }, content), saveNote()) });
   for (const [id, fn] of Object.entries(made)) pages[id] = fn;
 }
 
+// Stripe's name is what customers read at checkout; here it is about the provider.
+const named = (list) => list.data.map((c) => (c.id === 'stripe' ? { ...c, name: 'Stripe' } : c));
+
 async function load() {
   const [catalog, list, routing] = await Promise.all([api('GET', '/v1/routing/fields'), api('GET', '/v1/channels'), api('GET', '/v1/routing')]);
   ({ data: fields, countries, currencies } = catalog);
-  // Stripe's name is what customers read at checkout; here it is about the provider.
-  channels = list.data.map((c) => (c.id === 'stripe' ? { ...c, name: 'Stripe' } : c));
+  channels = named(list);
   saved = routing;
   draft = copy(saved);
   testForm = makeTester();

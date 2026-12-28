@@ -167,6 +167,8 @@ export interface Channel {
   wallets?: NonNullable<PaymentMethod['type']>[];
   /** Set when another channel moves the money (Apple Pay). Captures, refunds and webhooks go to that one. */
   processor?: string;
+  /** The currencies this account can take, if the channel tells. Payments in others are not sent there. */
+  accountCurrencies?(): Promise<string[]>;
 }
 
 export interface ConfigField {

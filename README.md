@@ -77,13 +77,13 @@ npm run staff -- ana@example.com --name "Ana Silva" --role admin --live --money
 
 In Docker, run `node src/staff-cli.ts` with the same arguments inside the container. After that, admins add everyone else under *Staff* at `/dashboard`.
 
-- **Overview:** what needs you today, approval rate, payments saved by switching channel, and how fast each channel answers.
-- **Payments:** the full story of each one: every request to a channel and how long it took, every switch and why, captures, refunds, chargebacks and who did what. Refund, capture or release from here.
+- **Overview:** what needs you today, including channels in trouble, payments without an answer and [money that came after all](#money-that-came-after-all), approval rate, payments saved by switching channel, and how fast each channel answers.
+- **Payments:** the full story of each one: every request to a channel and how long it took, every switch and why, captures, refunds, chargebacks and who did what. Refund, capture or release from here. Search by your own order number, and download the list as CSV.
 - **Subscriptions:** what runs, what was not paid and why. Cancel now or when the paid period ends.
 - **Chargebacks:** the deadline, what helps with this reason, and your answer with documents. Every answer is logged.
 - **Settlements:** import a [settlement file](#settlement-files) and see what does not match.
 - **Routing:** drag rules into order and channels onto them, or use the arrow keys. Split traffic, switch a rule off, set fees and fallback. *Test a payment* shows where a payment would go under the rules on screen, before you save, and why each earlier rule let it pass.
-- **Channels:** switch a channel off for new payments, limit it to some currencies and billing countries, or allow installments. This counts everywhere, also when a request names the channel. Refunds and running payments are not affected.
+- **Channels:** see how each one does right now, *Test* the connection, and see if its webhooks reach you. Switch a channel off for new payments, limit it to some currencies and billing countries, or allow installments. This counts everywhere, also when a request names the channel. Refunds and running payments are not affected.
 - **Webhooks:** [addresses on your server](#webhooks-to-your-server), a test button, and a log of every message.
 - **Policy updates:** [rule changes](#policy-updates) that touch your countries and channels.
 - **Activity:** who changed routing, channels, settlement files or staff access, when, and what changed. Changes made with the API key show as such.
@@ -146,7 +146,7 @@ Set your rules with `PUT /v1/routing`. The first rule that matches decides:
 | `costs` | What each channel charges; used by `smart` |
 | `max_attempts` | Channels to try per payment, default 3 |
 | `explore` | Percentage of `smart` payments sent to another healthy channel to keep its numbers current, default 5 |
-| `checkout` | `best`: the customer sees one card option, chosen by routing, next to PayPal, wallets and so on. `all`: every channel. Before you save rules it is `all`, afterwards `best` |
+| `checkout` | `best`: the customer sees one card option, chosen by routing, next to PayPal, wallets and so on. `all`: every channel. Default `best` |
 
 ### What a rule can look at
 
@@ -174,14 +174,19 @@ Set your rules with `PUT /v1/routing`. The first rule that matches decides:
 - **A condition on something not sent never matches**, and the payment goes on to the next rule. At our own checkout the customer types the card on the channel's page after routing has decided, so card conditions work only if your server already knows the card, for example from a vault or a BIN lookup.
 - **`routing_data` only picks the route.** Marking a payment as merchant-initiated or 3D Secure authenticated does not tell the channel so.
 
-**`smart`** ranks channels by the share of the amount you can expect to receive: approval rate × (1 − cost). The rate comes from your last 30 days, for the same currency and country where there is enough data and from broader numbers where there is not. New channels start at 80%.
+**`smart`** ranks channels by the share of the amount you can expect to receive: approval rate × (1 − cost). The rate comes from your last 30 days, for the same currency and country where there is enough data and from broader numbers where there is not. New channels start at 80%. A try that follows a decline does not count: a fallback channel gets the hard cases, and would look bad for that alone.
 
 **When a channel fails**, the next one is tried after an outage, a refused request, or a decline that another bank connection may see differently (`do_not_honor`, for example). It stops after:
 
 - a **hard decline**: stolen or expired card, wrong CVC, insufficient funds, failed 3D Secure. Another channel would only repeat it.
 - an **unknown outcome**, such as a timeout during a charge. A second try could charge the customer twice.
 
-A channel with three or more failures of its own in five minutes, making up at least half its tries, goes to the end of the line until it has been quiet for five minutes.
+A channel goes to the end of the line for a while when it is in trouble:
+
+- **No answer:** three or more failures or timeouts of its own in five minutes, making up at least half its tries.
+- **Approvals drop:** of the last 20 or more payments within 30 minutes, less than half as many are approved as usual. Declines that are the card's fault do not count.
+
+Your server hears about it with the events `channel.unhealthy` and `channel.recovered`; connect them to your chat or pager.
 
 **What fallback can do depends on the token.** Card tokens work only at the channel that made them, and this platform never sees card numbers. So:
 
@@ -215,7 +220,7 @@ Send your key as `Authorization: Bearer <key>`. As with Stripe, the key decides 
 | `POST /v1/payments/:id/returns`, `GET` | Record [money the bank took back](#money-the-bank-takes-back): `amount`, `reference` |
 | `POST /v1/payments/:id/installments` | Installment plans for a card: `channel`, `payment_method: {token}` |
 | `POST /v1/payments/:id/sync` | Ask the channel for the current state |
-| `POST /v1/refunds` | Refund `payment`, in full or `amount`; optional `reason` |
+| `POST /v1/refunds` | Refund `payment`, in full or `amount`; optional `reason`. Refused while a [chargeback](#refunds-and-open-chargebacks) is open over that money |
 | `POST /v1/refunds/:id/sync` | Settle a refund that is still `pending` |
 | `POST /v1/disputes/:id/evidence` | Answer a chargeback: `text`, `files` (PDF). Final once you send `submit: true` |
 | `POST /v1/disputes/:id/accept` | Give up a chargeback |
@@ -228,15 +233,17 @@ Send your key as `Authorization: Bearer <key>`. As with Stripe, the key decides 
 | `GET /v1/settlements`, `/:id`, `DELETE /:id` | Imported settlement files and what does not match |
 | `POST /v1/settlements` | Import one: `channel`, `name`, `content`, optional `mapping`. `dry_run: true` only reads it |
 | `GET /v1/policies` | [Policy updates](#policy-updates), those that touch you first |
-| `GET /v1/{payments,refunds,disputes,events}` | List, newest first: `limit`, `starting_after` (older), `ending_before` (newer). Add `/:id` for one |
+| `GET /v1/{payments,refunds,disputes,events}` | List, newest first: `status` and `order_id` (payments), `payment` (refunds, disputes), `limit`, `starting_after` (older), `ending_before` (newer). Add `/:id` for one |
 | `GET /v1/channels` | What is switched on, what it can do, and its webhook URL |
 | `POST /v1/channels/:id/verify` | Check a channel against its sandbox |
 
-Fields for `POST /v1/payments`: `amount`, `currency`, `capture_method` (`automatic` for a sale, `manual` to authorize now and capture later), `max_installments` (at checkout), `recurring` (`first` or `repeat`), `three_d_secure` (outranks the routing rule), `channels` (limit the choice at checkout), `description`, `country`, `customer` (`email`, `first_name`, `last_name`, `document`), `metadata`, `routing_data`, `return_url`.
+Fields for `POST /v1/payments`: `amount`, `currency`, `capture_method` (`automatic` for a sale, `manual` to authorize now and capture later), `order_id` (your own number, to search by), `expires_at` (Unix seconds; the checkout closes then), `max_installments` (at checkout), `recurring` (`first` or `repeat`), `three_d_secure` (outranks the routing rule), `channels` (limit the choice at checkout), `description`, `country`, `customer` (`email`, `first_name`, `last_name`, `document`), `metadata`, `routing_data`, `return_url`.
 
 **Status:** `requires_payment_method`, `processing`, `requires_action`, `authorized`, `succeeded`, `canceled`. A decline answers HTTP 402 and puts the payment back to `requires_payment_method`, so the customer can try again. Refunds show in `amount_refunded`, which includes pending ones.
 
-**Retries:** send an `Idempotency-Key` with every POST. Repeating the request returns the first answer for 24 hours.
+**Retries:** send an `Idempotency-Key` with every POST. Repeating the request returns the first answer for 24 hours. If a payment was created but could not be paid, the error holds it as `error.payment`.
+
+**At checkout,** a customer can have 10 cards declined per payment and day, so that nobody can test stolen cards on your link. Customers read plain words for a decline, never that a card was reported stolen; the full reason is in `last_error` and the dashboard.
 
 ### Card details
 
@@ -271,6 +278,14 @@ By default the bank decides whether the customer must confirm a card payment. Yo
 When you lose a chargeback, the bank takes the money. It shows in `amount_returned`, with the event `fund_return.created`, and counts like a refund: only what is left can still be refunded, so the customer is not paid twice. If the chargeback is won after all, the amount comes back with `fund_return.reversed`.
 
 Lost chargebacks are counted by themselves for channels that report them. For any other return, such as one your acquirer tells you about by letter, record it with `POST /v1/payments/:id/returns`. The `reference` counts once, so repeating the call is safe.
+
+### Refunds and open chargebacks
+
+While a chargeback is open, the bank holds or has taken the money. A refund on top of it pays the customer twice if you lose, so it answers `409 dispute_open`. Accept the chargeback instead. If your channel asks for a refund, as with an inquiry that is not a chargeback yet, send `despite_dispute: true`.
+
+### Money that came after all
+
+A customer can pay on an old page after you canceled the payment, or after paying another way. The payment stays as it is, because nothing here moves money by itself, but you hear about it once: the event `attempt.approved_late`, with the channel and its reference, and a line on the dashboard. Give the money back in the channel's own dashboard, or keep it if the order still stands.
 
 ### Capture in parts
 
@@ -362,9 +377,9 @@ It runs against the channel's real sandbox. Where the channel has test tokens (S
 | Yuno | our checkout | `country` | yes | yes | login only |
 | PayPal | its page | | | yes | **payments, refunds, declines** with PayPal's test card; its page opens, but no buyer has paid on it yet |
 | Adyen | its page | | yes | yes | login only |
-| Checkout.com | its page, or our checkout | `country` | yes, in parts | yes | **card form, 3D Secure with and without a challenge, failed challenge, decline, capture in parts, cancel, keep open, refund** in BRL, most also in USD and CNY. Its real event messages were replayed into the webhook handler; delivery over the internet is not tried yet |
+| Checkout.com | its page, or our checkout | `country` | yes, in parts | yes | **card form, 3D Secure with and without a challenge, failed challenge, customer who leaves the bank's page, lost reply, decline, capture in parts, cancel, keep open, refund** in BRL, most also in USD and CNY. Its real event messages were replayed into the webhook handler; delivery over the internet is not tried yet |
 | Airwallex | its page | | yes | yes | **payments, 3D Secure, declines, capture later, void, refunds** |
-| Square | its page | | | yes | login only |
+| Square | its page | | | yes | **payment on its page, refunds, decline** in JPY |
 | Klarna | its page | `country` | yes, in parts | | real login works; payments **not yet**: our test account may not take any |
 | Mollie | its page | | | | login only |
 | Worldpay | its page | | | | login only |
@@ -374,7 +389,7 @@ It runs against the channel's real sandbox. Where the channel has test tokens (S
 | Xendit | its page | | | | login only |
 | Mercado Pago | its page, or our checkout | | with the card form | | login only |
 | dLocal | its page | `country`, full `customer` | | | login only |
-| Paystack | its page | `customer.email` | | yes | login only |
+| Paystack | its page | `customer.email` | | yes | its page opens (XOF); nobody has paid on it yet |
 | Flutterwave | its page | `customer.email` | | | login only |
 | Apple Pay | our checkout, charged by Stripe or Yuno | | as the acquirer | as the acquirer | login only |
 | Google Pay | our checkout, charged by Stripe | | as Stripe | as Stripe | **payment, decline and refund** with Stripe's test token; not yet with a real wallet |
@@ -383,7 +398,7 @@ It runs against the channel's real sandbox. Where the channel has test tokens (S
 
 **Not yet run against any real account:** Google Pay's own payment sheet (its charge at Stripe is), captures in parts at Stripe and Klarna, Mercado Pago's card form, and webhooks arriving over the internet. These were built from the channels' documentation and tested with stand-ins.
 
-The checkout hides a channel that does not take the payment's currency, lacks a field it needs, or cannot capture later when you ask for that. `GET /v1/channels` lists these limits.
+The checkout hides a channel that does not take the payment's currency (at Square and Paystack: the currencies of your own account), lacks a field it needs, or cannot capture later when you ask for that. `GET /v1/channels` lists these limits.
 
 To receive real webhooks on your own computer, give it a public address for the time of the test:
 
@@ -397,7 +412,7 @@ Then enter `https://<something>.trycloudflare.com/webhooks/test/<channel>` at th
 Good to know:
 
 - **Checkout.com:** add the webhook as a workflow, with its signature key as `CHECKOUT_COM_TEST_WEBHOOK_SECRET`. Subscribe it to the payment (`gateway`), `dispute` and authentication (`sessions`) events; the last ones close a payment when the customer leaves the bank's page.
-- **PayPal** money moves only when we collect it after the customer's approval. That happens when they come back, on the webhook, or on `sync`.
+- **PayPal** money moves only when we collect it after the customer's approval. That happens when they come back, on the webhook, on `sync`, or when we ask by ourselves.
 - **Adyen** reports results only by webhook, so set it up first.
 - **Airwallex** uses its Checkout Sessions. Refunds stay `pending` until Airwallex has settled them. Subscribe the webhook to `checkout_session.*`, `payment_intent.*`, `refund.*` and `payment_dispute.*`.
 - **Klarna** answers `INVALID_OPERATION` when the login is right but Klarna Payments is off for the account. Turn it on in the Klarna portal, or ask Klarna support. A final capture of less than the full amount releases the rest.
@@ -408,7 +423,7 @@ Not included: Braintree (needs its own card form; PayPal covers most of it), Ama
 
 ## Set up the channels
 
-Settings are in [`.env.example`](.env.example). A channel is on when its settings are present. Point its webhooks at `/webhooks/<test|live>/<channel>`; without webhooks, refund results, chargebacks and slow payments only arrive when you call `sync`, and chargebacks not at all.
+Settings are in [`.env.example`](.env.example). A channel is on when its settings are present. Point its webhooks at `/webhooks/<test|live>/<channel>`; without webhooks, refund results and slow payments arrive only when we [ask](#how-it-works), and chargebacks not at all.
 
 **Stripe.** Subscribe the webhook to `payment_intent.*`, `refund.*` and `charge.dispute.*`.
 
@@ -422,14 +437,14 @@ Set `LIVE_API_KEY`, a Postgres `DATABASE_URL` and an `https://` `BASE_URL`; the 
 
 - Pass `npm run verify` for each channel, then take one payment through the checkout page and refund it.
 - Put a proxy with TLS and rate limiting in front.
-- Call `sync` regularly on payments and refunds that stay open for more than a few minutes.
+- Set up each channel's webhook, then look at *Channels* in the dashboard: it says if messages arrive or are turned away.
 - Add a [webhook](#webhooks-to-your-server) for your order system. To catch up on anything missed, read `GET /v1/events?ending_before=<last event you saw>`.
 
 ## How it works
 
 ```
 src/channels/   one file per channel; types.ts is the contract
-src/core/       payments, refunds, disputes, webhooks: the rules, once; routing.ts decides where payments go, fields.ts lists what rules can look at, staff.ts is the dashboard's accounts, insights.ts the numbers and stories behind it, settlements.ts reads settlement files, subscriptions.ts charges on schedule, webhooks.ts tells your server
+src/core/       payments, refunds, disputes, webhooks: the rules, once; routing.ts decides where payments go, fields.ts lists what rules can look at, staff.ts is the dashboard's accounts, insights.ts the numbers and stories behind it, settlements.ts reads settlement files, upkeep.ts looks after whatever stayed open, subscriptions.ts charges on schedule, webhooks.ts tells your server
 src/app.ts      HTTP API and checkout endpoints
 src/db.ts       SQLite and Postgres
 public/         the checkout page and the dashboard; channels/ holds plugins, one shared by all hosted pages
@@ -437,6 +452,7 @@ site/           the product website: static files, ready for any web host
 ```
 
 - **An unanswered request is never treated as a failure.** After a timeout the payment stays `processing` and a refund stays `pending`, with its amount reserved, until the channel says what happened.
+- **Nothing stays open because a message got lost.** Every open payment, capture and refund is looked up at the channel: after a minute if a charge had no answer, later for a customer at a bank's page, then less and less often for 30 days. Several servers share the work.
 - **One attempt at a time.** Every change to a payment checks that nobody else changed it meanwhile, so double clicks and parallel refunds cannot charge or pay back twice.
 - **Payment webhooks are hints.** We verify the signature, then read the payment from the channel, so late, repeated or out-of-order deliveries do no harm.
 

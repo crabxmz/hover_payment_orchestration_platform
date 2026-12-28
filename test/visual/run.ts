@@ -361,7 +361,7 @@ try {
   await type(small, '4000000000009995');
   await look(small, 'phone-checkout');
   await small.getByRole('button', { name: /^Pay/ }).click();
-  await small.getByText('The card has insufficient funds').waitFor();
+  await small.getByText('There is not enough money on this card').waitFor();
   await look(small, 'phone-checkout-declined');
 } catch (e: any) {
   say(false, `stopped: ${e.message}`);

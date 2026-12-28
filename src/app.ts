@@ -7,11 +7,12 @@ import type { Registry } from './channels/index.ts';
 import { EVIDENCE_CATEGORIES, type Evidence, type Mode, type PaymentMethod } from './channels/types.ts';
 import type { Config } from './config.ts';
 import { catalog, FIELDS, NO_LIMITS, parseRoutingData, type RoutingData } from './core/fields.ts';
-import { Service, type CreateParams } from './core/service.ts';
+import { expired, Service, type CreateParams } from './core/service.ts';
 import { Insights } from './core/insights.ts';
 import { policies } from './core/policies.ts';
 import { MAPPED, Settlements, type Mapping } from './core/settlements.ts';
 import { INTERVALS, Subscriptions, type SubscriptionParams } from './core/subscriptions.ts';
+import { Upkeep } from './core/upkeep.ts';
 import { WEBHOOK_EVENTS, Webhooks } from './core/webhooks.ts';
 import { parseRuleset, THREE_D_SECURE, type Ruleset } from './core/routing.ts';
 import { actorOf, allows, Staff, type Actor, type Role } from './core/staff.ts';
@@ -41,7 +42,7 @@ export function createApp(config: Config, db: Db, registry: Registry) {
   const service = new Service(db, registry, config.baseUrl);
   const routes: Route[] = [];
   const add = (kind: Route['kind']) => (method: string, path: string, run: Handler, limit = 256 * KB) =>
-    routes.push({ method, kind, limit, run, pattern: new RegExp(`^${path.replace(/:\w+/g, '([\\w.-]+)')}$`) });
+    routes.push({ method, kind, limit, run, pattern: new RegExp(`^${path.replaceAll('.', '\\.').replace(/:\w+/g, '([\\w.-]+)')}$`) });
   const api = add('api');
   // Also open to people at the dashboard who have at least this role.
   const view = add('viewer');
@@ -51,6 +52,7 @@ export function createApp(config: Config, db: Db, registry: Registry) {
   const insights = new Insights(service);
   const settlements = new Settlements(db);
   const subscriptions = new Subscriptions(service);
+  const upkeep = new Upkeep(service, config.modes);
   const webhooks = new Webhooks(db, /^http:\/\/(localhost|127\.0\.0\.1)(:|$)/.test(config.baseUrl));
   const by = (r: Req): Actor => (r.staff ? actorOf(r.staff) : { type: 'api_key' });
   const open = add('open');
@@ -65,10 +67,17 @@ export function createApp(config: Config, db: Db, registry: Registry) {
     if (params.recurring === 'repeat' && !now) throw invalid('A repeat payment is made at once. Send channel and payment_method: {"token": <recurring_token of the first payment>}', 'payment_method');
     const confirm = now ? merchantConfirm({ ...r.body, routing_data: undefined }) : null; // validate everything before creating anything
     let p = await service.createPayment(r.mode, params);
-    if (confirm) p = await confirm(p.id);
+    if (confirm)
+      try {
+        p = await confirm(p.id);
+      } catch (e) {
+        // The payment exists all the same. Without its id the merchant could neither use nor find it.
+        if (e instanceof ApiError) e.extra.payment ??= service.payment(await service.find('payments', p.id, r.mode), false);
+        throw e;
+      }
     return ok(service.payment(p), 201);
   });
-  api('GET', '/v1/payments', async (r) => ok(await service.list('payments', r.mode, page(r))));
+  api('GET', '/v1/payments', async (r) => ok(await service.list('payments', r.mode, { ...page(r), status: optional(r.query.get('status'), (v) => oneOf(v, 'status', PAYMENT_STATUSES)) ?? undefined, order_id: r.query.get('order_id') ?? undefined })));
   api('GET', '/v1/payments/:id', async (r) => ok(service.payment(await service.find('payments', r.params[0]!, r.mode))));
   api('POST', '/v1/payments/:id/confirm', async (r) => {
     const p = await service.find('payments', r.params[0]!, r.mode);
@@ -179,7 +188,7 @@ export function createApp(config: Config, db: Db, registry: Registry) {
   api('POST', '/v1/refunds', async (r) => {
     const p = await service.find('payments', str(r.body.payment, 'payment', 64), r.mode);
     const reason = oneOf(r.body.reason ?? 'requested_by_customer', 'reason', ['duplicate', 'fraudulent', 'requested_by_customer'] as const);
-    return ok(service.view('refunds', await service.refund(p, optionalAmount(r.body), reason, by(r))), 201);
+    return ok(service.view('refunds', await service.refund(p, optionalAmount(r.body), reason, by(r), bool(r.body.despite_dispute ?? false, 'despite_dispute'))), 201);
   });
   api('GET', '/v1/refunds', async (r) => ok(await service.list('refunds', r.mode, page(r))));
   api('GET', '/v1/refunds/:id', async (r) => ok(service.view('refunds', await service.find('refunds', r.params[0]!, r.mode))));
@@ -224,7 +233,7 @@ export function createApp(config: Config, db: Db, registry: Registry) {
     return ok({ id: r.params[0], object: 'channel_settings', ...(await service.saveLimits(r.mode, r.params[0]!, r.body, by(r))) });
   });
   view('GET', '/v1/channels', async (r) => {
-    const limits = await service.limits(r.mode);
+    const [limits, stateOf] = await Promise.all([service.limits(r.mode), service.channelStates(r.mode)]);
     return ok({
       object: 'list',
       data: registry.definitions.map((d) => {
@@ -236,12 +245,13 @@ export function createApp(config: Config, db: Db, registry: Registry) {
           name: d.name,
           flow: d.flow ?? 'token',
           needs: d.needs ?? [],
-          currencies: d.currencies ?? null,
+          currencies: ch ? registry.currencies(d.id, r.mode) : (d.currencies ?? null),
           enabled: Boolean(ch),
           settings: ch ? (limits[d.id] ?? NO_LIMITS) : null,
           processor: ch ? (ch.processor ?? d.id) : null,
           capabilities: mover ? { capture: !!mover.capture, multiple_captures: !!mover.multiCapture, three_d_secure: !!ch!.threeDSecure, recurring: !!ch!.recurring, installments: !!(mover.installmentPlans || ch!.cardForm && d.id === 'mercado_pago'), card_form: !!ch!.cardForm, void: !!mover.void, refund: !!mover.refund, dispute_evidence: !!mover.submitEvidence, dispute_accept: !!mover.acceptDispute } : null,
           webhook_url: ch && !ch.processor ? `${config.baseUrl}/webhooks/${r.mode}/${d.id}` : null,
+          state: ch ? stateOf(d.id) : null,
         };
       }),
     });
@@ -268,8 +278,10 @@ export function createApp(config: Config, db: Db, registry: Registry) {
     } catch (e: any) {
       if (e instanceof ChannelError) throw e; // could not check it right now: ask for another delivery
       console.warn(`webhook ${mode}/${r.params[1]} rejected: ${e.message}`);
+      await service.heardFrom(mode, r.params[1]!, registry.webhookReady(r.params[1]!, mode) ? 'The signature did not match. Compare the secret here with the one at the channel' : 'The webhook secret is missing in the server settings').catch(() => {});
       throw new ApiError(400, 'invalid_webhook', 'Webhook signature or payload is not valid');
     }
+    await service.heardFrom(mode, r.params[1]!, null).catch(() => {});
     // An error here answers 5xx, and the channel delivers again. Handling is idempotent.
     for (const e of events) await service.handleEvent(r.params[1]!, mode, e);
     return ok(ch.webhookReply ?? { received: true });
@@ -285,10 +297,21 @@ export function createApp(config: Config, db: Db, registry: Registry) {
     return p;
   }
   const UNAVAILABLE = 'This way to pay is not available right now. Choose another one.';
+  /** What a customer reads about a decline. Banks write "Do Not Honor"; and a thief must not learn that the bank knows. */
+  const forEyes = (code: unknown, message: string) => {
+    const said = `${code ?? ''} ${message}`;
+    if (/stolen|lost|pick.?up|fraud|security.?violation|restricted|suspect|risk|black.?list/i.test(said)) return 'The card was declined. Try another card or ask your bank.';
+    if (/[.!?]$/.test(message.trim())) return message; // written for people
+    if (/insufficient|not.?enough|balance/i.test(said)) return 'There is not enough money on this card. Try another card or pay another way.';
+    if (/expired.?card|card.?(is |has )?expired/i.test(said)) return 'This card has expired. Use another one.';
+    if (/cvc|cvv|security.?code/i.test(said)) return 'The security code is not right. Check it and try again.';
+    if (/authenticat|3d.?s/i.test(said)) return 'Your bank could not confirm that it was you. Try again or pay another way.';
+    return 'The card was declined. Try another card or ask your bank.';
+  };
   const customerView = (p: Row) => {
     const { id, livemode, status, amount, amount_refunded, currency, description, return_url, next_action, last_error } = service.payment(p, false);
-    const error = last_error && { message: last_error.type === 'declined' ? last_error.message : UNAVAILABLE };
-    return { id, livemode, status, amount, amount_refunded, currency, description, return_url, next_action, last_error: error };
+    const error = last_error && { message: last_error.type === 'declined' ? forEyes(last_error.code, last_error.message) : UNAVAILABLE };
+    return { id, livemode, status: expired(p) ? 'canceled' : status, amount, amount_refunded, currency, description, return_url, next_action, last_error: error };
   };
 
   /** Customers get the reason for a decline, but no channel trouble and no merchant data. */
@@ -302,7 +325,9 @@ export function createApp(config: Config, db: Db, registry: Registry) {
         console.error('checkout:', err.message);
         throw new ApiError(502, 'channel_unavailable', UNAVAILABLE);
       }
-      throw new ApiError(err.status, err.code, err.message);
+      if (err.code === 'attempt_in_progress') throw new ApiError(err.status, err.code, 'An earlier try is still waiting for you at your bank. Finish it there, or pay another way in a few minutes.');
+      if (err.code === 'invalid_state') throw new ApiError(err.status, err.code, 'This payment cannot be paid here any more. Reload the page to see how it stands.');
+      throw new ApiError(err.status, err.code, err.status === 402 ? forEyes(err.extra.channel_code, err.message) : err.message);
     }
   }
 
@@ -314,8 +339,9 @@ export function createApp(config: Config, db: Db, registry: Registry) {
     if (p.status === 'requires_action' && isCard(p.channel)) return { best: true, card: p.channel };
     const { options, three_d_secure } = await service.route(p, { method: 'card' });
     const limits = await service.limits(mode);
+    const allowed: string[] | null = p.channels ? JSON.parse(p.channels) : null;
     // A route without any card channel must not take the card option away from the customer.
-    const card = options.find((o) => isCard(o.channel))?.channel ?? registry.enabled(mode).find((d) => d.cards && !service.unfit(p, d.id, limits) && !(three_d_secure === 'challenge' && service.cannotAsk(d.id, mode)))?.id;
+    const card = options.find((o) => isCard(o.channel))?.channel ?? registry.enabled(mode).find((d) => d.cards && (!allowed || allowed.includes(d.id)) && !service.unfit(p, d.id, limits) && !(three_d_secure === 'challenge' && service.cannotAsk(d.id, mode)))?.id;
     return { best: true, card };
   }
 
@@ -460,6 +486,13 @@ export function createApp(config: Config, db: Db, registry: Registry) {
   });
   view('GET', '/dashboard/payments/:id', async (r) => ok(await insights.payment(r.mode, r.params[0]!)));
 
+  view('GET', '/dashboard/payments.csv', async (r) => {
+    const q = (k: string) => r.query.get(k)?.trim() || undefined;
+    return { body: Buffer.from(await insights.csv(r.mode, { status: q('status'), channel: q('channel'), search: q('search') })), type: 'text/csv; charset=utf-8', headers: { 'cache-control': 'no-store' } };
+  });
+  /** Try the connection. In test mode this makes a few sandbox payments; in live mode it only signs in. */
+  edit('POST', '/dashboard/channels/:id/check', async (r) => ok(await verifyChannel(registry, r.params[0]!, r.mode)));
+
   // Moving money from the dashboard is a permission of its own, whatever the role.
   const move = (path: string, run: (r: Req, by: Actor) => Promise<unknown>, limit?: number) =>
     view('POST', path, async (r) => {
@@ -469,7 +502,7 @@ export function createApp(config: Config, db: Db, registry: Registry) {
     }, limit);
   const payment = (r: Req) => service.find('payments', r.params[0]!, r.mode);
   const dispute = (r: Req) => service.find('disputes', r.params[0]!, r.mode);
-  move('/dashboard/payments/:id/refund', async (r, by) => service.refund(await payment(r), optionalAmount(r.body), oneOf(r.body.reason, 'reason', ['duplicate', 'fraudulent', 'requested_by_customer'] as const), by));
+  move('/dashboard/payments/:id/refund', async (r, by) => service.refund(await payment(r), optionalAmount(r.body), oneOf(r.body.reason, 'reason', ['duplicate', 'fraudulent', 'requested_by_customer'] as const), by, bool(r.body.despite_dispute ?? false, 'despite_dispute')));
   move('/dashboard/payments/:id/capture', async (r, by) => service.capture(await payment(r), optionalAmount(r.body), bool(r.body.final ?? true, 'final'), by));
   move('/dashboard/payments/:id/void', async (r, by) => service.void(await payment(r), by, bool(r.body.keep_open ?? false, 'keep_open')));
   move('/dashboard/subscriptions/:id/cancel', async (r, by) => subscriptions.cancel(await subscriptions.find(r.params[0]!, r.mode), bool(r.body.at_period_end, 'at_period_end'), by));
@@ -533,8 +566,9 @@ export function createApp(config: Config, db: Db, registry: Registry) {
       result = await route.run(r);
     } catch (e) {
       const err = errorResult(e);
-      // Nothing happened on a rejected or conflicting request, so the key may be used again.
-      if ([400, 404, 409].includes(err.status!)) await db.run('DELETE FROM idempotency_keys WHERE id = ?', [id]);
+      // Nothing happened on a rejected or conflicting request, so the key may be used again. Unless a payment was created.
+      const made = path === '/v1/payments' && (err.body as any).error.payment;
+      if (!made && [400, 404, 409].includes(err.status!)) await db.run('DELETE FROM idempotency_keys WHERE id = ?', [id]);
       else await db.run('UPDATE idempotency_keys SET status = ?, response = ? WHERE id = ?', [err.status, JSON.stringify(err.body), id]);
       throw e;
     }
@@ -558,6 +592,7 @@ export function createApp(config: Config, db: Db, registry: Registry) {
       }
       if (typeof body !== 'object' || body === null || Array.isArray(body)) throw invalid('The request body must be a JSON object');
       refuseCardData(body);
+      if (/^\/v1\/(payments|subscriptions|refunds)/.test(url.pathname)) refuseCardNumbers(body);
     }
     const r: Req = { params: route.pattern.exec(url.pathname)!.slice(1), query: url.searchParams, headers: req.headers, raw, body, ...auth };
     // Answers with sign-in links or sessions must not be kept for replay.
@@ -590,14 +625,16 @@ export function createApp(config: Config, db: Db, registry: Registry) {
     const loops = [
       loop(5_000, async () => { while (await webhooks.run()); }),
       loop(20_000, () => subscriptions.run()),
+      loop(20_000, () => upkeep.run()),
     ];
+    loops[2]!.soon(); // whatever was left open when the server stopped
     service.wake = loops[0]!.soon;
     return async () => {
       service.wake = () => {};
       await Promise.all(loops.map((l) => l.stop()));
     };
   }
-  return { handler, service, subscriptions, webhooks, start };
+  return { handler, service, subscriptions, webhooks, upkeep, start };
 }
 
 /** Run something every `ms`, never twice at a time. `soon`: also shortly from now. */
@@ -706,12 +743,18 @@ function createParams(b: Record<string, any>, registry: Registry, mode: Mode): C
     three_d_secure: optional(b.three_d_secure, (v) => oneOf(v, 'three_d_secure', THREE_D_SECURE)),
     recurring: optional(b.recurring, (v) => oneOf(v, 'recurring', ['first', 'repeat'] as const)),
     max_installments: optional(b.max_installments, (v) => int(v, 'max_installments', 1, 48)),
+    order_id: optional(b.order_id, (v) => str(v, 'order_id', 100)),
+    expires_at: optional(b.expires_at, (v) => {
+      const t = Math.floor(Date.now() / 1000);
+      if (typeof v !== 'number' || !Number.isInteger(v) || v < t + 60 || v > t + 366 * 86400) throw invalid('expires_at must be a time in Unix seconds, from one minute to one year ahead', 'expires_at');
+      return v;
+    }),
     return_url: optional(b.return_url, (v) => webUrl(v, 'return_url')),
   };
 }
 
 function subscriptionParams(b: Record<string, any>, registry: Registry, mode: Mode): SubscriptionParams {
-  for (const k of ['capture_method', 'max_installments', 'recurring', 'routing_data', 'three_d_secure']) if (b[k] !== undefined) throw invalid(`${k} does not work with subscriptions`, k);
+  for (const k of ['capture_method', 'max_installments', 'recurring', 'routing_data', 'three_d_secure', 'order_id', 'expires_at']) if (b[k] !== undefined) throw invalid(`${k} does not work with subscriptions`, k);
   const { amount, currency, channels, description, country, customer, metadata, return_url } = createParams(b, registry, mode);
   const start = b.channel === undefined && b.payment_method === undefined ? null : confirmParams(b);
   if (start) {
@@ -729,6 +772,7 @@ function subscriptionParams(b: Record<string, any>, registry: Registry, mode: Mo
   };
 }
 
+const PAYMENT_STATUSES = ['requires_payment_method', 'processing', 'requires_action', 'authorized', 'succeeded', 'canceled'] as const;
 const NETWORKS = FIELDS.find((f) => f.id === 'card_network')!.values!;
 function confirmParams(b: Record<string, any>): { channel: string; method: PaymentMethod } {
   const channel = str(b.channel, 'channel', 64);
@@ -750,6 +794,17 @@ function refuseCardData(v: unknown): void {
     if (/^(card_?number|pan|cvc2?|cvv2?|card_?security_?code)$/i.test(k)) throw invalid(`Never send card details here ("${k}"). Send the token made by the channel in the browser`, k);
     refuseCardData(x);
   }
+}
+
+/** Texts that end up in our database: a card number typed into a note or an email field must not. Tokens belong to the channels. */
+function refuseCardNumbers(v: unknown, at = ''): void {
+  if (typeof v === 'string') {
+    // Only what a card network issues, so that long order numbers pass.
+    for (const [run] of v.matchAll(/(?<![\w-])\d(?:[ -]?\d){12,18}(?![\w-])/g)) {
+      const d = run.replace(/[ -]/g, '');
+      if (/^(4(\d{12}|\d{15}|\d{18})|(5[1-5]|2[2-7])\d{14}|3[47]\d{13}|(6011|65\d\d|64[4-9]\d|35\d\d|62\d\d)\d{12}|3(0[0-5]|[689]\d)\d{11})$/.test(d) && looksLikeCard(d)) throw invalid(`${at} holds what looks like a card number. Never send card numbers here`, at);
+    }
+  } else if (typeof v === 'object' && v !== null) for (const [k, x] of Object.entries(v)) if (!/^payment_methods?$/.test(k)) refuseCardNumbers(x, at ? `${at}.${k}` : k);
 }
 
 export function looksLikeCard(s: string): boolean {

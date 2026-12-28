@@ -154,7 +154,6 @@ async function follow(p, sdkAction) {
 
 async function select(channel, view, panel) {
   selected = channel.id;
-  showError();
   for (const el of document.querySelectorAll('.panel')) el.hidden = el !== panel;
   $('submit').hidden = true;
   if (!plugins.has(channel.id)) {
@@ -194,7 +193,14 @@ $('submit').addEventListener('click', async () => {
   try {
     await plugins.get(selected).submit();
   } catch (e) {
-    const moved = await reoffer();
+    // Perhaps it was paid meanwhile, say in another tab. Then that is the news, not the failure.
+    const view = await api('').catch(() => null);
+    let now = view?.payment;
+    if (now?.status === 'processing') now = await poll();
+    if (view && (!now || settle(now))) return;
+    // An earlier try is still open somewhere. Only the customer can finish it, so show the way.
+    if (e.code === 'attempt_in_progress' && offerReturn(now)) return setBusy(false), showError(e.message);
+    const moved = reoffer(view);
     showError(moved ? `${e.message} You can try again below; we will use another bank connection.` : e.message);
     tell('failed', { payment: id, message: e.message });
   }
@@ -231,6 +237,7 @@ async function start() {
 
   // Coming back unpaid can change what routing recommends, so ask again.
   draw(p === view.payment ? view : await api(''));
+  offerReturn(p);
   if (p.last_error) showError(p.last_error.message);
   tell('ready', { payment: p.id });
 }
@@ -246,6 +253,7 @@ function terms({ agreement: a, payment: p, merchant }) {
 let offered = '';
 function draw(view, prefer) {
   $('loading').hidden = true;
+  showError();
   $('submit').textContent = `Pay ${money(view.payment.amount, view.payment.currency)}`;
   offered = view.channels.map((c) => c.id).join();
   plugins.clear();
@@ -264,14 +272,23 @@ function draw(view, prefer) {
     label.append(radio, channel.name);
     box.append(label, panel);
     $('channels').append(box);
-    radio.addEventListener('change', () => select(channel, view, panel));
+    radio.addEventListener('change', () => (showError(), select(channel, view, panel)));
     if (channel === first) select(channel, view, panel);
   }
 }
 
+/** The way back to a bank's or channel's page that the customer left. Returns false if there is none. */
+function offerReturn(p) {
+  const url = p?.status === 'requires_action' && p.next_action?.type === 'redirect' && p.next_action.url;
+  $('notice').hidden = !url;
+  if (!url) return false;
+  const go = Object.assign(document.createElement('button'), { type: 'button', className: 'resume', textContent: 'Continue there', onclick: () => (embedded ? tell('redirect') : location.assign(url)) });
+  $('notice').replaceChildren('You started this payment and did not finish it on the bank’s or payment page. ', go);
+  return true;
+}
+
 /** After a failed try, routing may offer another card processor in place of the one that said no. */
-async function reoffer() {
-  const view = await api('').catch(() => null);
+function reoffer(view) {
   if (!view || view.channels.map((c) => c.id).join() === offered) return false;
   draw(view, view.channels.find((c) => !offered.split(',').includes(c.id))?.id);
   return true;
