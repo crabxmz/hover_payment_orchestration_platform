@@ -1,10 +1,13 @@
 import { dashed, header, hmac, rest, safeEqual, undashed } from './http.ts';
-import type { ChannelDefinition, ChannelEvent, ChannelPayment, ChannelRefund, DisputeStatus } from './types.ts';
+import type { CardInfo, ChannelDefinition, ChannelEvent, ChannelPayment, ChannelRefund, DisputeStatus } from './types.ts';
 
 function toRefund(r: any): ChannelRefund {
   if (r.status === 'processed') return { reference: String(r.id), status: 'succeeded' };
   if (r.status === 'failed') return { reference: String(r.id), status: 'failed', error: { code: 'failed', message: 'Paystack could not complete the refund' } };
   return { reference: String(r.id), status: 'pending' };
+}
+function toCard(a: any): CardInfo | undefined {
+  return a?.channel === 'card' && a.last4 ? { network: a.brand, issuer_country: a.country_code, last4: a.last4 } : undefined;
 }
 function toDispute(d: any): DisputeStatus {
   if (d.status === 'resolved') return d.resolution === 'declined' ? 'won' : 'lost';
@@ -36,7 +39,7 @@ export const paystack: ChannelDefinition = {
       switch (t.status) {
         case 'success':
         case 'reversed':
-          return { reference, status: 'succeeded', captured: t.amount / scale(t.currency) };
+          return { reference, status: 'succeeded', captured: t.amount / scale(t.currency), card: toCard(t.authorization) };
         case 'failed':
           return { reference, status: 'failed', error: { code: 'declined', message: t.gateway_response || 'The payment was declined' } };
         case 'abandoned': // Paystack's word for "not finished yet"

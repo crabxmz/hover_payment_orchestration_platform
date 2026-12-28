@@ -38,6 +38,9 @@ const REFUND_RESEND = 23 * 3600;
 /** A channel counts as unhealthy when this many recent tries hit trouble on its side, and at least half of all. */
 const TROUBLE = { seconds: 300, errors: 3 };
 const TRACK_RECORD = 30 * 86400;
+/** A channel that refuses our account will refuse the next customer too. After this long one more may try, in case it was put right. */
+const REFUSED = 15 * 60;
+export type Health = 'refused' | 'no_answer' | 'approval_drop';
 /** Or when, out of this many recent payments, less than half as many are approved as usual. */
 const SLUMP = { seconds: 1800, payments: 20 };
 /** Cards tried on one payment by its customer in a day. Real people need two or three; card testers need hundreds. */
@@ -524,17 +527,19 @@ export class Service {
     return rows;
   }
   /** Channels that payments should avoid for now, and why. */
-  async health(live: number): Promise<Map<string, 'no_answer' | 'approval_drop'>> {
+  async health(live: number): Promise<Map<string, Health>> {
     const t = now();
-    const [rows, recent, usual] = await Promise.all([
+    const [rows, recent, usual, refused] = await Promise.all([
       this.db.all(
         `SELECT channel, COUNT(*) AS total, SUM(CASE WHEN (status = 'error' AND updated > ?) OR trouble > ? THEN 1 ELSE 0 END) AS errors FROM attempts WHERE livemode = ? AND (updated > ? OR trouble > ?) GROUP BY channel`,
         [t - TROUBLE.seconds, t - TROUBLE.seconds, live, t - TROUBLE.seconds, t - TROUBLE.seconds],
       ),
       this.db.all(`SELECT channel, status, code, message, COUNT(*) AS n FROM attempts a WHERE livemode = ? AND updated > ? AND status IN ('approved', 'declined') AND ${FRESH} GROUP BY channel, status, code, message`, [live, t - SLUMP.seconds]),
       this.#trackRecord(live),
+      // Not from before this server started: new keys come with a restart.
+      this.db.all(`SELECT channel, MAX(CASE WHEN outcome = 'auth' THEN at ELSE 0 END) AS refused, MAX(CASE WHEN outcome = 'auth' THEN 0 ELSE at END) AS answered FROM channel_calls WHERE livemode = ? AND at > ? AND operation = 'pay' GROUP BY channel`, [live, Math.max((t - REFUSED) * 1000, this.#started)]),
     ]);
-    const out = new Map<string, 'no_answer' | 'approval_drop'>();
+    const out = new Map<string, Health>();
     const now30 = new Map<string, { approved: number; total: number }>();
     for (const r of recent) {
       if (r.status === 'declined' && isHardDecline(r.code, r.message)) continue; // the card's fault
@@ -550,7 +555,14 @@ export class Service {
       if (c.total >= SLUMP.payments && total && c.approved / c.total < approved / total / 2) out.set(channel, 'approval_drop');
     }
     for (const r of rows) if (Number(r.errors) >= TROUBLE.errors && Number(r.errors) * 2 >= Number(r.total)) out.set(r.channel, 'no_answer');
+    for (const r of refused) if (Number(r.refused) > Math.max(Number(r.answered), this.#cleared.get(`${live}:${r.channel}`) ?? 0)) out.set(r.channel, 'refused');
     return out;
+  }
+  #started = Date.now();
+  #cleared = new Map<string, number>();
+  /** Someone tested the channel and it works: do not hold an earlier refusal against it. */
+  works(mode: Mode, channel: string) {
+    this.#cleared.set(`${Number(mode === 'live')}:${channel}`, Date.now());
   }
   async #unhealthy(live: number): Promise<Set<string>> {
     return new Set((await this.health(live)).keys());
@@ -639,12 +651,14 @@ export class Service {
     const [p] = await this.db.all('SELECT * FROM payments WHERE id = ?', [paymentId]);
     assertConfirmable(p!);
     if (p!.recurring === 'repeat' && !opts.customer) throw invalid('The token works only at the channel that returned it. Name that channel', 'channel');
-    const { rule, options, max_attempts } = await this.route(p!, { method: opts.method });
+    const { rule, options, max_attempts, strategy } = await this.route(p!, { method: opts.method });
     const usable = (id: string) => {
       const def = this.registry.definition(id)!;
       return (methods[id] || def.flow === 'redirect') && (!opts.cardsOnly || def.cards);
     };
     let order = options.map((o) => o.channel).filter(usable);
+    // A token in hand means the customer has already given the card. Unless a rule names the order, use it before sending anyone to another page to type it again.
+    if (strategy === 'smart') order = [...order.filter((c) => methods[c]), ...order.filter((c) => !methods[c])];
     // Someone who comes back to an open payment page belongs on that page, not on a new one.
     const first = opts.first ?? (p!.status === 'requires_action' ? p!.channel : undefined);
     if (first && (order.includes(first) || opts.first)) order = [first, ...order.filter((c) => c !== first)];
@@ -1144,13 +1158,18 @@ const outcome = (p: Row, status: Outcome, error?: { code: string; message: strin
   params: [status, error?.code ?? null, error?.message ?? null, now(), attemptKey(p)],
 });
 
+/** Channels spell the same brand differently: "American Express", "AMERICAN_EXPRESS", "amex". */
+const BRANDS: Record<string, string> = { american_express: 'amex', diners_club: 'diners', diners_club_international: 'diners', discover_diners: 'diners', china_unionpay: 'unionpay', china_union_pay: 'unionpay', union_pay: 'unionpay', cb: 'cartes_bancaires' };
+const spelled = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim().toLowerCase().replace(/[\s-]+/g, '_') : undefined);
+
 /** Keep only what our own lists know, so that a channel's odd spelling cannot end up in a rule. */
 function cleanCard(c: CardInfo): CardInfo {
   const known = (field: string, v: string | undefined) => (v && FIELDS.find((f) => f.id === field)!.values!.includes(v) ? v : undefined);
+  const network = spelled(c.network);
   return {
-    network: known('card_network', c.network),
-    funding: known('card_funding', c.funding),
-    category: known('card_category', c.category),
+    network: known('card_network', network && (BRANDS[network] ?? network)),
+    funding: known('card_funding', spelled(c.funding)),
+    category: known('card_category', spelled(c.category)),
     issuer_country: /^[A-Z]{2}$/.test(c.issuer_country ?? '') ? c.issuer_country : undefined,
     last4: /^\d{4}$/.test(c.last4 ?? '') ? c.last4 : undefined,
   };

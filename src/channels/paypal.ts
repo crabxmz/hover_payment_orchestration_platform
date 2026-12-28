@@ -51,6 +51,8 @@ export const paypal: ChannelDefinition = {
   id: 'paypal',
   name: 'PayPal',
   flow: 'redirect',
+  // Anything else is refused with CURRENCY_NOT_SUPPORTED. Checked against the sandbox.
+  currencies: ['AUD', 'BRL', 'CAD', 'CHF', 'CZK', 'DKK', 'EUR', 'GBP', 'HKD', 'HUF', 'ILS', 'JPY', 'MXN', 'MYR', 'NOK', 'NZD', 'PHP', 'PLN', 'SEK', 'SGD', 'THB', 'TWD', 'USD'],
   testMethods: { success: { token: 'paypal_test_success' }, decline: { token: 'paypal_test_decline' } },
   config: [
     { name: 'client_id', required: true, help: 'Client ID of your REST app' },

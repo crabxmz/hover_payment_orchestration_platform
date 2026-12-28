@@ -78,12 +78,12 @@ npm run staff -- ana@example.com --name "Ana Silva" --role admin --live --money
 In Docker, run `node src/staff-cli.ts` with the same arguments inside the container. After that, admins add everyone else under *Staff* at `/dashboard`.
 
 - **Overview:** what needs you today, including channels in trouble, payments without an answer and [money that came after all](#money-that-came-after-all), approval rate, payments saved by switching channel, and how fast each channel answers.
-- **Payments:** the full story of each one: every request to a channel and how long it took, every switch and why, captures, refunds, chargebacks and who did what. Refund, capture or release from here. Search by your own order number, and download the list as CSV.
+- **Payments:** the full story of each one: every request to a channel and how long it took, every switch and why, captures, refunds, chargebacks and who did what. Refund, capture or release from here. Search by order number or description, also in part, filter by date, and download the list as CSV. Every payment has its own address, to send to a colleague.
 - **Subscriptions:** what runs, what was not paid and why. Cancel now or when the paid period ends.
 - **Chargebacks:** the deadline, what helps with this reason, and your answer with documents. Every answer is logged.
 - **Settlements:** import a [settlement file](#settlement-files) and see what does not match.
 - **Routing:** drag rules into order and channels onto them, or use the arrow keys. Split traffic, switch a rule off, set fees and fallback. *Test a payment* shows where a payment would go under the rules on screen, before you save, and why each earlier rule let it pass.
-- **Channels:** see how each one does right now, *Test* the connection, and see if its webhooks reach you. Switch a channel off for new payments, limit it to some currencies and billing countries, or allow installments. This counts everywhere, also when a request names the channel. Refunds and running payments are not affected.
+- **Channels:** see how each one does right now and which keys a new one needs, *Test* the connection, and see if its webhooks reach you. Switch a channel off for new payments, limit it to some currencies and billing countries, or allow installments. This counts everywhere, also when a request names the channel. Refunds and running payments are not affected.
 - **Webhooks:** [addresses on your server](#webhooks-to-your-server), a test button, and a log of every message.
 - **Policy updates:** [rule changes](#policy-updates) that touch your countries and channels.
 - **Activity:** who changed routing, channels, settlement files or staff access, when, and what changed. Changes made with the API key show as such.
@@ -183,6 +183,7 @@ Set your rules with `PUT /v1/routing`. The first rule that matches decides:
 
 A channel goes to the end of the line for a while when it is in trouble:
 
+- **It refuses your account:** wrong keys, or a product that is not switched on. One refusal is enough. Customers at checkout do not see the channel either, unless it is the only one left. It is tried again after 15 minutes, after a restart, or once *Test* under *Channels* succeeds.
 - **No answer:** three or more failures or timeouts of its own in five minutes, making up at least half its tries.
 - **Approvals drop:** of the last 20 or more payments within 30 minutes, less than half as many are approved as usual. Declines that are the card's fault do not count.
 
@@ -192,7 +193,8 @@ Your server hears about it with the events `channel.unhealthy` and `channel.reco
 
 - **Hosted pages** fall back by themselves when a page cannot be opened.
 - **At checkout**, a declined customer is offered the next card processor and enters the card again there.
-- **From your server**, send a token for each channel you hold one for. Then fallback needs no customer: `"payment_methods": {"stripe": {"token": "pm_..."}, "adyen": {"token": "..."}}`.
+- **From your server** without a rule that names an order, a channel you send a token for goes before one with a page of its own: the customer has already given the card.
+- **For fallback from your server**, send a token for each channel you hold one for. Then fallback needs no customer: `"payment_methods": {"stripe": {"token": "pm_..."}, "adyen": {"token": "..."}}`.
 
 Retrying the same card elsewhere without asking again, as Primer does, needs a card vault that stores card numbers, and with it a PCI DSS assessment. That is deliberately not included.
 
@@ -201,6 +203,7 @@ Retrying the same card elsewhere without asking again, as Primer does, needs a c
 | `GET`, `PUT /v1/routing` | Read or replace the rules. Test and live mode have their own |
 | `POST /v1/routing/simulate` | Where would a payment with these fields go, and why? Creates nothing. Add `routing` to try rules without saving them |
 | `GET /v1/routing/fields` | Every condition with its allowed values |
+| `GET /v1/channels` | Also lists the names of the settings each channel needs, never their values |
 | `PUT /v1/channels/:id` | Your limits for a channel: `active`, `currencies`, `countries` (`null` for no limit) |
 | `GET /v1/routing/stats?days=30` | Results per channel, currency and country |
 | `GET /v1/payments/:id/attempts` | Every try of a payment, with rule, result and reason |
@@ -378,7 +381,7 @@ It runs against the channel's real sandbox. Where the channel has test tokens (S
 | PayPal | its page | | | yes | **payments, refunds, declines** with PayPal's test card; its page opens, but no buyer has paid on it yet |
 | Adyen | its page | | yes | yes | login only |
 | Checkout.com | its page, or our checkout | `country` | yes, in parts | yes | **card form, 3D Secure with and without a challenge, failed challenge, customer who leaves the bank's page, lost reply, decline, capture in parts, cancel, keep open, refund** in BRL, most also in USD and CNY. Its real event messages were replayed into the webhook handler; delivery over the internet is not tried yet |
-| Airwallex | its page | | yes | yes | **payments, 3D Secure, declines, capture later, void, refunds** |
+| Airwallex | its page | | yes | yes | **payments, 3D Secure, declines, capture later, capture in part, void, refunds** |
 | Square | its page | | | yes | **payment on its page, refunds, decline** in JPY |
 | Klarna | its page | `country` | yes, in parts | | real login works; payments **not yet**: our test account may not take any |
 | Mollie | its page | | | | login only |
@@ -389,7 +392,7 @@ It runs against the channel's real sandbox. Where the channel has test tokens (S
 | Xendit | its page | | | | login only |
 | Mercado Pago | its page, or our checkout | | with the card form | | login only |
 | dLocal | its page | `country`, full `customer` | | | login only |
-| Paystack | its page | `customer.email` | | yes | its page opens (XOF); nobody has paid on it yet |
+| Paystack | its page | `customer.email` | | yes | its page opens (XOF); a test card was charged through its API and read back, but nobody has paid on the page yet |
 | Flutterwave | its page | `customer.email` | | | login only |
 | Apple Pay | our checkout, charged by Stripe or Yuno | | as the acquirer | as the acquirer | login only |
 | Google Pay | our checkout, charged by Stripe | | as Stripe | as Stripe | **payment, decline and refund** with Stripe's test token; not yet with a real wallet |
@@ -415,6 +418,7 @@ Good to know:
 - **PayPal** money moves only when we collect it after the customer's approval. That happens when they come back, on the webhook, on `sync`, or when we ask by ourselves.
 - **Adyen** reports results only by webhook, so set it up first.
 - **Airwallex** uses its Checkout Sessions. Refunds stay `pending` until Airwallex has settled them. Subscribe the webhook to `checkout_session.*`, `payment_intent.*`, `refund.*` and `payment_dispute.*`.
+- **Square** finds its location by itself if the account has one. With several, set `SQUARE_*_LOCATION_ID`: money lands there.
 - **Klarna** answers `INVALID_OPERATION` when the login is right but Klarna Payments is off for the account. Turn it on in the Klarna portal, or ask Klarna support. A final capture of less than the full amount releases the rest.
 - **Checkout.com, Worldpay, Rapyd, dLocal, Paystack, Flutterwave:** an open payment page cannot be closed from outside. Until it is paid or expires, the customer cannot switch to another channel for that payment. This prevents double charges.
 - **Razorpay, Worldpay, Paystack, Flutterwave** cannot tell a repeated refund request from a new one. If the reply to a refund is lost, we do not send it again; check their dashboard.

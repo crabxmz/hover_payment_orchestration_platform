@@ -1,7 +1,7 @@
 import { ChannelError } from '../errors.ts';
 import { fromDecimal, toDecimal } from '../money.ts';
 import { cachedToken, call, header, hmac, rest, safeEqual } from './http.ts';
-import type { ChannelDefinition, ChannelEvent, ChannelPayment, ChannelRefund, DisputeStatus } from './types.ts';
+import type { CardInfo, ChannelDefinition, ChannelEvent, ChannelPayment, ChannelRefund, DisputeStatus } from './types.ts';
 
 function toRefund(r: any): ChannelRefund {
   if (r.status === 'SETTLED' || r.status === 'SUCCEEDED') return { reference: r.id, status: 'succeeded' };
@@ -12,8 +12,16 @@ function toRefund(r: any): ChannelRefund {
 const toDispute = (status: string): DisputeStatus =>
   /WON|REVERSED/.test(status) ? 'won' : /LOST|ACCEPTED|EXPIRED/.test(status) ? 'lost' : status === 'REQUIRES_RESPONSE' ? 'needs_response' : 'under_review';
 
+function toCard(i: any): CardInfo | undefined {
+  const c = i.latest_payment_attempt?.payment_method?.card;
+  return c?.last4 ? { network: c.brand, funding: c.card_type, category: c.is_commercial === undefined ? undefined : c.is_commercial ? 'commercial' : 'consumer', issuer_country: c.issuer_country_code, last4: c.last4 } : undefined;
+}
+
 /** The payment behind a finished session. */
 function toPayment(i: any, session: string): ChannelPayment {
+  return { ...state(i, session), card: toCard(i) };
+}
+function state(i: any, session: string): ChannelPayment {
   switch (i.status) {
     case 'SUCCEEDED':
       return { reference: i.id, status: 'succeeded', captured: fromDecimal(i.captured_amount, i.currency) };

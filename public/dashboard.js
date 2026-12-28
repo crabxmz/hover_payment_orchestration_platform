@@ -525,13 +525,25 @@ function drawChannels() {
   };
   const NAMES = { credentials: 'Sign in', open_payment_page: 'Open a payment page', read_unpaid_payment: 'Look up an unpaid payment', close_payment_page: 'Close a payment page', purchase: 'Take a payment', retrieve: 'Look it up', partial_refund: 'Refund a part', refund_remainder: 'Refund the rest', authorize_and_capture: 'Authorize, then capture', capture_in_two_parts: 'Capture in two parts', authorize_and_void: 'Authorize, then cancel', decline: 'Understand a declined card' };
   const news = (w) => w.received && (!w.rejected || w.received >= w.rejected) ? `Last message ${when(w.received)}` : w.rejected ? `Turned away a message ${when(w.rejected)}. ${w.error}` : w.ready ? 'No message yet' : 'Not set up: its secret is missing in the server settings';
+  /** What to put into the server settings, ready to paste. */
+  const connect = (c) => {
+    const lines = c.config.map((f) => `${f.required ? '' : '# '}${f.name}=${f.default ?? ''}`).join('\n');
+    openDialog(`Connect ${c.name}`, [
+      h('p', {}, `Add these to the server settings (the .env file), then restart the server. Keys are never entered or shown here.`),
+      h('dl', { class: 'needs' }, c.config.map((f) => [h('dt', {}, h('code', { 'data-id': true }, f.name), !f.required && h('span', { class: 'soft small' }, ' optional')), h('dd', {}, f.help)])),
+      h('p', { class: 'small' }, 'Then come back here and press Test.'),
+    ], { keepOpen: true, submit: async () => {
+      await navigator.clipboard.writeText(lines).catch(() => { throw new Error('The browser did not allow copying. Select the names above instead.'); });
+      toast('Settings copied');
+    } }).button('Copy settings');
+  };
   const look = (c) => {
     const box = h('div', { role: 'status' });
     const w = c.state.webhook;
     openDialog(`Test ${c.name}`, [
       h('p', {}, mode === 'live' ? 'This signs in to the channel. No money moves.' : 'This signs in to the channel’s sandbox and, where that works without a person, takes, refunds and declines test payments.'),
       box,
-      c.webhook_url && h('div', {}, h('h2', {}, 'Webhook'), h('p', { class: w.ready && !(w.rejected > (w.received ?? 0)) ? 'soft' : 'bad' }, news(w)), h('p', { class: 'small' }, 'Enter this address at the channel: ', h('code', { 'data-id': true }, c.webhook_url))),
+      c.webhook_url && h('div', {}, h('h2', {}, 'Webhook'), h('p', { class: w.ready && !(w.rejected > (w.received ?? 0)) ? 'soft' : 'bad' }, news(w)), h('p', { class: 'small' }, 'Enter this address at the channel: ', h('code', { 'data-id': true }, c.webhook_url)), !w.ready && h('p', { class: 'small' }, 'Then add the secret it gives you to the server settings as ', h('code', { 'data-id': true }, c.config.find((f) => /WEBHOOK|HMAC/.test(f.name))?.name), ' and restart.')),
     ], { keepOpen: true, submit: async () => {
       box.replaceChildren(h('p', { class: 'soft' }, 'Testing. This can take half a minute…'));
       let r;
@@ -548,7 +560,7 @@ function drawChannels() {
   };
   const state = (c) => {
     const s = c.state;
-    const [text, cls] = s.health !== 'working' ? [s.health === 'approval_drop' ? 'Approvals dropped' : 'Having trouble', 'bad'] : s.last_failure ? ['Last try failed', 'bad'] : ['Working', 'good'];
+    const [text, cls] = s.health !== 'working' ? [{ approval_drop: 'Approvals dropped', refused: 'Refuses your account' }[s.health] ?? 'Having trouble', 'bad'] : s.last_failure ? ['Last try failed', 'bad'] : ['Working', 'good'];
     return [h('span', { class: `badge ${cls}` }, text), s.last_failure?.message && h('div', { class: 'soft small' }, s.last_failure.message), c.webhook_url && !s.webhook.ready && h('div', { class: 'bad small' }, 'Webhook not set up'), c.webhook_url && s.webhook.rejected > (s.webhook.received ?? 0) && s.webhook.ready && h('div', { class: 'bad small' }, 'Webhook messages are turned away')];
   };
   const few = (c) => (!c.currencies ? 'All it takes' : c.currencies.length <= 3 ? `${c.currencies.join(', ')} only` : `All ${c.currencies.length} it takes`);
@@ -571,7 +583,7 @@ function drawChannels() {
         h('td', {}, c.settings.currencies ? names(c.settings.currencies, (x) => x) : h('span', { class: 'soft' }, few(c))),
         h('td', {}, c.settings.countries ? names(c.settings.countries, (x) => regions.of(x)) : h('span', { class: 'soft' }, 'All')),
         h('td', { class: 'nowrap' }, canEdit() && h('button', { class: 'text', 'aria-label': `Test ${c.name}`, onclick: () => look(c) }, 'Test'), canEdit() && h('span', { class: 'gap' }), canEdit() && h('button', { class: 'text', 'aria-label': `Edit ${c.name}`, onclick: () => edit(c) }, 'Edit'))))))),
-    off.length > 0 && h('div', { class: 'head' }, h('div', {}, h('h2', {}, 'Not connected'), h('p', {}, `${off.map((c) => c.name).join(', ')}. To connect one, add its keys to the server settings and restart.`)))), saveNote());
+    off.length > 0 && h('div', { class: 'head' }, h('div', {}, h('h2', {}, 'Not connected'), h('p', {}, 'Choose one to see which keys it needs.'), h('div', { class: 'path' }, off.map((c) => h('button', { class: 'btn plain', 'aria-label': `Connect ${c.name}`, onclick: () => connect(c) }, c.name)))))), saveNote());
 }
 /** Leaving the routing page keeps the draft; say so. */
 const saveNote = () => !dirty() ? '' : h('div', { class: 'save' }, h('div', { class: 'in' }, h('p', {}, 'You have unsaved routing changes.'), h('button', { class: 'btn', onclick: () => go('routing') }, 'Go to routing')));
@@ -603,6 +615,7 @@ function header() {
         ? select([['test', 'Test mode'], ['live', 'Live mode']], mode, async (v) => {
             if (!leave('Switch and lose your unsaved routing changes?')) return go(page);
             setMode(v);
+            history.replaceState(null, '', `#${page}`); // a payment exists in one mode only
             await load().catch((x) => toast(x.message));
           }, { class: `mode ${mode}`, 'aria-label': 'Mode' })
         : h('span', { class: `mode ${mode}` }, mode === 'live' ? 'Live mode' : 'Test mode')),
@@ -764,13 +777,41 @@ async function drawActivity() {
     rows.children.length ? [h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, ['When', 'Who', 'What'].map((t) => h('th', {}, t)))), rows)), h('p', { class: 'more' }, more)] : h('p', { class: 'soft' }, 'Nothing has been changed yet.')), saveNote());
 }
 
+const reloadChannels = async () => (channels = named(await api('GET', '/v1/channels')));
+
+/**
+ * Where we are, as an address: `payments` or `payments/pay_123`. Every place has its own, so it can be sent to a
+ * colleague, reloaded, and left with the browser's Back button. Returns how to draw it, unless the person has moved on.
+ */
+let turn = 0;
+function at(path) {
+  const mine = ++turn;
+  page = path.split('/')[0];
+  if (location.hash !== `#${path}`) history[location.hash && !inviteOf() ? 'pushState' : 'replaceState'](null, '', `#${path}`);
+  return (...content) => mine === turn && app.replaceChildren(header(), h('main', { class: 'in' }, content), saveNote());
+}
+/** Open what an address names. */
+async function visit(hash) {
+  const [id, item] = hash.slice(1).split('/');
+  if (!PAGES.some(([, items]) => items.some(([x]) => x === id)) || !allowed(id)) return go('overview');
+  if (!item || !one[id]) return go(id);
+  try {
+    await one[id](item);
+    scrollTo(0, 0);
+  } catch (x) {
+    toast(x.message);
+    history.replaceState(null, '', `#${id}`);
+    await go(id);
+  }
+}
+addEventListener('popstate', () => me && saved && !inviteOf() && (document.querySelectorAll('dialog').forEach((d) => d.close()), visit(location.hash)));
+
 /** Open a page. `show: false` only marks it as open; the caller draws something deeper inside it. */
 async function go(id, show = true) {
-  page = id;
-  history.replaceState(null, '', `#${id}`);
+  at(id);
   if (!show) return;
   try {
-    await { routing: drawRouting, channels: async () => ((channels = named(await api('GET', '/v1/channels'))), drawChannels()), activity: drawActivity, staff: drawStaff, ...pages }[id]();
+    await { routing: drawRouting, channels: async () => (await reloadChannels(), drawChannels()), activity: drawActivity, staff: drawStaff, ...pages }[id]();
     scrollTo(0, 0);
   } catch (x) {
     toast(x.message);
@@ -818,10 +859,11 @@ async function invited(token) {
 
 /** Pages that need nothing but data. Each draws only while it is still the open one. */
 const pages = {};
+const one = {}; // pages about a single thing
 function setPages() {
-  const made = makePages({ h, api, labeled, select, openDialog, toast, when, word, regions, digits, toMajor, toMinor, channelName, connected, canEdit, go, me: () => me, mode: () => mode,
-    draw: (...content) => app.replaceChildren(header(), h('main', { class: 'in' }, content), saveNote()) });
-  for (const [id, fn] of Object.entries(made)) pages[id] = fn;
+  const made = makePages({ h, api, labeled, select, openDialog, toast, when, word, regions, digits, toMajor, toMinor, channelName, connected, canEdit, go, at, reloadChannels, me: () => me, mode: () => mode });
+  Object.assign(pages, made.pages);
+  Object.assign(one, made.one);
 }
 
 // Stripe's name is what customers read at checkout; here it is about the provider.
@@ -835,9 +877,8 @@ async function load() {
   draft = copy(saved);
   testForm = makeTester();
   tested = undefined;
-  const wanted = location.hash.slice(1);
   setPages();
-  await go(PAGES.some(([, items]) => items.some(([id]) => id === wanted && allowed(id))) ? wanted : 'overview');
+  await visit(location.hash);
 }
 
 addEventListener('beforeunload', (e) => saved && dirty() && e.preventDefault());

@@ -3,10 +3,10 @@ import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { extname } from 'node:path';
 import { safeEqual } from './channels/http.ts';
-import type { Registry } from './channels/index.ts';
+import { envName, type Registry } from './channels/index.ts';
 import { EVIDENCE_CATEGORIES, type Evidence, type Mode, type PaymentMethod } from './channels/types.ts';
 import type { Config } from './config.ts';
-import { catalog, FIELDS, NO_LIMITS, parseRoutingData, type RoutingData } from './core/fields.ts';
+import { catalog, COUNTRIES, FIELDS, NO_LIMITS, parseRoutingData, type RoutingData } from './core/fields.ts';
 import { expired, Service, type CreateParams } from './core/service.ts';
 import { Insights } from './core/insights.ts';
 import { policies } from './core/policies.ts';
@@ -252,6 +252,8 @@ export function createApp(config: Config, db: Db, registry: Registry) {
           capabilities: mover ? { capture: !!mover.capture, multiple_captures: !!mover.multiCapture, three_d_secure: !!ch!.threeDSecure, recurring: !!ch!.recurring, installments: !!(mover.installmentPlans || ch!.cardForm && d.id === 'mercado_pago'), card_form: !!ch!.cardForm, void: !!mover.void, refund: !!mover.refund, dispute_evidence: !!mover.submitEvidence, dispute_accept: !!mover.acceptDispute } : null,
           webhook_url: ch && !ch.processor ? `${config.baseUrl}/webhooks/${r.mode}/${d.id}` : null,
           state: ch ? stateOf(d.id) : null,
+          // The names of its server settings, never their values.
+          config: d.config.map((f) => ({ name: envName(d.id, r.mode, f.name), required: !!f.required, default: f.default ?? null, help: f.help })),
         };
       }),
     });
@@ -355,8 +357,8 @@ export function createApp(config: Config, db: Db, registry: Registry) {
     const sub = p.subscription_id ? await subscriptions.find(p.subscription_id, mode) : null;
     // What the customer agrees to by paying.
     const agreement = p.recurring ? { interval: sub?.unit ?? null, interval_count: sub?.unit_count ?? null, max_charges: sub?.max_charges ?? null } : null;
-    const limits = await service.limits(mode);
-    const channels = registry
+    const [limits, health] = await Promise.all([service.limits(mode), service.health(p.livemode)]);
+    const usable = registry
       .enabled(mode)
       // With routing, the customer sees one card option instead of a list of processors.
       .filter((d) => !best || !d.cards || d.id === card)
@@ -369,7 +371,9 @@ export function createApp(config: Config, db: Db, registry: Registry) {
         // `cardForm`: the customer types the card here, in fields that belong to the channel.
         return { id: d.id, name: best && d.cards && d.id !== 'stripe' ? 'Card' : d.name, page: d.name, flow: ch.cardForm ? 'token' : (d.flow ?? 'token'), max_installments: own.maxInstallments ?? 1, config: ch.clientConfig?.(own) ?? {} };
       });
-    return ok({ merchant: config.merchantName, payment: customerView(p), agreement, channels });
+    // A channel that just refused our account would refuse this customer too. If nothing else is left, trying beats an empty page.
+    const working = usable.filter((c) => health.get(c.id) !== 'refused');
+    return ok({ merchant: config.merchantName, payment: customerView(p), agreement, channels: working.length ? working : usable });
   });
   open('POST', '/checkout/:id/session', async (r) => {
     const p = await checkoutPayment(r);
@@ -480,18 +484,25 @@ export function createApp(config: Config, db: Db, registry: Registry) {
     return ok({ ...subscriptionView(s), payments });
   });
   view('GET', '/dashboard/disputes', async (r) => ok(await insights.disputes(r.mode)));
-  view('GET', '/dashboard/payments', async (r) => {
+  const paymentFilter = (r: Req) => {
     const q = (k: string) => r.query.get(k)?.trim() || undefined;
-    return ok(await insights.payments(r.mode, { status: q('status'), channel: q('channel'), search: q('search'), before: q('before') }));
+    const time = (k: string) => optional(q(k), (v) => int(v, k, 0, 1e11)) ?? undefined;
+    return { status: q('status'), channel: q('channel'), search: q('search'), from: time('from'), to: time('to') };
+  };
+  view('GET', '/dashboard/payments', async (r) => {
+    return ok(await insights.payments(r.mode, { ...paymentFilter(r), before: r.query.get('before') || undefined }));
   });
   view('GET', '/dashboard/payments/:id', async (r) => ok(await insights.payment(r.mode, r.params[0]!)));
 
   view('GET', '/dashboard/payments.csv', async (r) => {
-    const q = (k: string) => r.query.get(k)?.trim() || undefined;
-    return { body: Buffer.from(await insights.csv(r.mode, { status: q('status'), channel: q('channel'), search: q('search') })), type: 'text/csv; charset=utf-8', headers: { 'cache-control': 'no-store' } };
+    return { body: Buffer.from(await insights.csv(r.mode, paymentFilter(r))), type: 'text/csv; charset=utf-8', headers: { 'cache-control': 'no-store' } };
   });
   /** Try the connection. In test mode this makes a few sandbox payments; in live mode it only signs in. */
-  edit('POST', '/dashboard/channels/:id/check', async (r) => ok(await verifyChannel(registry, r.params[0]!, r.mode)));
+  edit('POST', '/dashboard/channels/:id/check', async (r) => {
+    const result = await verifyChannel(registry, r.params[0]!, r.mode);
+    if (result.ok && r.mode === 'test') service.works(r.mode, r.params[0]!); // in live mode it only signed in
+    return ok(result);
+  });
 
   // Moving money from the dashboard is a permission of its own, whatever the role.
   const move = (path: string, run: (r: Req, by: Actor) => Promise<unknown>, limit?: number) =>
@@ -708,8 +719,10 @@ function currency(v: unknown): string {
   return c;
 }
 function country(v: unknown): string {
-  if (!/^[A-Za-z]{2}$/.test(String(v))) throw invalid('country must be a two-letter ISO 3166 code', 'country');
-  return String(v).toUpperCase();
+  const c = String(v).toUpperCase();
+  // Channels would refuse it much later, in front of the customer.
+  if (!COUNTRIES.includes(c)) throw invalid(`country must be a two-letter ISO 3166 code${c === 'UK' ? '. The United Kingdom is GB' : ''}`, 'country');
+  return c;
 }
 function webUrl(v: unknown, param: string): string {
   const u = URL.parse(str(v, param, 2048));
@@ -736,6 +749,7 @@ function createParams(b: Record<string, any>, registry: Registry, mode: Mode): C
       if (typeof v !== 'object') throw invalid('customer must be an object', 'customer');
       const out: Record<string, string> = {};
       for (const k of ['email', 'first_name', 'last_name', 'document']) if (v[k] != null) out[k] = str(v[k], `customer.${k}`, 255);
+      if (out.email && !/^[^\s@]+@[^\s@]+\.[^\s@.]+$/.test(out.email)) throw invalid('customer.email is not an email address', 'customer.email');
       return out;
     }),
     metadata,

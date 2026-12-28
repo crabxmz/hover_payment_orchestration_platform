@@ -13,6 +13,9 @@ const quantile = (sorted: number[], q: number) => (sorted.length ? sorted[Math.m
 /** Enough for steady numbers, little enough to add up in memory. */
 const MOST = 50_000;
 
+/** `from` and `to` in Unix seconds; `to` is not included. */
+export interface PaymentFilter { status?: string; channel?: string; search?: string; from?: number; to?: number }
+
 export class Insights {
   db: Db;
   service: Service;
@@ -27,7 +30,7 @@ export class Insights {
     return rest;
   }
 
-  #where(mode: Mode, q: { status?: string; channel?: string; search?: string; before?: string }) {
+  #where(mode: Mode, q: PaymentFilter & { before?: string }) {
     let where = 'p.livemode = ?';
     const params: unknown[] = [mode === 'live'];
     const and = (sql: string, ...v: unknown[]) => ((where += ` AND ${sql}`), params.push(...v));
@@ -37,12 +40,18 @@ export class Insights {
     else if (q.status === 'late') and("EXISTS (SELECT 1 FROM attempts x WHERE x.payment_id = p.id AND x.code = 'late_approval')");
     else if (q.status) and('p.status = ?', q.status);
     if (q.channel) and('p.processor = ?', q.channel);
-    if (q.search) and('(p.id = ? OR p.reference = ? OR p.order_id = ? OR p.description = ? OR EXISTS (SELECT 1 FROM attempts x WHERE x.payment_id = p.id AND x.reference = ?))', q.search, q.search, q.search, q.search, q.search);
+    if (q.search) {
+      // Ids exactly; what people type from memory also in part and in any case.
+      const part = `%${q.search.toLowerCase().replace(/[\\%_]/g, '\\$&')}%`;
+      and("(p.id = ? OR p.reference = ? OR LOWER(p.order_id) LIKE ? ESCAPE '\\' OR LOWER(p.description) LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM attempts x WHERE x.payment_id = p.id AND x.reference = ?))", q.search, q.search, part, part, q.search);
+    }
+    if (q.from !== undefined) and('p.created >= ?', q.from);
+    if (q.to !== undefined) and('p.created < ?', q.to);
     if (q.before) and('p.id < ?', q.before);
     return { where, params };
   }
   /** The same list as a file for a spreadsheet, newest first. Amounts in major units. */
-  async csv(mode: Mode, q: { status?: string; channel?: string; search?: string }): Promise<string> {
+  async csv(mode: Mode, q: PaymentFilter): Promise<string> {
     const { where, params } = this.#where(mode, q);
     const rows = await this.db.all(`SELECT p.* FROM payments p WHERE ${where} ORDER BY p.id DESC LIMIT ${MOST}`, params);
     // A spreadsheet runs a cell that starts like a formula.
@@ -60,7 +69,7 @@ export class Insights {
     return `\uFEFF${[head.join(','), ...lines].join('\r\n')}\r\n`;
   }
 
-  async payments(mode: Mode, q: { status?: string; channel?: string; search?: string; before?: string }) {
+  async payments(mode: Mode, q: PaymentFilter & { before?: string }) {
     const { where, params } = this.#where(mode, q);
     const rows = await this.db.all(`SELECT p.*, (SELECT COUNT(DISTINCT a.channel) FROM attempts a WHERE a.payment_id = p.id) AS tried FROM payments p WHERE ${where} ORDER BY p.id DESC LIMIT 26`, params);
     return { object: 'list', data: rows.slice(0, 25).map((p) => ({ ...this.#payment(p), channels_tried: Number(p.tried) })), has_more: rows.length > 25 };
@@ -119,7 +128,14 @@ export class Insights {
     const since = now() - days * 86400;
     const [volume, daily, attempts, calls, disputes, due, stuck, late] = await Promise.all([
       this.db.all('SELECT currency, COUNT(*) AS n, SUM(amount_captured) AS captured, SUM(amount_refunded) AS refunded FROM payments WHERE livemode = ? AND amount_captured > 0 AND created > ? GROUP BY currency ORDER BY n DESC', [live, since]),
-      this.db.all("SELECT created - created % 86400 AS day, SUM(CASE WHEN status IN ('succeeded', 'authorized') THEN 1 ELSE 0 END) AS approved, COUNT(*) AS total FROM payments WHERE livemode = ? AND attempt > 0 AND created > ? GROUP BY created - created % 86400 ORDER BY day", [live, since]),
+      // Counted like the approval rate: only payments a channel or bank has decided. Someone who never paid was not refused.
+      this.db.all(
+        `SELECT day, SUM(won) AS approved, COUNT(*) AS total FROM (
+           SELECT p.created - p.created % 86400 AS day, MAX(CASE WHEN a.status = 'approved' THEN 1 ELSE 0 END) AS won
+           FROM payments p JOIN attempts a ON a.payment_id = p.id WHERE p.livemode = ? AND p.created > ? AND a.status NOT IN ('open', 'abandoned') GROUP BY p.id, p.created
+         ) d GROUP BY day ORDER BY day`,
+        [live, since],
+      ),
       this.db.all('SELECT payment_id, number, channel, status, code, message FROM attempts WHERE livemode = ? AND created > ? ORDER BY payment_id DESC, number LIMIT ?', [live, since, MOST]),
       this.db.all("SELECT channel, operation, outcome, ms FROM channel_calls WHERE livemode = ? AND at > ? AND operation IN ('pay', 'capture', 'refund') ORDER BY at DESC LIMIT ?", [live, since * 1000, MOST]),
       this.db.all('SELECT status, COUNT(*) AS n FROM disputes WHERE livemode = ? AND created > ? GROUP BY status', [live, since]),

@@ -2,7 +2,7 @@
 // dashboard.js hands over its helpers, so nothing here knows about signing in or routing.
 
 export function makePages(d) {
-  const { h, api, labeled, select, openDialog, toast, when, word, regions, draw, go } = d;
+  const { h, api, labeled, select, openDialog, toast, when, word, regions, go } = d;
   const oops = (x) => toast(x.message);
   const cash = (n, code) => {
     const k = d.digits(code);
@@ -67,8 +67,10 @@ export function makePages(d) {
   }
 
   async function overview() {
-    const [o, stats, stl, pol, unpaid] = await Promise.all([api('GET', `/dashboard/overview?days=${days}`), api('GET', `/v1/routing/stats?days=${days}`), api('GET', '/v1/settlements'), api('GET', '/v1/policies'), api('GET', '/dashboard/subscriptions?status=past_due')]);
+    const draw = d.at('overview');
+    const [o, channelList, stats, stl, pol, unpaid] = await Promise.all([api('GET', `/dashboard/overview?days=${days}`), d.reloadChannels(), api('GET', `/v1/routing/stats?days=${days}`), api('GET', '/v1/settlements'), api('GET', '/v1/policies'), api('GET', '/dashboard/subscriptions?status=past_due')]);
     const sick = [...new Set(stats.data.filter((r) => !r.healthy).map((r) => r.channel))];
+    const refused = channelList.filter((c) => c.enabled && c.settings.active && c.state.health === 'refused');
     const deaf = d.connected().filter((c) => c.settings.active && c.webhook_url && !c.state.webhook.ready);
     const differing = stl.data.filter((s) => s.different);
     const recent = pol.data.filter((u) => u.concerns && u.effective && Math.abs(Date.parse(u.effective) - Date.now()) < 120 * 86400_000);
@@ -78,7 +80,8 @@ export function makePages(d) {
       o.late_approvals > 0 && ['payments', `${count(o.late_approvals, 'payment')} collected after all`, 'A channel took money for a try that was given up. Check if the customer paid twice', { status: 'late' }],
       o.stuck > 0 && ['payments', `${count(o.stuck, 'payment')} without an answer for over an hour`, 'We keep asking the channel. Look them up there if this lasts', { status: 'processing' }],
       deaf.length > 0 && ['channels', `${deaf.length === 1 ? `${deaf[0].name} cannot` : `${deaf.length} channels cannot`} send us news`, 'Chargebacks never arrive, refunds and slow payments late. Set up the webhook'],
-      ...sick.map((c) => ['routing', `${d.channelName(c)} is having trouble`, 'Payments try it last until it recovers']),
+      ...refused.map((c) => ['channels', `${c.name} refuses your account`, 'Customers cannot pay with it. Check its keys, or switch it off']),
+      ...sick.filter((id) => !refused.some((c) => c.id === id)).map((c) => ['routing', `${d.channelName(c)} is having trouble`, 'Payments try it last until it recovers']),
       differing.length > 0 && ['settlements', `${count(differing.length, 'settlement file')} with differences`, 'What the channel paid is not what you collected'],
       recent.length > 0 && ['policies', `${count(recent.length, 'recent rule change')} for you`, recent[0].title],
     ].filter(Boolean);
@@ -93,7 +96,7 @@ export function makePages(d) {
     };
     draw(
       head('Overview', null, period(overview)),
-      todo.length > 0 && h('section', { class: 'todo' }, h('h2', {}, 'Needs your attention'), h('ul', {}, todo.map(([to, title, text, show]) => h('li', {}, h('button', { onclick: () => (show && Object.assign(filter, { status: '', channel: '', search: '' }, show), go(to)) }, h('strong', {}, title), h('span', { 'data-time': /deadline/.test(text) }, text)))))),
+      todo.length > 0 && h('section', { class: 'todo' }, h('h2', {}, 'Needs your attention'), h('ul', {}, todo.map(([to, title, text, show]) => h('li', {}, h('button', { onclick: () => (show && Object.assign(filter, ALL, show), go(to)) }, h('strong', {}, title), h('span', { 'data-time': /deadline/.test(text) }, text)))))),
       !a.payments && !o.volume.length
         ? empty('No payments in this period', 'Approval rates, channel switching and response times appear here after the first payment.')
         : [
@@ -107,7 +110,7 @@ export function makePages(d) {
               ? table(['From', 'To', { text: 'Payments', num: true }, { text: 'Then approved', num: true }, 'Why they moved on'], o.switching.map((m) => h('tr', {}, h('td', {}, d.channelName(m.from)), h('td', {}, d.channelName(m.to)), h('td', { class: 'num' }, m.payments), h('td', { class: 'num' }, m.saved), h('td', { class: 'soft' }, Object.entries(m.reasons).sort((x, y) => y[1] - x[1]).slice(0, 3).map(([r, n]) => `${STATUS[r]?.[0] ?? word(r)} (${n})`).join(', ')))))
               : h('p', { class: 'soft' }, 'No payment needed a second channel.')),
             o.latency.length > 0 && h('section', {}, h('h2', {}, 'How fast channels answer'), h('p', { class: 'soft' }, 'Typical is the middle value. One in twenty requests takes longer than slow.'),
-              table(['Channel', 'Request', 'Typical', '', { text: 'Slow', num: true }, { text: 'No answer', num: true }], o.latency.map((l) => h('tr', {}, h('td', {}, d.channelName(l.channel)), h('td', {}, OPS[l.operation]), h('td', { class: 'nowrap' }, time(l.typical_ms)), h('td', { class: 'wide-cell' }, bar(l)), h('td', { class: 'num' }, time(l.slow_ms)), h('td', { class: 'num' }, l.failed))))),
+              table(['Channel', 'Request', 'Typical', '', { text: 'Slow', num: true }, { text: 'Failed', num: true }], o.latency.map((l) => h('tr', {}, h('td', {}, d.channelName(l.channel)), h('td', {}, OPS[l.operation]), h('td', { class: 'nowrap' }, time(l.typical_ms)), h('td', { class: 'wide-cell' }, bar(l)), h('td', { class: 'num' }, time(l.slow_ms)), h('td', { class: 'num' }, l.failed))))),
             approvals(stats.data),
           ],
     );
@@ -125,13 +128,20 @@ export function makePages(d) {
 
   // ---------------------------------------------------------------- payments
 
-  const filter = { status: '', channel: '', search: '' };
+  const ALL = { status: '', channel: '', search: '', from: '', to: '' };
+  const filter = { ...ALL };
+  /** What the server understands: days on this person's calendar become moments, and the last day counts in full. */
+  const asked = () => {
+    const at = (text, plus) => { const [y, m, n] = text.split('-').map(Number); return new Date(y, m - 1, n + plus).getTime() / 1000; };
+    return Object.entries({ ...filter, from: filter.from && at(filter.from, 0), to: filter.to && at(filter.to, 1) }).filter(([, v]) => v);
+  };
   async function payments() {
+    const draw = d.at('payments');
     const rows = h('tbody');
     let last;
     const more = h('button', { class: 'btn plain', onclick: () => add().catch(oops) }, 'Show older');
     async function add() {
-      const q = new URLSearchParams(Object.entries({ ...filter, before: last ?? '' }).filter(([, v]) => v));
+      const q = new URLSearchParams([...asked(), ...(last ? [['before', last]] : [])]);
       const list = await api('GET', `/dashboard/payments?${q}`);
       last = list.data.at(-1)?.id;
       more.hidden = !list.has_more;
@@ -145,24 +155,26 @@ export function makePages(d) {
     await add();
     /** What the filters show, all of it, for a spreadsheet. */
     const download = async () => {
-      const res = await fetch(`/dashboard/payments.csv?${new URLSearchParams(Object.entries(filter).filter(([, v]) => v))}`, { headers: { 'x-hover-dashboard': d.mode() } });
+      const res = await fetch(`/dashboard/payments.csv?${new URLSearchParams(asked())}`, { headers: { 'x-hover-dashboard': d.mode() } });
       if (!res.ok) throw new Error('The file could not be made. Try again');
       const url = URL.createObjectURL(await res.blob());
       h('a', { href: url, download: `payments-${new Date().toISOString().slice(0, 10)}.csv` }).click();
       setTimeout(() => URL.revokeObjectURL(url), 10_000);
     };
     const again = () => payments().catch(oops);
-    const search = h('input', { type: 'search', value: filter.search, placeholder: 'Order, payment ID, channel reference or description', 'aria-label': 'Search payments' });
-    const any = filter.status || filter.channel || filter.search;
+    const search = h('input', { type: 'search', value: filter.search, placeholder: 'Order, ID or description', 'aria-label': 'Search payments' });
+    const any = Object.values(filter).some(Boolean);
+    const date = (k, props) => h('input', { type: 'date', value: filter[k], ...props, onchange: (e) => ((filter[k] = e.target.value), again()) });
     draw(
       head('Payments', 'Open a payment to see every step it took, refund it or capture it.', rows.children.length > 0 && h('button', { class: 'btn plain', onclick: () => download().catch(oops) }, 'Download as CSV')),
       h('form', { class: 'filters', onsubmit: (e) => (e.preventDefault(), (filter.search = search.value.trim()), again()) },
         labeled('Search', search, 'grow'),
         labeled('Show', select([['', 'All payments'], ['succeeded', 'Paid'], ['authorized', 'Authorized, not captured'], ['failed', 'Not paid'], ['switched', 'Switched channel'], ['refunded', 'With refunds'], ['canceled', 'Canceled'], ['processing', 'Processing'], ['late', 'Collected after all']], filter.status, (v) => ((filter.status = v), again()))),
-        labeled('Channel', select([['', 'All channels'], ...d.connected().filter((c) => c.processor === c.id).map((c) => [c.id, c.name])], filter.channel, (v) => ((filter.channel = v), again())))),
+        labeled('Channel', select([['', 'All channels'], ...d.connected().filter((c) => c.processor === c.id).map((c) => [c.id, c.name])], filter.channel, (v) => ((filter.channel = v), again()))),
+        labeled('From', date('from', { max: filter.to || null })), labeled('To', date('to', { min: filter.from || null }))),
       rows.children.length
         ? [h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, ['Amount', 'Status', 'Channel', 'Card', 'Created'].map((t) => h('th', {}, t)))), rows)), h('p', { class: 'more' }, more)]
-        : any ? empty('Nothing matches', 'Try another search, or show all payments.', h('button', { class: 'btn plain', onclick: () => (Object.assign(filter, { status: '', channel: '', search: '' }), again()) }, 'Show all payments')) : empty('No payments yet', 'Payments appear here as soon as your shop creates the first one.'),
+        : any ? empty('Nothing matches', 'Try another search, or show all payments.', h('button', { class: 'btn plain', onclick: () => (Object.assign(filter, ALL), again()) }, 'Show all payments')) : empty('No payments yet', 'Payments appear here as soon as your shop creates the first one.'),
     );
   }
 
@@ -212,6 +224,7 @@ export function makePages(d) {
   };
 
   async function payment(id) {
+    const draw = d.at(`payments/${id}`);
     const p = await api('GET', `/dashboard/payments/${id}`);
     const again = () => payment(id).catch(oops);
     const c = p.currency;
@@ -273,6 +286,7 @@ export function makePages(d) {
   const ENDED = { requested: 'Canceled on request', payment_failed: 'Stopped: the customer did not pay', payment_canceled: 'The first payment was canceled', never_started: 'The customer never made the first payment', no_token: 'Stopped: the channel gave nothing to charge again' };
   let subStatus = '';
   async function subscriptions() {
+    const draw = d.at('subscriptions');
     const rows = h('tbody');
     let last;
     const more = h('button', { class: 'btn plain', onclick: () => add().catch(oops) }, 'Show older');
@@ -296,6 +310,7 @@ export function makePages(d) {
   }
 
   async function subscription(id) {
+    const draw = d.at(`subscriptions/${id}`);
     const s = await api('GET', `/dashboard/subscriptions/${id}`);
     const running = s.status !== 'canceled' && s.status !== 'ended';
     const cancel = () => {
@@ -350,6 +365,7 @@ export function makePages(d) {
     } }).button('Copy secret');
   }
   async function webhooks() {
+    const draw = d.at('webhooks');
     const { data, event_types } = await api('GET', '/v1/webhook_endpoints');
     const add = () => {
       const url = h('input', { type: 'url', required: true, placeholder: 'https://shop.example.com/webhooks' });
@@ -374,6 +390,7 @@ export function makePages(d) {
     );
   }
   async function webhook(id) {
+    const draw = d.at(`webhooks/${id}`);
     const [{ data, event_types }, log] = await Promise.all([api('GET', '/v1/webhook_endpoints'), api('GET', `/v1/webhook_endpoints/${id}/deliveries`)]);
     const e = data.find((x) => x.id === id);
     if (!e) return webhooks();
@@ -460,6 +477,7 @@ export function makePages(d) {
   });
 
   async function chargebacks() {
+    const draw = d.at('chargebacks');
     const { data, last_30_days: l } = await api('GET', '/dashboard/disputes');
     const again = () => chargebacks().catch(oops);
     const may = d.me().staff.money;
@@ -529,6 +547,7 @@ export function makePages(d) {
   }
 
   async function settlements() {
+    const draw = d.at('settlements');
     const { data } = await api('GET', '/v1/settlements');
     const input = h('input', { type: 'file', accept: '.csv,.txt,.tsv,text/csv', hidden: true, onchange: () => input.files[0] && importFile(input.files[0]) });
     const drop = d.canEdit() && h('label', { class: 'dropfile', ondragover: (e) => (e.preventDefault(), drop.classList.add('over')), ondragleave: () => drop.classList.remove('over'), ondrop: (e) => (e.preventDefault(), drop.classList.remove('over'), e.dataTransfer.files[0] && importFile(e.dataTransfer.files[0])) }, input, h('strong', {}, 'Drop a settlement file here'), h('span', {}, 'or click to choose one. Files from Stripe, Adyen and PayPal are recognised; for others you name the columns.'));
@@ -555,6 +574,7 @@ export function makePages(d) {
     return [...out.values()].map((x) => ({ ...x, rate: x.gross ? (-x.fee / x.gross) * 100 : null }));
   }
   async function settlement(id) {
+    const draw = d.at(`settlements/${id}`);
     const s = await api('GET', `/v1/settlements/${id}`);
     const remove = () => openDialog('Remove this file?', h('p', {}, 'Its lines no longer count. You can import it again later. Payments are not touched.'), { submit: async () => (await api('DELETE', `/v1/settlements/${id}`), toast('File removed')), done: () => settlements().catch(oops) }).button('Remove file');
     draw(
@@ -571,6 +591,7 @@ export function makePages(d) {
 
   let topic = '';
   async function policies() {
+    const draw = d.at('policies');
     const { data, reviewed } = await api('GET', '/v1/policies');
     const shown = data.filter((u) => !topic || u.topic === topic);
     const topics = [...new Set(data.map((u) => u.topic))].sort();
@@ -588,5 +609,6 @@ export function makePages(d) {
     );
   }
 
-  return { overview, payments, subscriptions, webhooks, chargebacks, settlements, policies };
+  const one = { payments: payment, subscriptions: subscription, webhooks: webhook, settlements: settlement };
+  return { pages: { overview, payments, subscriptions, webhooks, chargebacks, settlements, policies }, one };
 }

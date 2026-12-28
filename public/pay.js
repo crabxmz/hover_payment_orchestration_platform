@@ -290,8 +290,9 @@ function offerReturn(p) {
 /** After a failed try, routing may offer another card processor in place of the one that said no. */
 function reoffer(view) {
   if (!view || view.channels.map((c) => c.id).join() === offered) return false;
-  draw(view, view.channels.find((c) => !offered.split(',').includes(c.id))?.id);
-  return true;
+  const added = view.channels.find((c) => !offered.split(',').includes(c.id));
+  draw(view, added?.id);
+  return Boolean(added); // otherwise one was only taken away
 }
 
 start().catch((e) => {
