@@ -270,6 +270,30 @@ export class Subscriptions {
     await this.advance(id);
   }
 
+  /**
+   * Someone at the dashboard wants the customer to pay an open bill. We know no way to reach customers, and staff must not see
+   * the payment's link, which is as good as a key. So the merchant's own server is asked: it reads the link with its API key and sends it.
+   */
+  async requestLink(s: Row, by: Actor): Promise<void> {
+    const [p] = s.open_payment ? await this.#db.all('SELECT status FROM payments WHERE id = ?', [s.open_payment]) : [];
+    if (s.status !== 'past_due' || (p?.status !== 'requires_payment_method' && p?.status !== 'requires_action')) throw new ApiError(400, 'invalid_state', 'This subscription has no unpaid bill the customer could pay', { current_status: s.status });
+    const type = 'subscription.payment_link_requested';
+    const [listens] = await this.#db.all("SELECT id FROM webhook_endpoints WHERE livemode = ? AND active = 1 AND (events = '*' OR events LIKE ?) LIMIT 1", [s.livemode, `%,${type},%`]);
+    if (!listens) throw new ApiError(409, 'nobody_listens', 'No server of yours hears about this. An admin has to add a webhook that receives "Subscriptions: payment link requested"');
+    const [last] = await this.linkRequests(s);
+    if (last && last.created > now() - 600) throw new ApiError(409, 'just_asked', 'Your server was asked less than ten minutes ago. Give it a moment');
+    await this.#db.batch([...this.service.event(type, s.livemode, { ...this.view(s), payment: s.open_payment }, by)]);
+  }
+  /** Who asked for the link of the open bill, and if the merchant's server took the message. Newest first. */
+  async linkRequests(s: Row) {
+    if (!s.open_payment) return [];
+    const rows = await this.#db.all("SELECT id, actor, created FROM events WHERE payment_id = ? AND type = 'subscription.payment_link_requested' ORDER BY id DESC LIMIT 5", [s.open_payment]);
+    return Promise.all(rows.map(async (e) => {
+      const sent = await this.#db.all('SELECT status FROM webhook_deliveries WHERE event_id = ?', [e.id]);
+      return { created: Number(e.created), actor: parse(e.actor), delivery: sent.some((d) => d.status === 'delivered') ? 'delivered' : sent.some((d) => d.status === 'pending') ? 'pending' : 'failed' };
+    }));
+  }
+
   // --------------------------------------------------------------- stopping
 
   /** Now, or once the period that is paid for has passed. */

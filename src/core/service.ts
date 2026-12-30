@@ -135,12 +135,15 @@ export class Service {
       amount: p.amount,
       amount_captured: p.amount_captured,
       amount_capturable: p.status === 'authorized' ? p.amount - p.amount_captured : 0,
-      amount_refunded: p.amount_refunded,
+      // Only what a channel has confirmed. What is still on its way is reserved, but nobody has it yet.
+      amount_refunded: p.amount_refunded - p.refund_pending,
+      amount_refund_pending: p.refund_pending,
       amount_returned: p.amount_returned,
       currency: p.currency,
       capture_method: p.capture_method,
       max_installments: p.max_installments ?? null,
       installments: p.installments ?? null,
+      installment_plan: parse(p.installment_plan ?? null),
       card: parse(p.card ?? null),
       three_d_secure: p.three_d_secure ?? null,
       recurring: p.recurring ?? null,
@@ -301,6 +304,9 @@ export class Service {
       amount_captured: 0,
       amount_refunded: 0,
       amount_returned: 0,
+      refund_pending: 0,
+      installment_quote: null,
+      installment_plan: null,
       three_d_secure: c.three_d_secure ?? null,
       order_id: c.order_id ?? null,
       expires_at: c.expires_at ?? null,
@@ -374,7 +380,7 @@ export class Service {
     p = await this.#mutate(paymentId, (p) => {
       assertConfirmable(p);
       if (p.attempt !== before) throw new ApiError(409, 'conflict', 'Another attempt to pay just started');
-      return { set: { status: 'processing', attempt: p.attempt + 1, channel: channelId, processor: ch.processor ?? channelId, reference: null, next_action: null, last_error: null, installments: parts > 1 ? parts : null, card: null }, also: (next) => [
+      return { set: { status: 'processing', attempt: p.attempt + 1, channel: channelId, processor: ch.processor ?? channelId, reference: null, next_action: null, last_error: null, installments: parts > 1 ? parts : null, installment_plan: parts > 1 ? json((parse(p.installment_quote) as InstallmentPlan[] | null)?.find((x) => x.count === parts)) : null, card: null }, also: (next) => [
           insert('attempts', { id: attemptKey(next), payment_id: p.id, number: next.attempt, livemode: p.livemode, channel: channelId, currency: p.currency, country: p.country, amount: p.amount, rule, status: 'open', code: null, message: null, created: now(), updated: now() }),
         ] };
     });
@@ -509,7 +515,10 @@ export class Service {
     const info = this.info(p, (await this.limits(p.livemode ? 'live' : 'test'))[channelId]);
     if (!ch.installmentPlans || (info.maxInstallments ?? 1) < 2) return [];
     const plans = await this.#timed(p, channelId, 'installment_plans', () => ch.installmentPlans!({ payment: info, method }));
-    return plans.filter((x) => x.count > 1 && x.count <= info.maxInstallments!).sort((a, b) => a.count - b.count);
+    const offered = plans.filter((x) => x.count > 1 && x.count <= info.maxInstallments!).sort((a, b) => a.count - b.count);
+    // What the customer was told it costs, so that the receipt says the same. The version stays: nothing about the payment has changed.
+    if (offered.length) await this.db.run('UPDATE payments SET installment_quote = ? WHERE id = ?', [JSON.stringify(offered), p.id]);
+    return offered;
   }
 
   #trackRecord(live: number): Promise<Tally[]> {
@@ -759,7 +768,7 @@ export class Service {
         if (s.recurringToken && p.recurring && (status === 'succeeded' || status === 'authorized')) set.recurring_token = s.recurringToken;
         if (status === 'canceled' && p.reopen) {
           // The merchant let go of this authorization, not of the sale: the same checkout can be paid another way.
-          Object.assign(set, { status: 'requires_payment_method', reopen: 0, reference: null, card: null, installments: null, last_error: null });
+          Object.assign(set, { status: 'requires_payment_method', reopen: 0, reference: null, card: null, installments: null, installment_plan: null, last_error: null });
           event = 'payment.reopened';
           ended = [outcome(p, 'abandoned')];
         } else if (status !== p.status) {
@@ -832,7 +841,8 @@ export class Service {
    * Collect an authorized payment, in one go or in parts. `final: false` keeps the rest on hold for
    * another capture; otherwise the rest goes back to the customer.
    */
-  async capture(p: Row, amount: number | undefined, final = true, by: Actor | null = null): Promise<Row> {
+  async capture(p: Row, amount: number | undefined, final = true, by: Actor | null = null, seen?: number): Promise<Row> {
+    if (seen !== undefined && seen !== p.amount_captured) throw outOfDate('captured', p.amount_captured);
     if (p.status !== 'authorized') throw stateError(p, 'capture');
     const left = p.amount - p.amount_captured;
     const value = amount ?? left;
@@ -901,12 +911,17 @@ export class Service {
 
   // ---------------------------------------------------------------- refunds
 
-  async refund(p: Row, amount: number | undefined, reason: RefundInput['reason'], by: Actor | null = null, despiteDispute = false): Promise<Row> {
+  /**
+   * `seen`: how much was refunded or on its way, as far as the person asking knows. If that is out of date, somebody has
+   * refunded meanwhile, perhaps the same person whose answer got lost. Then they should look before they pay twice.
+   */
+  async refund(p: Row, amount: number | undefined, reason: RefundInput['reason'], by: Actor | null = null, despiteDispute = false, seen?: number): Promise<Row> {
     this.#processor(p, 'refund');
     const disputed = despiteDispute ? 0 : await this.disputed(p);
     let refund: Row;
     // Reserve the amount and record the refund together, before any money moves.
     await this.#mutate(p.id, (p) => {
+      if (seen !== undefined && seen !== p.amount_refunded) throw outOfDate('refunded', p.amount_refunded);
       if (p.status !== 'succeeded' && !(p.status === 'authorized' && p.amount_captured > 0)) throw stateError(p, 'refund');
       const left = Math.max(0, p.amount_captured - p.amount_refunded - p.amount_returned);
       const value = amount ?? left;
@@ -915,7 +930,7 @@ export class Service {
         throw new ApiError(409, 'dispute_open', `A chargeback over ${disputed} is open for this payment. If you refund now and lose it, you pay twice. Accept the chargeback instead, or send despite_dispute: true if the channel told you to refund`, { disputed });
       const t = now();
       refund = { id: id('re'), payment_id: p.id, livemode: p.livemode, amount: value, currency: p.currency, status: 'pending', reason, processor: p.processor, reference: null, last_error: null, created: t, updated: t };
-      return { set: { amount_refunded: p.amount_refunded + value }, also: () => [insert('refunds', refund), ...this.event('refund.created', p.livemode, refundView(refund), by)] };
+      return { set: { amount_refunded: p.amount_refunded + value, refund_pending: p.refund_pending + value }, also: () => [insert('refunds', refund), ...this.event('refund.created', p.livemode, refundView(refund), by)] };
     });
     return this.#sendRefund(refund!, p.reference);
   }
@@ -952,9 +967,9 @@ export class Service {
         { sql: 'UPDATE refunds SET reference = ?, status = ?, last_error = ?, updated = ? WHERE id = ? AND status = ?', params: [next.reference, next.status, next.last_error, next.updated, next.id, r!.status], expect: 1 },
       ];
       if (moves) stmts.push(...this.event(`refund.${next.status}`, next.livemode, refundView(next)));
-      // A failed refund gives its reservation back. Plain arithmetic, so it needs no version check, only a new version.
-      if (moves && next.status === 'failed')
-        stmts.push({ sql: 'UPDATE payments SET amount_refunded = amount_refunded - ?, version = version + 1, updated = ? WHERE id = ?', params: [next.amount, next.updated, next.payment_id], expect: 1 });
+      // A failed refund gives its reservation back; either way it is not pending any more. Plain arithmetic, so it needs no version check, only a new version.
+      if (moves)
+        stmts.push({ sql: 'UPDATE payments SET amount_refunded = amount_refunded - ?, refund_pending = refund_pending - ?, version = version + 1, updated = ? WHERE id = ?', params: [next.status === 'failed' ? next.amount : 0, r!.status === 'pending' ? next.amount : 0, next.updated, next.payment_id], expect: 1 });
       if ((await this.db.batch(stmts)) === -1) return next;
     }
     throw new ApiError(409, 'conflict', 'The refund is being changed by other requests; try again');
@@ -1121,7 +1136,7 @@ export class Service {
       const r: Row = { id: id('re'), payment_id: p.id, livemode: p.livemode, amount: e.amount, currency: p.currency, status: e.status, reason: e.reason ?? null, processor, reference: e.reference, last_error: null, created: t, updated: t };
       const failed = await this.db.batch([
         { ...insert('refunds', r, 'ON CONFLICT DO NOTHING'), expect: 1 },
-        { sql: 'UPDATE payments SET amount_refunded = amount_refunded + ?, version = version + 1, updated = ? WHERE id = ?', params: [r.amount, t, p.id] },
+        { sql: 'UPDATE payments SET amount_refunded = amount_refunded + ?, refund_pending = refund_pending + ?, version = version + 1, updated = ? WHERE id = ?', params: [r.amount, r.status === 'pending' ? r.amount : 0, t, p.id] },
         ...this.event('refund.created', p.livemode, refundView(r)),
       ]);
       if (failed !== -1) await this.handleEvent(processor, mode, e); // a parallel delivery recorded it first
@@ -1184,6 +1199,7 @@ function assertConfirmable(p: Row) {
   if (p.status !== 'requires_payment_method' && p.status !== 'requires_action') throw stateError(p, 'pay');
 }
 
+const outOfDate = (what: 'refunded' | 'captured', amount: number) => new ApiError(409, 'out_of_date', `More was ${what} meanwhile than this page shows. Look at the payment again before you go on`, { [`amount_${what}`]: amount });
 const stateError = (row: Row, verb: string) => new ApiError(400, 'invalid_state', `Cannot ${verb} while the status is "${row.status}"`, { current_status: row.status });
 
 function refundView(r: Row) {

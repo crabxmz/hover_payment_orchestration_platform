@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { invalid } from '../errors.ts';
+import { toDecimalString } from '../money.ts';
 import { FIELDS, fieldValue, type RoutingData } from './fields.ts';
 
 /**
@@ -104,7 +105,14 @@ export function describeChanges(a: Ruleset, b: Ruleset): string[] {
   const order = (from: Ruleset, other: Ruleset) => from.rules.map((r) => r.name).filter((n) => other.rules.some((r) => r.name === n));
   if (!same(order(a, b), order(b, a))) out.push('Order of rules changed');
   if (!same(a.default, b.default)) out.push('Route for all other payments changed');
-  if (!same(a.costs, b.costs)) out.push('Channel fees changed');
+  for (const id of [...new Set([...Object.keys(a.costs), ...Object.keys(b.costs)])].sort()) {
+    const [was, is] = [a.costs[id], b.costs[id]];
+    if ((was?.percent ?? 0) !== (is?.percent ?? 0)) out.push(`Fee of ${id}: ${was?.percent ?? 0}% to ${is?.percent ?? 0}%`);
+    for (const c of [...new Set([...Object.keys(was?.fixed ?? {}), ...Object.keys(is?.fixed ?? {})])].sort()) {
+      const say = (n: number | undefined) => (n === undefined ? 'none' : toDecimalString(n, c));
+      if (was?.fixed[c] !== is?.fixed[c]) out.push(`Fixed fee of ${id} in ${c}: ${say(was?.fixed[c])} to ${say(is?.fixed[c])}`);
+    }
+  }
   if (a.max_attempts !== b.max_attempts) out.push(`Channels to try per payment: ${a.max_attempts} to ${b.max_attempts}`);
   if (a.explore !== b.explore) out.push(`Payments used to compare channels: ${a.explore}% to ${b.explore}%`);
   if (a.checkout !== b.checkout) out.push(b.checkout === 'best' ? 'Checkout now shows one card option' : 'Checkout now shows every channel');
@@ -307,7 +315,8 @@ export function parseRuleset(body: unknown, known: string[]): Ruleset {
     Object.entries(b.costs ?? {}).map(([id, raw]) => {
       const c = object(raw, `costs.${channel(id, 'costs')}`, ['percent', 'fixed']);
       const fixed = Object.entries(typeof c.fixed === 'object' && c.fixed ? c.fixed : {});
-      if (c.fixed !== undefined && !fixed.length) throw invalid(`costs.${id}.fixed must name a currency, e.g. {"USD": 30}`, `costs.${id}.fixed`);
+      if (c.fixed !== undefined && (typeof c.fixed !== 'object' || c.fixed === null || Array.isArray(c.fixed))) throw invalid(`costs.${id}.fixed must name a currency, e.g. {"USD": 30}`, `costs.${id}.fixed`);
+      for (const [k] of fixed) if (!Intl.supportedValuesOf('currency').includes(k.toUpperCase())) throw invalid(`costs.${id}.fixed: "${k}" is not an ISO 4217 currency`, `costs.${id}.fixed.${k}`);
       return [id, { percent: number(c.percent ?? 0, `costs.${id}.percent`, 0, 100), fixed: Object.fromEntries(fixed.map(([k, v]) => [k.toUpperCase(), number(v, `costs.${id}.fixed.${k}`, 0, MAX, true)])) }];
     }),
   );

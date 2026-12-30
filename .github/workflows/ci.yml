@@ -32,6 +32,8 @@ jobs:
         env: { VISUAL_BASELINE: ci }
       - run: npm run test:e2e
         if: always()
+      - run: npm run test:review
+        if: always()
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: screens, path: test/*/output }

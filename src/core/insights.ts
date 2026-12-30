@@ -13,8 +13,15 @@ const quantile = (sorted: number[], q: number) => (sorted.length ? sorted[Math.m
 /** Enough for steady numbers, little enough to add up in memory. */
 const MOST = 50_000;
 
-/** `from` and `to` in Unix seconds; `to` is not included. */
-export interface PaymentFilter { status?: string; channel?: string; search?: string; from?: number; to?: number }
+/** `from` and `to` in Unix seconds; `to` is not included. `upto`: the newest payment to count, so that an export and its totals speak of the same ones. */
+export interface PaymentFilter { status?: string; channel?: string; search?: string; from?: number; to?: number; upto?: string }
+/** Rows read at a time for an export. */
+const CHUNK = 2_000;
+const CASES = 25;
+/** Most urgent first. The same words decide the order and where a page starts. */
+const RANK = "CASE WHEN d.status = 'needs_response' THEN 0 WHEN d.status = 'under_review' THEN 1 ELSE 2 END";
+const DUE = 'COALESCE(d.evidence_due_by, 9999999999)';
+const FAILED = "(SELECT COALESCE(SUM(r.amount), 0) FROM refunds r WHERE r.payment_id = p.id AND r.status = 'failed') AS refund_failed";
 
 export class Insights {
   db: Db;
@@ -34,7 +41,9 @@ export class Insights {
     let where = 'p.livemode = ?';
     const params: unknown[] = [mode === 'live'];
     const and = (sql: string, ...v: unknown[]) => ((where += ` AND ${sql}`), params.push(...v));
-    if (q.status === 'refunded') and('p.amount_refunded > 0');
+    if (q.status === 'refunded') and('p.amount_refunded > p.refund_pending');
+    else if (q.status === 'refund_pending') and('p.refund_pending > 0');
+    else if (q.status === 'refund_failed') and("EXISTS (SELECT 1 FROM refunds r WHERE r.payment_id = p.id AND r.status = 'failed')");
     else if (q.status === 'switched') and('(SELECT COUNT(DISTINCT a.channel) FROM attempts a WHERE a.payment_id = p.id) > 1');
     else if (q.status === 'failed') and("p.status = 'requires_payment_method' AND p.attempt > 0");
     else if (q.status === 'late') and("EXISTS (SELECT 1 FROM attempts x WHERE x.payment_id = p.id AND x.code = 'late_approval')");
@@ -47,32 +56,50 @@ export class Insights {
     }
     if (q.from !== undefined) and('p.created >= ?', q.from);
     if (q.to !== undefined) and('p.created < ?', q.to);
+    if (q.upto) and('p.id <= ?', q.upto);
     if (q.before) and('p.id < ?', q.before);
     return { where, params };
   }
-  /** The same list as a file for a spreadsheet, newest first. Amounts in major units. */
-  async csv(mode: Mode, q: PaymentFilter): Promise<string> {
+  /** How many payments the filters find and what they add up to, for checking an export. */
+  async summary(mode: Mode, q: PaymentFilter) {
     const { where, params } = this.#where(mode, q);
-    const rows = await this.db.all(`SELECT p.* FROM payments p WHERE ${where} ORDER BY p.id DESC LIMIT ${MOST}`, params);
+    const rows = await this.db.all(`SELECT p.currency, COUNT(*) AS n, MAX(p.id) AS newest, SUM(p.amount) AS amount, SUM(p.amount_captured) AS collected, SUM(p.amount_refunded - p.refund_pending) AS refunded FROM payments p WHERE ${where} GROUP BY p.currency ORDER BY n DESC, p.currency`, params);
+    return {
+      object: 'payment_summary',
+      count: rows.reduce((n, r) => n + Number(r.n), 0),
+      upto: rows.map((r) => r.newest as string).sort().at(-1) ?? null,
+      totals: rows.map((r) => ({ currency: r.currency, payments: Number(r.n), amount: Number(r.amount), collected: Number(r.collected), refunded: Number(r.refunded) })),
+    };
+  }
+  /** The same list as a file for a spreadsheet, newest first and complete, however long. Amounts in major units. */
+  async *csv(mode: Mode, q: PaymentFilter): AsyncGenerator<string> {
     // A spreadsheet runs a cell that starts like a formula.
     const cell = (v: unknown) => {
       const s = String(v ?? '');
       const safe = typeof v === 'string' && /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
       return /[",\n\r]/.test(safe) ? `"${safe.replaceAll('"', '""')}"` : safe;
     };
-    const head = ['payment', 'order', 'created_utc', 'status', 'currency', 'amount', 'collected', 'refunded', 'taken_back', 'channel', 'channel_reference', 'card_network', 'card_last4', 'country', 'description'];
-    const lines = rows.map((p) => {
+    const head = ['payment', 'order', 'created_utc', 'status', 'currency', 'amount', 'collected', 'refunded', 'refund_pending', 'refund_failed', 'taken_back', 'channel', 'channel_reference', 'card_network', 'card_last4', 'country', 'description'];
+    const line = (p: Row) => {
       const card = parse(p.card ?? null);
       const n = (x: number) => ({ toString: () => toDecimalString(x, p.currency) });
-      return [p.id, p.order_id, new Date(p.created * 1000).toISOString(), p.status, p.currency, n(p.amount), n(p.amount_captured), n(p.amount_refunded), n(p.amount_returned), p.channel, p.reference, card?.network, card?.last4, p.country, p.description].map(cell).join(',');
-    });
-    return `\uFEFF${[head.join(','), ...lines].join('\r\n')}\r\n`;
+      return [p.id, p.order_id, new Date(p.created * 1000).toISOString(), p.status, p.currency, n(p.amount), n(p.amount_captured), n(p.amount_refunded - p.refund_pending), n(p.refund_pending), n(Number(p.refund_failed)), n(p.amount_returned), p.channel, p.reference, card?.network, card?.last4, p.country, p.description].map(cell).join(',');
+    };
+    yield `\uFEFF${head.join(',')}\r\n`;
+    for (let before: string | undefined; ; ) {
+      const { where, params } = this.#where(mode, { ...q, before });
+      const rows = await this.db.all(`SELECT p.*, ${FAILED} FROM payments p WHERE ${where} ORDER BY p.id DESC LIMIT ${CHUNK}`, params);
+      if (rows.length) yield `${rows.map(line).join('\r\n')}\r\n`;
+      if (rows.length < CHUNK) return;
+      before = rows.at(-1)!.id;
+      await new Promise((r) => setImmediate(r)); // let customers pay meanwhile
+    }
   }
 
   async payments(mode: Mode, q: PaymentFilter & { before?: string }) {
     const { where, params } = this.#where(mode, q);
-    const rows = await this.db.all(`SELECT p.*, (SELECT COUNT(DISTINCT a.channel) FROM attempts a WHERE a.payment_id = p.id) AS tried FROM payments p WHERE ${where} ORDER BY p.id DESC LIMIT 26`, params);
-    return { object: 'list', data: rows.slice(0, 25).map((p) => ({ ...this.#payment(p), channels_tried: Number(p.tried) })), has_more: rows.length > 25 };
+    const rows = await this.db.all(`SELECT p.*, (SELECT COUNT(DISTINCT a.channel) FROM attempts a WHERE a.payment_id = p.id) AS tried, ${FAILED} FROM payments p WHERE ${where} ORDER BY p.id DESC LIMIT 26`, params);
+    return { object: 'list', data: rows.slice(0, 25).map((p) => ({ ...this.#payment(p), channels_tried: Number(p.tried), amount_refund_failed: Number(p.refund_failed) })), has_more: rows.length > 25 };
   }
 
   /** One payment and everything that happened to it, oldest first. */
@@ -104,35 +131,56 @@ export class Insights {
     };
   }
 
-  async disputes(mode: Mode) {
+  /** One chargeback, or a page of them. `search` finds a case by its number here or at the channel, its payment or its order. */
+  async disputes(mode: Mode, q: { id?: string; status?: string; search?: string; after?: string } = {}) {
     const live = Number(mode === 'live');
-    const rows = await this.db.all("SELECT * FROM disputes WHERE livemode = ? ORDER BY CASE WHEN status = 'needs_response' THEN 0 WHEN status = 'under_review' THEN 1 ELSE 2 END, COALESCE(evidence_due_by, 9999999999), id DESC LIMIT 200", [live]);
-    const log = await this.db.all("SELECT data, actor, type, created FROM events WHERE livemode = ? AND type IN ('dispute.evidence_saved', 'dispute.evidence_submitted', 'dispute.accepted') ORDER BY id DESC LIMIT 500", [live]);
+    let where = 'd.livemode = ?';
+    const params: unknown[] = [live];
+    const and = (sql: string, ...v: unknown[]) => ((where += ` AND ${sql}`), params.push(...v));
+    if (q.id) and('d.id = ?', q.id);
+    if (q.status) and('d.status = ?', q.status);
+    if (q.search) and("(d.id = ? OR d.reference = ? OR d.payment_id = ? OR LOWER(p.order_id) = ?)", q.search, q.search, q.search, q.search.toLowerCase());
+    const [found] = await this.db.all(`SELECT COUNT(*) AS n FROM disputes d JOIN payments p ON p.id = d.payment_id WHERE ${where}`, params);
+    if (q.id && !Number(found!.n)) throw new ApiError(404, 'not_found', `No such chargeback: ${q.id}`);
+    if (q.after) {
+      // Where the last page ended, in the order's own terms: a case that was answered meanwhile moves no other one.
+      const [rank, due, id] = q.after.split('.');
+      and(`(${RANK} > ? OR (${RANK} = ? AND (${DUE} > ? OR (${DUE} = ? AND d.id < ?))))`, Number(rank), Number(rank), Number(due), Number(due), id);
+    }
+    const rows = await this.db.all(`SELECT d.*, p.order_id, ${RANK} AS rnk, ${DUE} AS due FROM disputes d JOIN payments p ON p.id = d.payment_id WHERE ${where} ORDER BY ${RANK}, ${DUE}, d.id DESC LIMIT ${CASES + 1}`, params);
+    const page = rows.slice(0, CASES);
+    const ids = [...new Set(page.map((d) => d.payment_id))];
+    const log = ids.length ? await this.db.all(`SELECT data, actor, type, created FROM events WHERE livemode = ? AND type IN ('dispute.evidence_saved', 'dispute.evidence_submitted', 'dispute.accepted') AND (payment_id IS NULL OR payment_id IN (${ids.map(() => '?').join(', ')})) ORDER BY id DESC`, [live, ...ids]) : [];
+    const answers = log.map((e) => ({ type: e.type, created: e.created, actor: parse(e.actor), data: parse(e.data) }));
     const since = now() - 30 * 86400;
     const [paid] = await this.db.all('SELECT COUNT(*) AS n FROM payments WHERE livemode = ? AND amount_captured > 0 AND created > ?', [live, since]);
     const [open] = await this.db.all('SELECT COUNT(*) AS n FROM disputes WHERE livemode = ? AND created > ?', [live, since]);
+    const last = page.at(-1);
     return {
       object: 'list',
-      data: rows.map((d) => {
+      data: page.map((d) => {
         const ch = this.service.registry.get(d.processor, mode);
-        return { ...this.service.view('disputes', d), can: { answer: !!ch?.submitEvidence, accept: !!ch?.acceptDispute }, defence: log.map((e) => ({ type: e.type, created: e.created, actor: parse(e.actor), data: parse(e.data) })).filter((e) => e.data.id === d.id).map(({ data, ...e }) => ({ ...e, evidence: data.evidence ?? null })) };
+        return { ...this.service.view('disputes', d), order_id: d.order_id ?? null, can: { answer: !!ch?.submitEvidence, accept: !!ch?.acceptDispute }, defence: answers.filter((e) => e.data.id === d.id).map(({ data, ...e }) => ({ ...e, evidence: data.evidence ?? null })) };
       }),
       last_30_days: { payments: Number(paid!.n), disputes: Number(open!.n) },
-      has_more: false,
+      total: Number(found!.n),
+      has_more: rows.length > CASES,
+      next: rows.length > CASES ? `${last!.rnk}.${last!.due}.${last!.id}` : null,
     };
   }
 
   /** How the period went: volume, approval, what switching channels saved, and how fast channels answer. */
   async overview(mode: Mode, days: number) {
     const live = Number(mode === 'live');
-    const since = now() - days * 86400;
-    const [volume, daily, attempts, calls, disputes, due, stuck, late] = await Promise.all([
-      this.db.all('SELECT currency, COUNT(*) AS n, SUM(amount_captured) AS captured, SUM(amount_refunded) AS refunded FROM payments WHERE livemode = ? AND amount_captured > 0 AND created > ? GROUP BY currency ORDER BY n DESC', [live, since]),
+    // Whole days in UTC, today included: the same days as in the chart and in the payment filter.
+    const since = Math.floor(now() / 86400) * 86400 - (days - 1) * 86400;
+    const [volume, daily, attempts, calls, disputes, due, stuck, late, bounced] = await Promise.all([
+      this.db.all('SELECT currency, COUNT(*) AS n, SUM(amount_captured) AS captured, SUM(amount_refunded - refund_pending) AS refunded FROM payments WHERE livemode = ? AND amount_captured > 0 AND created >= ? GROUP BY currency ORDER BY n DESC', [live, since]),
       // Counted like the approval rate: only payments a channel or bank has decided. Someone who never paid was not refused.
       this.db.all(
         `SELECT day, SUM(won) AS approved, COUNT(*) AS total FROM (
            SELECT p.created - p.created % 86400 AS day, MAX(CASE WHEN a.status = 'approved' THEN 1 ELSE 0 END) AS won
-           FROM payments p JOIN attempts a ON a.payment_id = p.id WHERE p.livemode = ? AND p.created > ? AND a.status NOT IN ('open', 'abandoned') GROUP BY p.id, p.created
+           FROM payments p JOIN attempts a ON a.payment_id = p.id WHERE p.livemode = ? AND p.created >= ? AND a.status NOT IN ('open', 'abandoned') GROUP BY p.id, p.created
          ) d GROUP BY day ORDER BY day`,
         [live, since],
       ),
@@ -142,6 +190,7 @@ export class Insights {
       this.db.all("SELECT COUNT(*) AS n, MIN(evidence_due_by) AS first FROM disputes WHERE livemode = ? AND status = 'needs_response'", [live]),
       this.db.all("SELECT COUNT(*) AS n FROM payments WHERE livemode = ? AND status = 'processing' AND updated < ?", [live, now() - 3600]),
       this.db.all("SELECT COUNT(*) AS n FROM attempts WHERE livemode = ? AND code = 'late_approval' AND updated > ?", [live, now() - 7 * 86400]),
+      this.db.all("SELECT COUNT(DISTINCT payment_id) AS n FROM refunds WHERE livemode = ? AND status = 'failed' AND updated > ?", [live, now() - 7 * 86400]),
     ]);
 
     const byPayment = new Map<string, Row[]>();
@@ -191,6 +240,10 @@ export class Insights {
       disputes: { by_status: Object.fromEntries(disputes.map((d) => [d.status, Number(d.n)])), to_answer: Number(due[0]!.n), first_deadline: due[0]!.first },
       stuck: Number(stuck[0]!.n),
       late_approvals: Number(late[0]!.n),
+      failed_refunds: Number(bounced[0]!.n),
+      from: since,
+      until: now(),
+      sample: MOST,
       cut_off: attempts.length === MOST || calls.length === MOST,
     };
   }

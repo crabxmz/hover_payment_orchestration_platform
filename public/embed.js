@@ -7,13 +7,19 @@
  *   url           checkout_url of a payment, made by your server (required)
  *   accent        color of the pay button, e.g. "#0f766e"
  *   hide-summary  leave out the shop name, amount and description
+ *   lang          language of the checkout, e.g. "es"; otherwise the browser's
  *
  * Events (event.detail holds the data)
- *   ready       the form is shown
+ *   ready       { payment }           the customer can pay now
  *   paid        { payment, status: "succeeded" | "authorized" }
- *   failed      { payment, message }  a declined try; the customer can try again
+ *   failed      { payment, message, reason }  a try that did not work; the customer can try again.
+ *               reason: "declined" by the bank, "channel_unavailable", or "not_sent"
+ *   invalid     { payment, message }  the form is not filled in correctly; nothing was sent
+ *   unknown     { payment }           the connection dropped after paying. Do not offer to pay again:
+ *                                     the checkout finds out by itself, then sends one of the others
  *   processing  { payment }           the bank has not decided yet
  *   canceled    { payment }
+ *   unavailable { payment }           no way to pay works right now; the customer can try again
  *   error       { message }           the checkout could not be shown
  *
  * Events tell your page what to show. Anyone can fake them in their own browser,
@@ -22,10 +28,10 @@
 (() => {
   if (customElements.get('hover-checkout')) return;
   const LOAD_TIMEOUT = 15000;
-  const EVENTS = ['ready', 'paid', 'failed', 'processing', 'canceled', 'reopened', 'error'];
+  const EVENTS = ['ready', 'paid', 'failed', 'invalid', 'unknown', 'unavailable', 'processing', 'canceled', 'reopened', 'error'];
 
   class HoverCheckout extends HTMLElement {
-    static observedAttributes = ['url', 'accent', 'hide-summary'];
+    static observedAttributes = ['url', 'accent', 'hide-summary', 'lang'];
     #frame;
     #url;
     #timer;
@@ -76,6 +82,7 @@
       if (this.hasAttribute('hide-summary')) src.searchParams.set('hide-summary', '1');
       const accent = this.getAttribute('accent')?.replace('#', '');
       if (accent) src.searchParams.set('accent', accent);
+      if (this.lang) src.searchParams.set('lang', this.lang);
 
       const frame = document.createElement('iframe');
       frame.title = 'Checkout';

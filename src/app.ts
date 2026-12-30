@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { extname } from 'node:path';
 import { safeEqual } from './channels/http.ts';
 import { envName, type Registry } from './channels/index.ts';
@@ -303,17 +305,26 @@ export function createApp(config: Config, db: Db, registry: Registry) {
   const forEyes = (code: unknown, message: string) => {
     const said = `${code ?? ''} ${message}`;
     if (/stolen|lost|pick.?up|fraud|security.?violation|restricted|suspect|risk|black.?list/i.test(said)) return 'The card was declined. Try another card or ask your bank.';
-    if (/[.!?]$/.test(message.trim())) return message; // written for people
     if (/insufficient|not.?enough|balance/i.test(said)) return 'There is not enough money on this card. Try another card or pay another way.';
     if (/expired.?card|card.?(is |has )?expired/i.test(said)) return 'This card has expired. Use another one.';
     if (/cvc|cvv|security.?code/i.test(said)) return 'The security code is not right. Check it and try again.';
     if (/authenticat|3d.?s/i.test(said)) return 'Your bank could not confirm that it was you. Try again or pay another way.';
+    if (/[.!?]$/.test(message.trim())) return message; // written for people
     return 'The card was declined. Try another card or ask your bank.';
   };
-  const customerView = (p: Row) => {
-    const { id, livemode, status, amount, amount_refunded, currency, description, return_url, next_action, last_error } = service.payment(p, false);
+  /** Can this customer stop the subscription here? Not if the merchant has a page for it, nor a fixed number of payments they agreed to. */
+  const cancelsHere = (s: Row) => !config.manageUrl && !s.max_charges;
+  const customerView = async (p: Row) => {
+    const { id, livemode, status, amount, amount_captured, amount_capturable, amount_refunded, amount_refund_pending, currency, description, order_id, return_url, next_action, last_error, installments, installment_plan } = service.payment(p, false);
     const error = last_error && { message: last_error.type === 'declined' ? forEyes(last_error.code, last_error.message) : UNAVAILABLE };
-    return { id, livemode, status: expired(p) ? 'canceled' : status, amount, amount_refunded, currency, description, return_url, next_action, last_error: error };
+    const s = p.subscription_id ? await subscriptions.find(p.subscription_id, livemode ? 'live' : 'test') : null;
+    // The clean-up closes a payment some time after its date; to the customer it ran out all the same.
+    const late = expired(p) || (status === 'canceled' && p.expires_at !== null && p.expires_at <= p.updated);
+    return {
+      id, livemode, status: expired(p) ? 'canceled' : status, expired: late, tries: p.attempt, amount, amount_captured, amount_capturable, amount_released: status === 'succeeded' ? Math.max(0, amount - amount_captured) : 0, amount_refunded, amount_refund_pending,
+      currency, description, order: order_id ?? id.slice(-8), return_url, next_action, last_error: error, installments, installment_plan,
+      subscription: s && { status: s.status, interval: s.unit, interval_count: s.unit_count, charges: s.charges, max_charges: s.max_charges, next_charge: s.next_charge, ends: Boolean(s.cancel_at_end), can_cancel: cancelsHere(s) && (s.status === 'active' || s.status === 'past_due') && !s.cancel_at_end },
+    };
   };
 
   /** Customers get the reason for a decline, but no channel trouble and no merchant data. */
@@ -373,7 +384,7 @@ export function createApp(config: Config, db: Db, registry: Registry) {
       });
     // A channel that just refused our account would refuse this customer too. If nothing else is left, trying beats an empty page.
     const working = usable.filter((c) => health.get(c.id) !== 'refused');
-    return ok({ merchant: config.merchantName, payment: customerView(p), agreement, channels: working.length ? working : usable });
+    return ok({ merchant: config.merchantName, support: config.merchantContact ?? null, manage_url: sub ? (config.manageUrl ?? null) : null, payment: await customerView(p), agreement, channels: working.length ? working : usable });
   });
   open('POST', '/checkout/:id/session', async (r) => {
     const p = await checkoutPayment(r);
@@ -394,9 +405,17 @@ export function createApp(config: Config, db: Db, registry: Registry) {
     const swap = registry.definition(c.channel)?.cards && (await service.rules(p.livemode ? 'live' : 'test')).checkout === 'best';
     if (swap) await service.channelFor(p, c.channel);
     const work = swap ? service.confirmBest(p.id, { [c.channel]: c.method }, { first: c.channel, method: 'card', cardsOnly: true, afterDecline: false, customer: true }) : service.confirm(p.id, c.channel, c.method, null, true);
-    return ok(customerView(await forCustomer(work)));
+    return ok(await customerView(await forCustomer(work)));
   });
-  open('POST', '/checkout/:id/sync', async (r) => ok(customerView(await forCustomer(service.sync(await checkoutPayment(r))))));
+  /** No further charges. What is paid for stays, so it ends with the period. */
+  open('POST', '/checkout/:id/cancel_subscription', async (r) => {
+    const p = await checkoutPayment(r);
+    const s = p.subscription_id ? await subscriptions.find(p.subscription_id, p.livemode ? 'live' : 'test') : null;
+    if (!s || !cancelsHere(s)) throw new ApiError(400, 'not_supported', 'Ask the shop to cancel this subscription');
+    if (!s.cancel_at_end) await subscriptions.cancel(s, true, { type: 'customer' });
+    return ok(await customerView((await db.all('SELECT * FROM payments WHERE id = ?', [p.id]))[0]!));
+  });
+  open('POST', '/checkout/:id/sync', async (r) => ok(await customerView(await forCustomer(service.sync(await checkoutPayment(r))))));
 
   const csp = (() => {
     const used = config.modes.flatMap((m) => registry.enabled(m)).map((d) => d.csp ?? {});
@@ -480,14 +499,18 @@ export function createApp(config: Config, db: Db, registry: Registry) {
   });
   view('GET', '/dashboard/subscriptions/:id', async (r) => {
     const s = await subscriptions.find(r.params[0]!, r.mode);
-    const payments = (await subscriptions.payments(s.id)).map((p) => ({ id: p.id, status: p.status, amount: p.amount, currency: p.currency, amount_captured: p.amount_captured, amount_refunded: p.amount_refunded, channel: p.channel, attempts: p.attempt, last_error: p.last_error ? JSON.parse(p.last_error) : null, card: p.card ? JSON.parse(p.card) : null, created: p.created }));
-    return ok({ ...subscriptionView(s), payments });
+    const payments = (await subscriptions.payments(s.id)).map((p) => ({ id: p.id, status: p.status, amount: p.amount, currency: p.currency, amount_captured: p.amount_captured, amount_refunded: p.amount_refunded - p.refund_pending, amount_refund_pending: p.refund_pending, amount_returned: p.amount_returned, channel: p.channel, attempts: p.attempt, last_error: p.last_error ? JSON.parse(p.last_error) : null, card: p.card ? JSON.parse(p.card) : null, created: p.created }));
+    return ok({ ...subscriptionView(s), payments, link_requests: await subscriptions.linkRequests(s) });
   });
-  view('GET', '/dashboard/disputes', async (r) => ok(await insights.disputes(r.mode)));
+  view('GET', '/dashboard/disputes', async (r) => {
+    const q = (k: string) => r.query.get(k)?.trim() || undefined;
+    return ok(await insights.disputes(r.mode, { status: q('status'), search: q('search'), after: optional(q('after'), (v) => { if (!/^\d\.\d+\.\w+$/.test(String(v))) throw invalid('after is not a place in this list', 'after'); return String(v); }) ?? undefined }));
+  });
+  view('GET', '/dashboard/disputes/:id', async (r) => ok((await insights.disputes(r.mode, { id: r.params[0]! })).data[0]));
   const paymentFilter = (r: Req) => {
     const q = (k: string) => r.query.get(k)?.trim() || undefined;
     const time = (k: string) => optional(q(k), (v) => int(v, k, 0, 1e11)) ?? undefined;
-    return { status: q('status'), channel: q('channel'), search: q('search'), from: time('from'), to: time('to') };
+    return { status: q('status'), channel: q('channel'), search: q('search'), from: time('from'), to: time('to'), upto: q('upto') };
   };
   view('GET', '/dashboard/payments', async (r) => {
     return ok(await insights.payments(r.mode, { ...paymentFilter(r), before: r.query.get('before') || undefined }));
@@ -495,7 +518,17 @@ export function createApp(config: Config, db: Db, registry: Registry) {
   view('GET', '/dashboard/payments/:id', async (r) => ok(await insights.payment(r.mode, r.params[0]!)));
 
   view('GET', '/dashboard/payments.csv', async (r) => {
-    return { body: Buffer.from(await insights.csv(r.mode, paymentFilter(r))), type: 'text/csv; charset=utf-8', headers: { 'cache-control': 'no-store' } };
+    return { body: insights.csv(r.mode, paymentFilter(r)), type: 'text/csv; charset=utf-8', headers: { 'cache-control': 'no-store' } };
+  });
+  view('GET', '/dashboard/payments.summary', async (r) => ok(await insights.summary(r.mode, paymentFilter(r))));
+  /**
+   * What became of something a person sent whose answer got lost. `unknown`: it never arrived, or was refused before anything
+   * happened. Asking moves no money, whatever the answer.
+   */
+  view('GET', '/dashboard/operations/:key', async (r) => {
+    const [seen] = await db.all('SELECT status, response FROM idempotency_keys WHERE id = ?', [`${r.mode}:${r.params[0]}`]);
+    const answer = seen?.response ? JSON.parse(seen.response) : null;
+    return ok({ object: 'operation', state: !seen ? 'unknown' : !answer ? 'running' : seen.status < 300 ? 'done' : 'failed', error: answer?.error?.message ?? null, refund: answer?.refund ?? null });
   });
   /** Try the connection. In test mode this makes a few sandbox payments; in live mode it only signs in. */
   edit('POST', '/dashboard/channels/:id/check', async (r) => {
@@ -508,15 +541,18 @@ export function createApp(config: Config, db: Db, registry: Registry) {
   const move = (path: string, run: (r: Req, by: Actor) => Promise<unknown>, limit?: number) =>
     view('POST', path, async (r) => {
       if (!r.staff!.money) throw new ApiError(403, 'forbidden', 'Your account may not move money. Ask an admin who may');
-      await run(r, by(r));
-      return ok({ done: true });
+      const result = (await run(r, by(r))) as Row;
+      return ok({ done: true, ...(path.endsWith('/refund') ? { refund: service.view('refunds', result) } : {}) });
     }, limit);
   const payment = (r: Req) => service.find('payments', r.params[0]!, r.mode);
+  /** What the page showed as refunded or captured when the person decided. */
+  const seen = (r: Req) => optional(r.body.seen, (v) => int(v, 'seen', 0, 999_999_999_999)) ?? undefined;
   const dispute = (r: Req) => service.find('disputes', r.params[0]!, r.mode);
-  move('/dashboard/payments/:id/refund', async (r, by) => service.refund(await payment(r), optionalAmount(r.body), oneOf(r.body.reason, 'reason', ['duplicate', 'fraudulent', 'requested_by_customer'] as const), by, bool(r.body.despite_dispute ?? false, 'despite_dispute')));
-  move('/dashboard/payments/:id/capture', async (r, by) => service.capture(await payment(r), optionalAmount(r.body), bool(r.body.final ?? true, 'final'), by));
+  move('/dashboard/payments/:id/refund', async (r, by) => service.refund(await payment(r), optionalAmount(r.body), oneOf(r.body.reason, 'reason', ['duplicate', 'fraudulent', 'requested_by_customer'] as const), by, bool(r.body.despite_dispute ?? false, 'despite_dispute'), seen(r)));
+  move('/dashboard/payments/:id/capture', async (r, by) => service.capture(await payment(r), optionalAmount(r.body), bool(r.body.final ?? true, 'final'), by, seen(r)));
   move('/dashboard/payments/:id/void', async (r, by) => service.void(await payment(r), by, bool(r.body.keep_open ?? false, 'keep_open')));
   move('/dashboard/subscriptions/:id/cancel', async (r, by) => subscriptions.cancel(await subscriptions.find(r.params[0]!, r.mode), bool(r.body.at_period_end, 'at_period_end'), by));
+  move('/dashboard/subscriptions/:id/payment_link', async (r, by) => subscriptions.requestLink(await subscriptions.find(r.params[0]!, r.mode), by));
   move('/dashboard/disputes/:id/evidence', async (r, by) => service.submitEvidence(await dispute(r), evidenceParams(r.body), by), 8 * 1024 * KB);
   move('/dashboard/disputes/:id/accept', async (r, by) => service.acceptDispute(await dispute(r), by));
 
@@ -532,6 +568,16 @@ export function createApp(config: Config, db: Db, registry: Registry) {
     if (!config.appleDomainAssociation) throw new ApiError(404, 'not_found', 'Not found');
     return { body: await readFile(config.appleDomainAssociation), type: 'text/plain' };
   });
+  /** Someone who opens the bare address should see that it runs, and where to go. */
+  open('GET', '/', async () => ({
+    type: 'text/html; charset=utf-8',
+    headers: { 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'", 'cache-control': 'no-store' },
+    body: Buffer.from(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>Hover is running</title>
+<style>body{font:17px/1.55 system-ui,sans-serif;color:#22103a;max-width:560px;margin:14vh auto 0;padding:0 20px}h1{font-size:30px;line-height:1.15;margin:0 0 8px}ul{padding-left:20px}li{margin:10px 0}a{color:inherit;font-weight:700}</style>
+<h1>The payment server is running</h1><p>Customers never need this page; they get a payment link of their own.</p>
+<ul><li><a href="/dashboard">Open the dashboard</a> to follow payments. The first account is made on the server with <code>npm run staff</code>.</li>
+<li><a href="https://github.com/crabxmz/hover_payment_orchestration_platform#start">Read the guide</a> to take a first test payment.</li><li><a href="/health">See if the database answers</a></li></ul></html>`),
+  }));
   open('GET', '/health', async () => {
     await db.all('SELECT 1 AS ok');
     return ok({ ok: true, database: db.kind });
@@ -619,12 +665,17 @@ export function createApp(config: Config, db: Db, registry: Registry) {
       result = errorResult(e);
       if (result.status! >= 500) console.error(`${req.method} ${req.url?.split('?')[0]} ->`, e instanceof ApiError || e instanceof ChannelError ? e.message : e);
     }
+    const plain = { 'x-content-type-options': 'nosniff', 'referrer-policy': 'strict-origin-when-cross-origin' };
+    if (typeof (result.body as any)?.[Symbol.asyncIterator] === 'function') {
+      res.writeHead(result.status ?? 200, { 'content-type': result.type!, ...plain, ...result.headers });
+      // If this breaks off, so does the connection: half a file must not look like a whole one.
+      return void (await pipeline(Readable.from(result.body as AsyncIterable<string>), res).catch((e) => console.error('export:', e.message)));
+    }
     const body = Buffer.isBuffer(result.body) ? result.body : JSON.stringify(result.body);
     res.writeHead(result.status ?? 200, {
       'content-type': result.type ?? 'application/json',
       'content-length': Buffer.byteLength(body),
-      'x-content-type-options': 'nosniff',
-      'referrer-policy': 'strict-origin-when-cross-origin',
+      ...plain,
       ...(result.type ? {} : { 'cache-control': 'no-store' }),
       ...result.headers,
     });

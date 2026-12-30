@@ -48,8 +48,9 @@ a{color:inherit;text-underline-offset:4px;text-decoration-thickness:1.5px}
 .drop a{display:block;padding:10px 12px;text-decoration:none;font-weight:700}
 .drop a:hover{background:var(--lilac)}
 .drop span{display:block;font-weight:400;font-size:15px;color:var(--soft)}
-.top .btn{min-height:44px;padding:0 18px}.menu{display:none}
-@media(max-width:860px){.top nav{display:none}.menu{display:block;margin-left:auto}.menu .drop{left:auto;right:0;width:min(300px,86vw)}.top .in{gap:8px}}
+.top .btn{min-height:44px;padding:0 18px;white-space:nowrap;flex:none}.menu{display:none}
+/* On a phone the list belongs to the whole bar, not to the button, or it would hang over the left edge. */
+@media(max-width:860px){.top nav{display:none}.top .in{gap:8px;position:relative}.top .menu{display:block;margin-left:auto;position:static}.menu .drop{left:0;right:0;top:72px;width:auto;max-height:calc(100dvh - 84px);overflow-y:auto}}
 </style>
 <header class="top"><div class="in">
   <a class="logo" href="#home"><svg viewBox="0 0 30 30" fill="none" stroke="currentColor" stroke-width="4" aria-hidden="true"><path d="M2 15h8c6 0 5-9 11-9h7M10 15c6 0 5 9 11 9h7"/></svg>Hover</a>
@@ -61,8 +62,8 @@ a{color:inherit;text-underline-offset:4px;text-decoration-thickness:1.5px}
     <details name="nav"><summary>Developers</summary><div class="drop">
       <a href="#developers">Code samples<span>Payments, routing, refunds, embed</span></a><a href="#tested">Test results<span>What ran on real sandboxes</span></a><a href="https://github.com/crabxmz/hover_payment_orchestration_platform#api">API reference<span>On GitHub</span></a></div></details>
   </nav>
-  <details class="menu"><summary>Menu</summary><div class="drop"><a href="#payments">Payments</a><a href="#checkout">Checkout</a><a href="#routing">Smart routing</a><a href="#channels">Channels</a><a href="#solutions">Solutions</a><a href="#developers">Developers</a><a href="#tested">Test results</a></div></details>
-  <a class="btn" href="#start">Start now</a>
+  <details class="menu"><summary>Menu</summary><div class="drop"><a href="#try">Try a payment</a><a href="#payments">Payments</a><a href="#checkout">Checkout</a><a href="#routing">Smart routing</a><a href="#channels">Channels</a><a href="#solutions">Solutions</a><a href="#developers">Developers</a><a href="#tested">Test results</a><a href="#start">Set it up</a></div></details>
+  <a class="btn" href="#try">Try it</a>
 </div></header>
 
 <main>
@@ -91,12 +92,13 @@ a{color:inherit;text-underline-offset:4px;text-decoration-thickness:1.5px}
 .said{border-top:1.5px solid #59466f;margin-top:18px;padding-top:16px;min-height:100px}
 .said small{display:block;font-size:14px;color:#c9bcdb;margin-top:6px}
 @media(max-width:1000px){#home .in{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:520px){.yard{grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto;gap:14px}.yard svg{display:none}.from{border-radius:4px}.to{grid-template-rows:none;gap:6px}}
 </style>
 <section id="home"><div class="in">
   <div>
     <h1>One API for every way your customers pay</h1>
-    <p class="say">Hover sends each payment to the channel most likely to approve it, and to the next one when that fails.</p>
-    <div class="cta"><a class="btn" href="#start">Start now</a><a href="https://github.com/crabxmz/hover_payment_orchestration_platform">View on GitHub</a></div>
+    <p class="say">Hover sends each payment to the channel most likely to approve it. When that one is down, or another bank may see it differently, the next one gets a try.</p>
+    <div class="cta"><a class="btn" href="#try">Try a test payment</a><a href="#start">Set it up yourself</a></div>
   </div>
   <div class="board" role="group" aria-label="Routing example">
     <div class="picks" id="picks"></div>
@@ -104,6 +106,161 @@ a{color:inherit;text-underline-offset:4px;text-decoration-thickness:1.5px}
     <div class="said"><p id="said" aria-live="polite"></p><small>Example with made-up approval rates and fees. The rules are the ones Hover uses.</small></div>
   </div>
 </div></section>
+
+<style>
+#try{background:var(--lilac)}
+#try .stage{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:24px;margin-top:40px;align-items:start}
+.pane{background:#fff;border:2px solid var(--ink);border-radius:4px;padding:clamp(18px,2.6vw,30px)}
+.pane>small{display:block;font-size:14px;color:var(--soft);margin-bottom:14px}
+.pane .sum{font-size:38px;font-weight:800;letter-spacing:-.03em;line-height:1.1}
+.pane .cards{display:grid;gap:8px;margin:18px 0}
+.pane .cards button{font:inherit;text-align:left;border:1.5px solid #8573a0;background:#fff;color:inherit;padding:10px 14px;border-radius:4px;cursor:pointer;min-height:44px}
+.pane .cards button[aria-pressed=true]{border-color:var(--ink);box-shadow:inset 0 0 0 1.5px var(--ink);font-weight:700}
+.pane .cards span{display:block;font-size:14px;color:var(--soft);font-weight:400}
+.pane .btn{border:0;font:inherit;font-weight:700;cursor:pointer}.pane .btn:disabled{opacity:.5;cursor:default}
+.pane .quiet{font:inherit;font-weight:700;border:0;background:none;color:inherit;text-decoration:underline;text-underline-offset:4px;cursor:pointer;min-height:44px;padding:0 4px}
+.pane .row{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;margin-top:16px}
+#tsaid{margin-top:14px;min-height:28px}#tsaid.no{color:var(--stop)}#tsaid.yes{color:var(--paid);font-weight:700}
+.money{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:12px;margin:16px 0 0}.money dt{font-size:14px;color:var(--soft)}.money dd{margin:0;font-size:22px;font-weight:700}
+.story{margin-top:22px;border-left:4px solid var(--line)}
+.story li{padding:0 0 16px 20px;position:relative}.story li::before{content:"";position:absolute;left:-9px;top:7px;width:14px;height:14px;border-radius:50%;background:var(--ink)}
+.story li.yes::before{background:var(--paid)}.story li.no::before{background:var(--stop)}
+.story b{display:block}.story span{font-size:15px;color:var(--soft)}
+@media(max-width:860px){#try .stage{grid-template-columns:minmax(0,1fr)}}
+</style>
+<section class="band" id="try"><div class="in">
+  <h2>Take a test payment, right here</h2>
+  <p class="lead">Be the customer first, then look at the same order from the shop’s side. It is a simulation inside this page: no account, no real card, and nothing leaves your browser.</p>
+  <div class="stage">
+    <div class="pane" id="tshop" aria-label="Checkout">
+      <small>What the customer sees</small>
+      <p class="sum">$42.00</p><p>Garden lamp. Order <b id="torder"></b></p>
+      <div class="cards" id="tcards" role="group" aria-label="Test card"></div>
+      <div class="row"><button class="btn" type="button" id="tpay">Pay $42.00</button><button class="quiet" type="button" id="treset">Start over</button></div>
+      <p id="tsaid" role="status"></p>
+      <div class="row"><button class="quiet" type="button" id="tfind" hidden>Find this order in the back office</button></div>
+    </div>
+    <div class="pane" id="toffice" tabindex="-1" aria-label="Back office">
+      <small>What the shop sees</small>
+      <h3 id="thead"></h3>
+      <dl class="money" id="tmoney"></dl>
+      <div class="row" id="tacts"></div>
+      <ol class="story" id="tstory" style="padding:0;list-style:none"></ol>
+    </div>
+  </div>
+</div></section>
+<script>
+{
+// A small copy of the rules in src/core: when another channel is tried, when not, and what counts as collected.
+const $ = (id) => document.getElementById(id);
+const el = (tag, text, cls) => Object.assign(document.createElement(tag), { textContent: text, className: cls ?? '' });
+const usd = (n) => `$${n.toFixed(2)}`;
+const CARDS = [
+  ['Approved', 'The usual case', 'ok'],
+  ['Insufficient funds', 'The card has too little money on it', 'poor'],
+  ['Declined by one bank', 'Another bank connection approves it', 'switch'],
+  ['Held for later', 'Reserved now, collected when you ship', 'hold'],
+  ['The answer gets lost', 'The bank charges the card, but the connection drops', 'lost'],
+];
+const wait = (ms) => new Promise((r) => setTimeout(r, matchMedia('(prefers-reduced-motion:reduce)').matches ? 0 : ms));
+let card, order, steps, got, held, back, tries, turn = 0, began;
+
+/** Four steps, and how long each took. Nothing is sent unless the page names an address in <meta name="hover-analytics">. */
+const seen = new Set();
+const session = Math.random().toString(36).slice(2);
+function step(name) {
+  if (seen.has(name)) return;
+  seen.add(name);
+  began ??= performance.now();
+  const detail = { step: name, ms: Math.round(performance.now() - began), session };
+  document.dispatchEvent(new CustomEvent('hover:funnel', { detail }));
+  const to = document.querySelector('meta[name="hover-analytics"]')?.content;
+  if (to) navigator.sendBeacon(to, JSON.stringify(detail));
+}
+
+const log = (title, text, cls) => (steps.push([title, text, cls]), draw());
+const say = (text, cls) => (($('tsaid').textContent = text), ($('tsaid').className = cls ?? ''));
+function draw() {
+  $('torder').textContent = order;
+  $('thead').textContent = `Order ${order}`;
+  $('tmoney').replaceChildren(...[['Price', usd(42)], held && ['On hold', usd(held)], ['Collected', usd(got)], back && ['Refunded', usd(back)], ['Tries', String(tries)]].filter(Boolean).map(([k, v]) => { const d = el('div', ''); d.append(el('dt', k), el('dd', v)); return d; }));
+  $('tstory').replaceChildren(...steps.map(([a, b, c]) => { const li = el('li', '', c); li.append(el('b', a), el('span', b)); return li; }));
+  const acts = [];
+  if (held) acts.push(['Capture $42.00', () => { got = held; held = 0; log('Captured', '$42.00 collected. The customer is charged now', 'yes'); }]);
+  if (got - back > 0) acts.push([`Refund ${usd(Math.min(10, got - back))}`, async () => {
+    const n = Math.min(10, got - back), me = turn;
+    back += n;
+    log('Refund requested', `${usd(n)}, reserved so that nobody can refund it twice`);
+    await wait(500);
+    if (me !== turn) return;
+    log('Refund completed', `${usd(n)} back to the customer. ${usd(got - back)} stays with you`, 'yes');
+    step('refund_verified');
+  }]);
+  $('tacts').replaceChildren(...acts.map(([t, run]) => { const b = el('button', t, 'btn'); b.type = 'button'; b.onclick = run; return b; }));
+}
+function pick(i) {
+  card = i;
+  [...$('tcards').children].forEach((b, k) => b.setAttribute('aria-pressed', k === i));
+}
+function reset() {
+  turn++;
+  order = `HV-${1000 + Math.floor(Math.random() * 9000)}`;
+  [steps, got, held, back, tries] = [[['Payment created', '$42.00', '']], 0, 0, 0, 0];
+  $('tpay').disabled = false;
+  $('tpay').textContent = 'Pay $42.00';
+  $('tfind').hidden = true;
+  say('');
+  pick(0);
+  draw();
+}
+async function pay() {
+  const me = turn, kind = CARDS[card][2];
+  step('trial_started');
+  $('tpay').disabled = true;
+  say('One moment…');
+  await wait(500);
+  if (me !== turn) return;
+  tries++;
+  const done = (text) => { $('tpay').textContent = 'Paid'; say(text, 'yes'); step('payment_succeeded'); };
+  if (kind === 'poor') {
+    log('Declined at Adyen', 'Insufficient funds. No other channel is tried: the money is missing everywhere', 'no');
+    say('There is not enough money on this card. Try another card or pay another way.', 'no');
+    $('tpay').disabled = false;
+  } else if (kind === 'switch') {
+    log('Declined at Adyen', '“Do not honor”. Another bank connection may see that differently', 'no');
+    await wait(600);
+    if (me !== turn) return;
+    tries++;
+    got = 42;
+    log('Paid through Stripe', '$42.00 collected on the second try. It had a token for this card; otherwise the customer is asked for the card again', 'yes');
+    done('Payment complete. $42.00 has been paid.');
+  } else if (kind === 'hold') {
+    held = 42;
+    log('Authorized at Adyen', '$42.00 held, nothing collected yet', 'yes');
+    done('Payment approved. $42.00 is reserved; you have not been charged yet.');
+  } else if (kind === 'lost') {
+    log('No answer from Adyen', 'The card may have been charged. Nothing else is tried until we know', '');
+    say('We are checking your payment. Do not pay again.');
+    await wait(1600);
+    if (me !== turn) return;
+    got = 42;
+    log('Paid', 'Adyen confirmed the first try. $42.00 collected, once', 'yes');
+    done('Payment complete. $42.00 has been paid.');
+  } else {
+    got = 42;
+    log('Paid through Adyen', '$42.00 collected on the first try', 'yes');
+    done('Payment complete. $42.00 has been paid.');
+  }
+  $('tfind').hidden = false;
+}
+$('tcards').replaceChildren(...CARDS.map(([name, text], i) => { const b = el('button', name); b.type = 'button'; b.append(el('span', text)); b.onclick = () => pick(i); return b; }));
+$('tpay').onclick = pay;
+$('treset').onclick = reset;
+$('tfind').onclick = () => { step('order_found'); $('toffice').scrollIntoView({ block: 'nearest' }); $('toffice').focus({ preventScroll: true }); };
+reset();
+}
+</script>
+
 
 <style>
 .facts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));border-top:2px solid var(--ink);margin-top:clamp(40px,5vw,64px)}
@@ -115,10 +272,10 @@ a{color:inherit;text-underline-offset:4px;text-decoration-thickness:1.5px}
   <h2 style="max-width:22ch">Connect once. Add a channel by adding its keys.</h2>
   <p class="lead">Every provider has its own words for a charge, its own webhooks and its own surprises. Hover turns them into one set of calls, so your code stays the same when your providers change.</p>
   <ul class="facts">
-    <li><b>20</b><span>payment channels, plus a simulator that needs no account</span></li>
-    <li><b>228</b><span>automated tests, run on SQLite and Postgres</span></li>
+    <li><b><!-- count -->20<!-- /count --></b><span>payment channels, plus a simulator that needs no account</span></li>
+    <li><b><!-- sandboxed -->6<!-- /sandboxed --></b><span>of them have taken payments in their real sandbox. <a href="#tested">See which</a></span></li>
     <li><b>1</b><span>outside code package, the Postgres driver</span></li>
-    <li><b>7</b><span>database tables, on Postgres or SQLite</span></li>
+    <li><b><!-- tables -->18<!-- /tables --></b><span>database tables, on Postgres or SQLite</span></li>
   </ul>
 </div></section>
 
@@ -270,13 +427,19 @@ figcaption{font-size:15px;margin-top:10px}
   <h2>What has been tested, and what has not</h2>
   <p class="lead">“Supported” can mean many things. This is what ran against the providers’ real sandboxes. No live money has moved yet.</p>
   <ul class="proof">
-    <li><b>Stripe</b><span>Payments, 3D Secure, refunds and a chargeback, plus seven local and wallet methods</span></li>
-    <li><b>Airwallex</b><span>Payments, 3D Secure, declines, capture later, void. Refunds were accepted and are waiting to settle</span></li>
-    <li><b>PayPal</b><span>Payments, refunds and declines with a test card. No buyer has paid on its page yet</span></li>
+<!-- proof -->
+    <li><b>Stripe</b><span>Card form, 3D Secure, declines, capture later, refunds, a chargeback, installments, subscriptions, and seven local and wallet methods</span></li>
+    <li><b>PayPal</b><span>Payments, refunds and declines with a test card. No buyer has paid on its own page yet</span></li>
+    <li><b>Checkout.com</b><span>Card form, 3D Secure, declines, capture in parts, cancel and refund</span></li>
+    <li><b>Airwallex</b><span>Payments, 3D Secure, declines, capture later, void and refunds</span></li>
+    <li><b>Square</b><span>Payment on its page, refunds and a decline</span></li>
     <li><b>Google Pay</b><span>Payment, decline and refund with a test token, not yet with a real wallet</span></li>
-    <li><b>The other 16</b><span>Their servers were reached, but without an account. Payment calls ran only against our own stand-ins, so check them with your keys first</span></li>
+    <li><b>Klarna</b><span>The login works. Our test account may not take payments, so none has been tried</span></li>
+    <li><b>Paystack</b><span>Its payment page opens and a test card was charged through its API. Nobody has paid on the page yet</span></li>
+    <li><b>The other 12</b><span>Yuno, Adyen, Mollie, Worldpay, Rapyd, Alipay, Razorpay, Xendit, Mercado Pago, dLocal, Flutterwave, Apple Pay: their servers were reached, but without an account. Payment calls ran only against our own stand-ins, so check them with your keys first</span></li>
+<!-- /proof -->
   </ul>
-  <p class="lead">Not included: storing cards, subscriptions, splitting payouts between sellers, and webhooks to your own server.</p>
+  <p class="lead">Subscriptions run at Stripe and the simulator, and your own server hears about everything by signed webhooks. Not included: storing card numbers, and splitting payouts between sellers.</p>
 </div></section>
 
 <style>
@@ -284,14 +447,15 @@ figcaption{font-size:15px;margin-top:10px}
 .steps{counter-reset:s;display:grid;gap:0;border-top:2px solid var(--ink)}
 .steps li{counter-increment:s;display:grid;grid-template-columns:44px minmax(0,1fr);padding:18px 0;border-bottom:2px solid var(--ink)}
 .steps li::before{content:counter(s);font-size:26px;font-weight:800;line-height:1.1}
-.steps code{display:block;margin-top:8px;background:var(--ink);color:#fff;padding:10px 14px;border-radius:4px;font:15px/1.5 ui-monospace,Menlo,Consolas,monospace;overflow-wrap:anywhere}
+.steps p{margin-top:8px;font-size:15px}.steps code{display:block;margin-top:8px;background:var(--ink);color:#fff;padding:10px 14px;border-radius:4px;font:15px/1.5 ui-monospace,Menlo,Consolas,monospace;overflow-wrap:anywhere}
 </style>
 <section class="band" id="start"><div class="in two">
-  <div><h2>Take a test payment today</h2><p class="lead" style="color:inherit">The simulator is built in, so you can try payments, declines and refunds before you sign up with anyone.</p><p style="margin-top:28px"><a class="btn" href="https://github.com/crabxmz/hover_payment_orchestration_platform#start">Open the setup guide</a></p></div>
+  <div><h2>Run it on your own computer</h2><p class="lead" style="color:inherit">You need Node 22.18 or newer and nothing else: the simulator and a test database are built in. Real channels join when you add their sandbox keys.</p><p style="margin-top:28px"><a class="btn" href="https://github.com/crabxmz/hover_payment_orchestration_platform#start">Read the full guide</a></p></div>
   <ol class="steps" style="margin:0;padding:0;list-style:none">
-    <li><div><h3>Get the code</h3><code>git clone https://github.com/crabxmz/hover_payment_orchestration_platform</code></div></li>
-    <li><div><h3>Copy the settings, then set TEST_API_KEY in .env</h3><code>cp .env.example .env</code></div></li>
-    <li><div><h3>Start it</h3><code>npm install &amp;&amp; npm start</code></div></li>
+    <li><div><h3>Get the code</h3><code>git clone https://github.com/crabxmz/hover_payment_orchestration_platform<br>cd hover_payment_orchestration_platform<br>npm install</code></div></li>
+    <li><div><h3>Make a test key and start</h3><code>echo "TEST_API_KEY=$(openssl rand -hex 24)" &gt; .env<br>npm start</code><p>It runs at http://localhost:8080. Leave this window open.</p></div></li>
+    <li><div><h3>Take a payment, in a second window</h3><code>export $(grep TEST_API_KEY .env)<br>curl localhost:8080/v1/payments -H "Authorization: Bearer $TEST_API_KEY" -d '{"amount": 1050, "currency": "USD", "description": "Order 7"}'</code><p>Open the checkout_url from the answer, and pay with one of the test cards.</p></div></li>
+    <li><div><h3>Find it in the dashboard</h3><code>npm run staff -- you@example.com --name "You" --role admin --money</code><p>Open the link it prints and choose a password. Later, sign in at http://localhost:8080/dashboard.</p></div></li>
   </ol>
 </div></section>
 </main>
@@ -361,12 +525,7 @@ play(1);
 addEventListener('resize', () => $('rails').querySelectorAll('path').forEach((x) => x.setAttribute('d', rail(+x.dataset.i))));
 
 // --- Channels
-const own = 'Card form in your checkout', page = 'Payment page of its own';
-const all = 'NA EU LA AF AS';
-const channels = [['Stripe', own, 'NA EU AS'], ['Adyen', page, all], ['Airwallex', page, 'NA EU AS'], ['Checkout.com', page, 'NA EU AS'], ['PayPal', page, 'NA EU LA AS'],
-  ['Apple Pay', 'Charged by Stripe or Yuno', 'NA EU AS'], ['Google Pay', 'Charged by Stripe', all], ['Worldpay', page, 'NA EU'], ['Square', page, 'NA'], ['Klarna', page, 'NA EU'], ['Mollie', page, 'EU'],
-  ['Yuno', own, 'LA'], ['Mercado Pago', page, 'LA'], ['dLocal', page, 'LA AF AS'], ['Paystack', page, 'AF'], ['Flutterwave', page, 'AF'],
-  ['Alipay', page, 'AS'], ['Razorpay', page, 'AS'], ['Xendit', page, 'AS'], ['Rapyd', page, 'EU AS LA']];
+const channels = /* channels */[["Stripe","Card form in your checkout","NA EU AS"],["Yuno","Card form in your checkout","LA"],["PayPal","Payment page of its own","NA EU LA AS"],["Adyen","Payment page of its own","NA EU LA AF AS"],["Checkout.com","Card form in your checkout, or its own page","NA EU AS"],["Airwallex","Payment page of its own","NA EU AS"],["Square","Payment page of its own","NA"],["Klarna","Payment page of its own","NA EU"],["Mollie","Payment page of its own","EU"],["Worldpay","Payment page of its own","NA EU"],["Rapyd","Payment page of its own","EU AS LA"],["Alipay","Payment page of its own","AS"],["Razorpay","Payment page of its own","AS"],["Xendit","Payment page of its own","AS"],["Mercado Pago","Card form in your checkout, or its own page","LA"],["dLocal","Payment page of its own","LA AF AS"],["Paystack","Payment page of its own","AF"],["Flutterwave","Payment page of its own","AF"],["Apple Pay","Charged by Stripe or Yuno","NA EU AS"],["Google Pay","Charged by Stripe","NA EU LA AF AS"]]/* /channels */;
 const places = [['Everywhere', ''], ['North America', 'NA'], ['Europe', 'EU'], ['Latin America', 'LA'], ['Africa', 'AF'], ['Asia', 'AS']];
 $('grid').innerHTML = channels.map(([n, how]) => `<li><b>${n}</b><span>${how}</span></li>`).join('');
 $('chips').innerHTML = places.map(([n]) => `<button type="button">${n}</button>`).join('');
@@ -387,14 +546,18 @@ $('fee').addEventListener('input', rank); $('rate').addEventListener('input', ra
 const samples = {
   'Create a payment': `curl localhost:8080/v1/payments \\
   -H "Authorization: Bearer $TEST_API_KEY" \\
+  -H "Idempotency-Key: order-7" \\
   -d '{
     "amount": 1050,
     "currency": "USD",
-    "description": "Order 7"
+    "order_id": "order-7",
+    "description": "Order 7",
+    "return_url": "https://shop.example.com/thanks"
   }'
 
-# The answer holds a checkout_url.
-# Send your customer there, or embed it.`,
+# The answer holds a checkout_url: send your
+# customer there, or embed it. Keep its id with the
+# order, and use the same payment on a reload.`,
   'Embed': `<hover-checkout url="CHECKOUT_URL"></hover-checkout>
 <script src="https://pay.example.com/assets/embed.js"><\/script>
 <script>
@@ -402,6 +565,15 @@ const samples = {
     .addEventListener('paid', (e) =>
       location.assign('/thanks?payment=' + e.detail.payment));
 <\/script>`,
+  'Before you ship': `# Anyone can fake "paid" in their own browser.
+# Ask from your server, with the id you stored.
+curl localhost:8080/v1/payments/pay_... \\
+  -H "Authorization: Bearer $TEST_API_KEY"
+
+# "status": "succeeded"     collected, ship it
+# "status": "authorized"    held; capture it when you ship
+# "status": "processing"    the bank has not decided; wait
+# "amount_captured"         what you really have`,
   'Routing rules': `curl -X PUT localhost:8080/v1/routing \\
   -H "Authorization: Bearer $TEST_API_KEY" \\
   -d '{

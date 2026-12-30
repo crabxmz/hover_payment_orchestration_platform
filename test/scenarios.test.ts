@@ -172,7 +172,7 @@ function run(p: Provider) {
     };
     const r = (await app.post('/v1/refunds', { payment: c.id, amount: 5000 })).body;
     trouble = null;
-    assert.equal(r.status, 'pending');
+    assert.equal(r.status, 'pending', JSON.stringify(r));
     assert.equal((await app.post('/v1/refunds', { payment: c.id })).body.error.code, 'amount_too_large');
     const def = app.registry.get(p.id, 'test')!;
     const again = await app.post(`/v1/refunds/${r.id}/sync`);
@@ -182,7 +182,9 @@ function run(p: Provider) {
     } else {
       assert.equal(again.status, 200, JSON.stringify(again.body));
       assert.notEqual(again.body.status, 'failed');
-      assert.equal((await read(c.id)).amount_refunded, 5000, 'still reserved');
+      const now = await read(c.id);
+      assert.equal(now.amount_refunded + now.amount_refund_pending, 5000, 'still reserved');
+      assert.equal(now.amount_refund_pending, again.body.status === 'pending' ? 5000 : 0, 'and refunded only once the channel says so');
     }
   });
 

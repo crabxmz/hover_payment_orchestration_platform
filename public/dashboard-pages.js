@@ -23,8 +23,9 @@ export function makePages(d) {
     needs_response: ['Needs your answer', 'bad'], under_review: ['Under review', 'wait'], won: ['Won', 'good'], lost: ['Lost', 'idle'],
     approved: ['Approved', 'good'], declined: ['Declined', 'bad'], error: ['Channel trouble', 'bad'], rejected: ['Refused by channel', 'bad'], abandoned: ['Customer left', 'idle'], open: ['Open', 'wait'],
   };
+  const REFUND = { pending: ['Waiting for the channel', 'wait'], succeeded: ['Refunded', 'good'], failed: ['Failed', 'bad'] };
   const badge = (s) => h('span', { class: `badge ${STATUS[s]?.[1] ?? 'idle'}` }, STATUS[s]?.[0] ?? word(s));
-  const payState = (p) => (p.amount_returned > 0 && p.amount_returned >= p.amount_captured ? h('span', { class: 'badge bad' }, 'Taken back') : p.status === 'requires_payment_method' && !p.channel ? h('span', { class: 'badge idle' }, 'Not started') : p.amount_refunded && p.amount_refunded + p.amount_returned >= p.amount_captured && p.status === 'succeeded' ? h('span', { class: 'badge idle' }, 'Refunded') : p.amount_captured && p.status === 'authorized' ? h('span', { class: 'badge wait' }, 'Partly captured') : badge(p.status));
+  const payState = (p) => (p.amount_returned > 0 && p.amount_returned >= p.amount_captured ? h('span', { class: 'badge bad' }, 'Taken back') : p.status === 'requires_payment_method' && !p.channel ? h('span', { class: 'badge idle' }, 'Not started') : p.status === 'succeeded' && p.amount_refund_pending > 0 && p.amount_refunded + p.amount_refund_pending + p.amount_returned >= p.amount_captured ? h('span', { class: 'badge wait' }, 'Refund pending') : p.amount_refunded && p.amount_refunded + p.amount_returned >= p.amount_captured && p.status === 'succeeded' ? h('span', { class: 'badge idle' }, 'Refunded') : p.amount_refunded > 0 && p.status === 'succeeded' ? h('span', { class: 'badge idle' }, 'Partly refunded') : p.amount_captured && p.status === 'authorized' ? h('span', { class: 'badge wait' }, 'Partly captured') : badge(p.status));
   const cardText = (c) => (c?.network ? `${word(c.network)} ${c.funding ?? ''}${c.last4 ? ` ending ${c.last4}` : ''}`.replace('  ', ' ') : null);
   const link = (text, onclick, props = {}) => h('button', { class: 'text', onclick, ...props }, text);
   const REASON = { product_not_received: 'Goods not received', fraudulent: 'Customer says it was not them', duplicate: 'Charged twice', product_unacceptable: 'Goods not as described', credit_not_processed: 'Refund never came', subscription_canceled: 'Subscription was canceled', unrecognized: 'Customer does not recognise it', general: 'No reason given' };
@@ -33,21 +34,26 @@ export function makePages(d) {
   // ---------------------------------------------------------------- overview
 
   let days = '30';
+  const only = (f) => () => Object.assign(filter, ALL, f);
+  /** With a few days left, the hour counts. */
+  const deadline = (t) => (t * 1000 - Date.now() < 3 * 86400_000 ? when(t) : day(t));
   const period = (redraw) => labeled('Period', select([['7', 'Last 7 days'], ['30', 'Last 30 days'], ['90', 'Last 90 days'], ['365', 'Last year']], days, (v) => ((days = v), redraw().catch(oops))));
 
   /** Payments per day: approved below, not approved on top. */
-  function dailyChart(data) {
-    const first = Math.floor(Date.now() / 86400_000) * 86400 - (Number(days) - 1) * 86400;
+  function dailyChart(data, first) {
+    const n = Number(days);
     // Up to 31 bars; longer periods are added up into weeks or months.
     const step = days === '365' ? 28 : days === '90' ? 7 : 1;
-    const bars = Array.from({ length: Math.ceil(Number(days) / step) }, (_, i) => ({ from: first + i * step * 86400, approved: 0, total: 0 }));
+    // Counted back from today, so that the last bar ends now and not in the future. The first one may be shorter.
+    const many = Math.ceil(n / step);
+    const bars = Array.from({ length: many }, (_, i) => ({ from: first + Math.max(0, n - (many - i) * step) * 86400, to: first + (n - 1 - (many - 1 - i) * step) * 86400, approved: 0, total: 0 }));
     for (const x of data) {
-      const b = bars[Math.floor((x.day - first) / 86400 / step)];
+      const b = bars[many - 1 - Math.floor((n - 1 - (x.day - first) / 86400) / step)];
       if (b) (b.approved += x.approved), (b.total += x.total);
     }
     const max = Math.max(...bars.map((b) => b.total), 1);
     const tip = h('div', { class: 'tip', hidden: true });
-    const label = (b) => (step === 1 ? day(b.from) : `${day(b.from)} to ${day(b.from + (step - 1) * 86400)}`);
+    const label = (b) => (b.from === b.to ? day(b.from) : `${day(b.from)} to ${day(b.to)}`);
     const show = (b, el) => {
       tip.replaceChildren(h('strong', {}, label(b)), h('div', {}, `${b.approved} approved`), h('div', {}, `${b.total - b.approved} not approved`));
       tip.hidden = false;
@@ -63,7 +69,7 @@ export function makePages(d) {
     }), tip);
     return h('figure', { class: 'chart' },
       h('figcaption', {}, h('h2', {}, `Payments per ${step === 1 ? 'day' : step === 7 ? 'week' : 'four weeks'}`), h('div', { class: 'legend' }, h('span', {}, h('i', { class: 'yes' }), 'Approved'), h('span', {}, h('i', { class: 'no' }), 'Not approved'))),
-      h('div', { class: 'axis' }, h('span', {}, String(max)), h('span', {}, '0')), plot, h('div', { class: 'ends' }, h('span', { 'data-time': true }, day(bars[0].from)), h('span', {}, 'Today')));
+      h('div', { class: 'axis' }, h('span', {}, String(max)), h('span', {}, '0')), plot, h('div', { class: 'ends' }, h('span', { 'data-time': true }, day(bars[0].from)), h('span', {}, 'Today, UTC')));
   }
 
   async function overview() {
@@ -75,10 +81,11 @@ export function makePages(d) {
     const differing = stl.data.filter((s) => s.different);
     const recent = pol.data.filter((u) => u.concerns && u.effective && Math.abs(Date.parse(u.effective) - Date.now()) < 120 * 86400_000);
     const todo = [
-      o.disputes.to_answer > 0 && ['chargebacks', `${count(o.disputes.to_answer, 'chargeback')} to answer`, o.disputes.first_deadline ? `First deadline: ${day(o.disputes.first_deadline)}` : 'Answer before the deadline or the money is gone'],
-      unpaid.data.length > 0 && ['subscriptions', `${count(unpaid.data.length, 'subscription')}${unpaid.has_more ? ' or more' : ''} with a failed payment`, 'The customer may need to pay with another card'],
-      o.late_approvals > 0 && ['payments', `${count(o.late_approvals, 'payment')} collected after all`, 'A channel took money for a try that was given up. Check if the customer paid twice', { status: 'late' }],
-      o.stuck > 0 && ['payments', `${count(o.stuck, 'payment')} without an answer for over an hour`, 'We keep asking the channel. Look them up there if this lasts', { status: 'processing' }],
+      o.disputes.to_answer > 0 && ['chargebacks', `${count(o.disputes.to_answer, 'chargeback')} to answer`, o.disputes.first_deadline ? `First deadline: ${deadline(o.disputes.first_deadline)}` : 'Answer before the deadline or the money is gone', () => (cases = { status: 'needs_response', search: '' })],
+      o.failed_refunds > 0 && ['payments', `${count(o.failed_refunds, 'payment')} with a refund that failed`, 'The customer did not get the money. Look why, then refund again or pay it back another way', only({ status: 'refund_failed' })],
+      unpaid.data.length > 0 && ['subscriptions', `${count(unpaid.data.length, 'subscription')}${unpaid.has_more ? ' or more' : ''} with a failed payment`, 'The customer may need to pay with another card', () => (subStatus = 'past_due')],
+      o.late_approvals > 0 && ['payments', `${count(o.late_approvals, 'payment')} collected after all`, 'A channel took money for a try that was given up. Check if the customer paid twice', only({ status: 'late' })],
+      o.stuck > 0 && ['payments', `${count(o.stuck, 'payment')} without an answer for over an hour`, 'We keep asking the channel. Look them up there if this lasts', only({ status: 'processing' })],
       deaf.length > 0 && ['channels', `${deaf.length === 1 ? `${deaf[0].name} cannot` : `${deaf.length} channels cannot`} send us news`, 'Chargebacks never arrive, refunds and slow payments late. Set up the webhook'],
       ...refused.map((c) => ['channels', `${c.name} refuses your account`, 'Customers cannot pay with it. Check its keys, or switch it off']),
       ...sick.filter((id) => !refused.some((c) => c.id === id)).map((c) => ['routing', `${d.channelName(c)} is having trouble`, 'Payments try it last until it recovers']),
@@ -96,7 +103,7 @@ export function makePages(d) {
     };
     draw(
       head('Overview', null, period(overview)),
-      todo.length > 0 && h('section', { class: 'todo' }, h('h2', {}, 'Needs your attention'), h('ul', {}, todo.map(([to, title, text, show]) => h('li', {}, h('button', { onclick: () => (show && Object.assign(filter, ALL, show), go(to)) }, h('strong', {}, title), h('span', { 'data-time': /deadline/.test(text) }, text)))))),
+      todo.length > 0 && h('section', { class: 'todo' }, h('h2', {}, 'Needs your attention'), h('ul', {}, todo.map(([to, title, text, show]) => h('li', {}, h('button', { onclick: () => (show?.(), go(to)) }, h('strong', {}, title), h('span', { 'data-time': /deadline/.test(text) }, text)))))),
       !a.payments && !o.volume.length
         ? empty('No payments in this period', 'Approval rates, channel switching and response times appear here after the first payment.')
         : [
@@ -105,7 +112,8 @@ export function makePages(d) {
               kpi('Approved', percent(a.approved, a.payments), `${a.approved} of ${count(a.payments, 'payment')}`),
               kpi('Saved by switching channel', String(a.saved_by_switching), a.payments ? `Without it: ${percent(a.approved - a.saved_by_switching, a.payments)} approved` : null),
               kpi('Chargebacks', String(Object.values(o.disputes.by_status).reduce((n, x) => n + x, 0)), `${o.disputes.by_status.won ?? 0} won, ${o.disputes.by_status.lost ?? 0} lost`)),
-            dailyChart(o.daily),
+            o.cut_off && h('p', { class: 'notice' }, `There is more than fits here: approval, switching and response times are worked out from the latest ${o.sample.toLocaleString('en')} tries. Choose a shorter period to count every one. Collected amounts and the chart are complete.`),
+            dailyChart(o.daily, o.from),
             h('section', {}, h('h2', {}, 'When payments switched channel'), o.switching.length
               ? table(['From', 'To', { text: 'Payments', num: true }, { text: 'Then approved', num: true }, 'Why they moved on'], o.switching.map((m) => h('tr', {}, h('td', {}, d.channelName(m.from)), h('td', {}, d.channelName(m.to)), h('td', { class: 'num' }, m.payments), h('td', { class: 'num' }, m.saved), h('td', { class: 'soft' }, Object.entries(m.reasons).sort((x, y) => y[1] - x[1]).slice(0, 3).map(([r, n]) => `${STATUS[r]?.[0] ?? word(r)} (${n})`).join(', ')))))
               : h('p', { class: 'soft' }, 'No payment needed a second channel.')),
@@ -130,11 +138,40 @@ export function makePages(d) {
 
   const ALL = { status: '', channel: '', search: '', from: '', to: '' };
   const filter = { ...ALL };
-  /** What the server understands: days on this person's calendar become moments, and the last day counts in full. */
+  /** What the server understands: days in UTC, as everywhere on these pages, become moments, and the last day counts in full. */
   const asked = () => {
-    const at = (text, plus) => { const [y, m, n] = text.split('-').map(Number); return new Date(y, m - 1, n + plus).getTime() / 1000; };
+    const at = (text, plus) => { const [y, m, n] = text.split('-').map(Number); return Date.UTC(y, m - 1, n + plus) / 1000; };
     return Object.entries({ ...filter, from: filter.from && at(filter.from, 0), to: filter.to && at(filter.to, 1) }).filter(([, v]) => v);
   };
+  /** Read our own file back: how many rows, and what they add up to. */
+  function tally(text) {
+    const sums = { rows: 0, amount: {}, collected: {}, refunded: {} };
+    let cells = [''];
+    let quoted = false;
+    let head;
+    const line = () => {
+      if (!head) head = Object.fromEntries(cells.map((c, i) => [c.replace('\uFEFF', ''), i]));
+      else {
+        sums.rows++;
+        const code = cells[head.currency];
+        for (const k of ['amount', 'collected', 'refunded']) sums[k][code] = (sums[k][code] ?? 0) + d.toMinor(cells[head[k]], code);
+      }
+      cells = [''];
+    };
+    for (let i = 0; i < text.length; i++) {
+      const x = text[i];
+      if (quoted) {
+        if (x !== '"') cells[cells.length - 1] += x;
+        else if (text[i + 1] === '"') (cells[cells.length - 1] += x), i++;
+        else quoted = false;
+      } else if (x === '"') quoted = true;
+      else if (x === ',') cells.push('');
+      else if (x === '\n') line();
+      else if (x !== '\r') cells[cells.length - 1] += x;
+    }
+    return sums;
+  }
+  const shown = [['', 'All payments'], ['succeeded', 'Paid'], ['authorized', 'Authorized, not captured'], ['failed', 'Not paid'], ['switched', 'Switched channel'], ['refunded', 'With refunds'], ['refund_pending', 'Refund pending'], ['refund_failed', 'Refund failed'], ['canceled', 'Canceled'], ['processing', 'Processing'], ['late', 'Collected after all']];
   async function payments() {
     const draw = d.at('payments');
     const rows = h('tbody');
@@ -147,39 +184,60 @@ export function makePages(d) {
       more.hidden = !list.has_more;
       rows.append(...list.data.map((p) => h('tr', { class: 'click', onclick: () => payment(p.id).catch(oops) },
         h('td', {}, h('button', { class: 'text amount', 'aria-label': `Open payment of ${cash(p.amount, p.currency)}` }, cash(p.amount, p.currency)), h('div', { class: 'soft small' }, [p.order_id, p.description].filter(Boolean).join(', ') || p.id)),
-        h('td', {}, payState(p), p.amount_refunded > 0 && p.amount_refunded < p.amount_captured && h('div', { class: 'soft small' }, `${cash(p.amount_refunded, p.currency)} refunded`), p.amount_returned > 0 && p.amount_returned < p.amount_captured && h('div', { class: 'bad small' }, `${cash(p.amount_returned, p.currency)} taken back`)),
+        h('td', {}, payState(p), p.amount_refunded > 0 && p.amount_refunded < p.amount_captured && h('div', { class: 'soft small' }, `${cash(p.amount_refunded, p.currency)} refunded`), p.amount_refund_pending > 0 && p.amount_refund_pending < p.amount_captured && h('div', { class: 'soft small' }, `${cash(p.amount_refund_pending, p.currency)} refund pending`), p.amount_refund_failed > 0 && h('div', { class: 'bad small' }, `${cash(p.amount_refund_failed, p.currency)} refund failed`), p.amount_returned > 0 && p.amount_returned < p.amount_captured && h('div', { class: 'bad small' }, `${cash(p.amount_returned, p.currency)} taken back`)),
         h('td', {}, p.channel ? d.channelName(p.channel) : h('span', { class: 'soft' }, 'None yet'), p.channels_tried > 1 && h('div', { class: 'soft small' }, `After ${count(p.channels_tried - 1, 'other channel')}`)),
         h('td', {}, cardText(p.card) ?? h('span', { class: 'soft' }, '-'), p.installments && h('div', { class: 'soft small' }, `${p.installments} monthly payments`)),
-        h('td', { class: 'soft nowrap', 'data-time': true }, when(p.created)))));
+        h('td', { class: 'soft nowrap', 'data-time': true }, when(p.created, false)))));
     }
     await add();
-    /** What the filters show, all of it, for a spreadsheet. */
+    /** What the filters show, all of it, for a spreadsheet. Says first how much that is, and checks afterwards that it is all there. */
     const download = async () => {
-      const res = await fetch(`/dashboard/payments.csv?${new URLSearchParams(asked())}`, { headers: { 'x-hover-dashboard': d.mode() } });
-      if (!res.ok) throw new Error('The file could not be made. Try again');
-      const url = URL.createObjectURL(await res.blob());
-      h('a', { href: url, download: `payments-${new Date().toISOString().slice(0, 10)}.csv` }).click();
-      setTimeout(() => URL.revokeObjectURL(url), 10_000);
+      filter.search = search.value.trim();
+      const sum = await api('GET', `/dashboard/payments.summary?${new URLSearchParams(asked())}`);
+      const many = (n) => n.toLocaleString('en');
+      if (!sum.count) return toast('No payment matches these filters');
+      const names = { status: (v) => shown.find(([id]) => id === v)[1], channel: d.channelName, search: (v) => `“${v}”`, from: (v) => `from ${day(Date.parse(v) / 1000)}`, to: (v) => `to ${day(Date.parse(v) / 1000)}` };
+      const chosen = Object.entries(filter).filter(([, v]) => v).map(([k, v]) => names[k](v));
+      const state = h('p', { role: 'status' });
+      openDialog('Download payments', [
+        h('p', {}, h('strong', {}, sum.count === 1 ? '1 payment' : `${many(sum.count)} payments`), `: ${chosen.length ? `${chosen.join(', ')}. Days are in UTC.` : 'all there are.'}`),
+        table(['Currency', { text: 'Payments', num: true }, { text: 'Amount', num: true }, { text: 'Collected', num: true }, { text: 'Refunded', num: true }], sum.totals.map((x) => h('tr', {}, h('td', {}, x.currency), h('td', { class: 'num' }, many(x.payments)), h('td', { class: 'num' }, cash(x.amount, x.currency)), h('td', { class: 'num' }, cash(x.collected, x.currency)), h('td', { class: 'num' }, cash(x.refunded, x.currency))))),
+        sum.count > 1_048_575 && h('p', { class: 'bad' }, 'Excel shows 1,048,576 rows at most. For Excel, download a shorter period at a time.'), state,
+      ], { keepOpen: true, submit: async () => {
+        state.textContent = 'Making the file…';
+        const res = await fetch(`/dashboard/payments.csv?${new URLSearchParams([...asked(), ['upto', sum.upto]])}`, { headers: { 'x-hover-dashboard': d.mode() } }).catch(() => null);
+        const text = res?.ok ? await res.text().catch(() => null) : null; // breaks off if the server could not finish
+        state.textContent = '';
+        if (text === null) throw new Error('The file could not be made. Try again');
+        const got = tally(text);
+        if (got.rows !== sum.count || sum.totals.some((x) => got.amount[x.currency] !== x.amount)) throw new Error(`The file has ${many(got.rows)} of ${many(sum.count)} payments or other amounts, so it was not saved. Try again`);
+        const url = URL.createObjectURL(new Blob([text], { type: 'text/csv' }));
+        h('a', { href: url, download: `payments-${new Date().toISOString().slice(0, 10)}.csv` }).click();
+        setTimeout(() => URL.revokeObjectURL(url), 10_000);
+        const moved = sum.totals.some((x) => got.collected[x.currency] !== x.collected || got.refunded[x.currency] !== x.refunded);
+        state.textContent = moved ? `All ${many(got.rows)} payments are in the file. Some were captured or refunded while it was made, so those sums differ from the ones above.` : `Checked: ${many(got.rows)} rows, and all sums match the ones above.`;
+      } }).button('Download');
     };
-    const again = () => payments().catch(oops);
+    // What is typed in the search box counts too, whichever filter is changed.
+    const again = () => ((filter.search = search.value.trim()), payments().catch(oops));
     const search = h('input', { type: 'search', value: filter.search, placeholder: 'Order, ID or description', 'aria-label': 'Search payments' });
     const any = Object.values(filter).some(Boolean);
     const date = (k, props) => h('input', { type: 'date', value: filter[k], ...props, onchange: (e) => ((filter[k] = e.target.value), again()) });
     draw(
       head('Payments', 'Open a payment to see every step it took, refund it or capture it.', rows.children.length > 0 && h('button', { class: 'btn plain', onclick: () => download().catch(oops) }, 'Download as CSV')),
-      h('form', { class: 'filters', onsubmit: (e) => (e.preventDefault(), (filter.search = search.value.trim()), again()) },
-        labeled('Search', search, 'grow'),
-        labeled('Show', select([['', 'All payments'], ['succeeded', 'Paid'], ['authorized', 'Authorized, not captured'], ['failed', 'Not paid'], ['switched', 'Switched channel'], ['refunded', 'With refunds'], ['canceled', 'Canceled'], ['processing', 'Processing'], ['late', 'Collected after all']], filter.status, (v) => ((filter.status = v), again()))),
+      h('form', { class: 'filters', onsubmit: (e) => (e.preventDefault(), again()) },
+        h('div', { class: 'grow find' }, labeled('Search', search), h('button', { class: 'btn plain' }, 'Search')),
+        labeled('Show', select(shown, filter.status, (v) => ((filter.status = v), again()))),
         labeled('Channel', select([['', 'All channels'], ...d.connected().filter((c) => c.processor === c.id).map((c) => [c.id, c.name])], filter.channel, (v) => ((filter.channel = v), again()))),
-        labeled('From', date('from', { max: filter.to || null })), labeled('To', date('to', { min: filter.from || null }))),
+        labeled('From (UTC)', date('from', { max: filter.to || null })), labeled('To (UTC)', date('to', { min: filter.from || null }))),
       rows.children.length
-        ? [h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, ['Amount', 'Status', 'Channel', 'Card', 'Created'].map((t) => h('th', {}, t)))), rows)), h('p', { class: 'more' }, more)]
-        : any ? empty('Nothing matches', 'Try another search, or show all payments.', h('button', { class: 'btn plain', onclick: () => (Object.assign(filter, ALL), again()) }, 'Show all payments')) : empty('No payments yet', 'Payments appear here as soon as your shop creates the first one.'),
+        ? [h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, ['Amount', 'Status', 'Channel', 'Card', 'Created (UTC)'].map((t) => h('th', {}, t)))), rows)), h('p', { class: 'more' }, more)]
+        : any ? empty('Nothing matches', 'Try another search, or show all payments.', h('button', { class: 'btn plain', onclick: () => (Object.assign(filter, ALL), payments().catch(oops)) }, 'Show all payments')) : empty('No payments yet', 'Payments appear here as soon as your shop creates the first one.'),
     );
   }
 
   const OPERATION = { pay: 'Charge', capture: 'Capture', void: 'Cancel', close: 'Close the open attempt', read: 'Look up the payment', refund: 'Refund', read_refund: 'Look up the refund', evidence: 'Send evidence', accept_dispute: 'Accept the chargeback', installment_plans: 'Ask for installment plans' };
-  const who = (a) => (a?.type === 'staff' ? ` by ${a.name}` : a?.type === 'api_key' ? ' by your server' : '');
+  const who = (a) => (a?.type === 'customer' ? ' by the customer' : a?.type === 'staff' ? ` by ${a.name}` : a?.type === 'api_key' ? ' by your server' : '');
   function step(e, p, before) {
     const c = p.currency;
     const x = e.data ?? {};
@@ -205,78 +263,175 @@ export function makePages(d) {
       'dispute.evidence_submitted': [`Evidence submitted${who(e.actor)}`, evidenceText(x.evidence), ''],
       'dispute.accepted': [`Chargeback accepted${who(e.actor)}`, null, ''],
       'dispute.updated': ['Chargeback updated', STATUS[x.status]?.[0], ''],
+      'subscription.payment_link_requested': [`Payment link requested${who(e.actor)}`, 'Your server was asked to send it to the customer', ''],
       'dispute.closed': ['Chargeback closed', STATUS[x.status]?.[0], x.status === 'won' ? 'good' : 'bad'],
     }[e.type];
     return t ?? [e.type, null, ''];
   }
   const evidenceText = (v) => (v ? [v.text && `“${v.text.length > 160 ? `${v.text.slice(0, 160)}…` : v.text}”`, v.files.length && v.files.map((f) => f.name).join(', ')].filter(Boolean).join(' ') : null);
 
-  /** Ask, then move money. One key per dialog, so a second click cannot do it twice. */
-  const act = (path, title, content, button, body, done, back) => {
-    const key = crypto.randomUUID();
-    openDialog(title, content, { submit: async () => (await api('POST', path, body(), { 'idempotency-key': key }), toast('Done')), done, back }).button(button);
+  // What somebody asked for and has not heard about yet, by the page it belongs to. Kept in the browser, so that closing the
+  // dialog, reloading or signing in again does not lose it. The server knows what became of it.
+  const WAITING = 'hover-waiting';
+  const waiting = () => {
+    try {
+      return JSON.parse(localStorage.getItem(WAITING)) ?? {};
+    } catch {
+      return {};
+    }
   };
-  const amountInput = (max, code) => h('input', { type: 'number', min: 0, step: 'any', max: max / 10 ** d.digits(code), value: d.toMajor(max, code), required: true });
+  const remember = (place, op) => {
+    try {
+      const all = waiting();
+      if (op) all[place] = op;
+      else delete all[place];
+      localStorage.setItem(WAITING, JSON.stringify(all));
+    } catch {}
+  };
+  const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+  /** Ask the server what became of it, as long as `on` says so. Null if nobody waits any more. */
+  async function outcome(key, on = () => true) {
+    for (let i = 0, never = 0; on(); i++) {
+      const op = await api('GET', `/dashboard/operations/${key}`).catch((e) => (e.lost ? null : { state: 'failed', error: e.message }));
+      if (op?.state === 'done' || op?.state === 'failed') return op;
+      if (op?.state === 'unknown' && ++never > 2) return op; // it may be slower than our question
+      if (op?.state === 'running' && i > 20) return op;
+      await pause(op ? 700 : Math.min(1000 + i * 500, 4000));
+    }
+    return null;
+  }
+  /** News about something this browser sent earlier from this page, in a sentence. */
+  async function recall(place) {
+    const op = waiting()[`${d.mode()}/${place}`];
+    if (!op) return null;
+    const end = await outcome(op.key);
+    remember(`${d.mode()}/${place}`, null);
+    if (end.state === 'done') return `${op.what}: this went through, although the answer got lost. It is included below, so do not do it again.`;
+    if (end.state === 'running') return `${op.what}: the server is still working on it. Look here again in a minute before you do anything.`;
+    return end.state === 'failed' ? `${op.what}: this did not work. ${end.error}` : `${op.what}: this never reached the server, so nothing has happened.`;
+  }
+
+  /**
+   * Ask, then move money. One key per dialog, so a second click cannot do it twice. If the answer gets lost we find out what
+   * happened, here or when the page is opened again, before anyone decides to try once more.
+   */
+  const act = (path, title, content, button, body, done, back, said = () => 'Done', what = () => button) => {
+    const key = crypto.randomUUID();
+    const place = `${d.mode()}/${path.split('/').slice(2, 4).join('/')}`;
+    const dialog = openDialog(title, content, { done, back, submit: async () => {
+      const send = body();
+      remember(place, { key, what: what(send) });
+      try {
+        const answer = await api('POST', path, send, { 'idempotency-key': key });
+        remember(place, null);
+        toast(said(answer));
+      } catch (e) {
+        if (!e.lost) throw (remember(place, null), e);
+        dialog.say('No answer came back, so we are checking what happened. Do not do it again elsewhere.');
+        const end = await outcome(key, dialog.isOpen);
+        if (!end) return; // closed; the page tells it when it is opened again
+        remember(place, null);
+        if (end.state === 'done') return toast(said(end));
+        throw new Error(end.state === 'unknown' ? 'It never reached the server, so nothing has happened. You can try again.' : (end.error ?? 'The server is still working on it. Close this and look at the page again in a minute.'));
+      }
+    } });
+    dialog.button(button);
+    return dialog;
+  };
+  /** Which shop, which mode, which order: the last chance to notice that this is the wrong one. */
+  const about = (p) => h('p', { class: 'about' }, h('strong', {}, d.me().merchant), h('span', { class: `mode ${d.mode()}` }, d.mode() === 'live' ? 'Live mode' : 'Test mode'), h('span', {}, p.order_id ? `Order ${p.order_id}` : (p.description ?? 'Payment')), h('code', { 'data-id': true }, p.id.slice(-8)));
   const readAmount = (input, max, code) => {
     const n = d.toMinor(input.value, code);
     if (!(n > 0) || n > max) throw new Error(`Enter an amount up to ${cash(max, code)}.`);
     return n;
   };
+  /** An amount to type, repeated on the button in full: "Refund €10.00". */
+  function amountInput(max, code, verb, value = '') {
+    const input = h('input', { type: 'number', min: 0, step: 'any', value, required: true, placeholder: d.toMajor(0, code) });
+    const all = h('button', { type: 'button', class: 'text small', onclick: () => ((input.value = d.toMajor(max, code)), show()) }, `All of it, ${cash(max, code)}`);
+    let dialog;
+    const show = () => {
+      let text = verb;
+      try {
+        text = `${verb} ${cash(readAmount(input, max, code), code)}`;
+      } catch {}
+      dialog.button(text);
+    };
+    input.addEventListener('input', show);
+    return { input, el: h('div', {}, labeled(`Amount in ${code}, up to ${cash(max, code)}`, input), all), read: () => readAmount(input, max, code), follow: (x) => ((dialog = x), show()) };
+  }
+  const refundSaid = ({ refund: r }) => (!r ? 'Refund sent' : r.status === 'succeeded' ? `${cash(r.amount, r.currency)} refunded` : r.status === 'failed' ? `The refund of ${cash(r.amount, r.currency)} failed` : `Refund of ${cash(r.amount, r.currency)} sent. ${d.channelName(r.processor)} has not confirmed it yet`);
 
   async function payment(id) {
     const draw = d.at(`payments/${id}`);
+    const news = await recall(`payments/${id}`);
     const p = await api('GET', `/dashboard/payments/${id}`);
     const again = () => payment(id).catch(oops);
     const c = p.currency;
     const may = d.me().staff.money;
-    const left = Math.max(0, p.amount_captured - p.amount_refunded - p.amount_returned);
-    const refund = () => {
+    const given = p.amount_refunded + p.amount_refund_pending;
+    const left = Math.max(0, p.amount_captured - given - p.amount_returned);
+    /** Always from what is true now: somebody may have refunded or captured since this page was drawn. */
+    const refund = async () => {
+      const p = await api('GET', `/dashboard/payments/${id}`);
+      const before = p.amount_refunded + p.amount_refund_pending;
+      const left = Math.max(0, p.amount_captured - before - p.amount_returned);
+      if (!left) return toast('Nothing is left to refund'), again();
       const free = Math.max(0, left - p.disputed);
-      const amount = amountInput(left, c);
-      if (p.disputed) amount.value = d.toMajor(free || left, c);
+      const amount = amountInput(left, c, 'Refund', p.disputed && free ? d.toMajor(free, c) : '');
       const sure = h('input', { type: 'checkbox' });
+      const more = h('input', { type: 'checkbox' });
+      const earlier = p.refunds.filter((r) => r.status !== 'failed');
       let why = 'requested_by_customer';
-      act(`/dashboard/payments/${id}/refund`, 'Refund this payment', [labeled(`Amount in ${c}, up to ${cash(left, c)}`, amount), labeled('Reason', select([['requested_by_customer', 'Customer asked for it'], ['duplicate', 'Charged twice'], ['fraudulent', 'Looks like fraud']], why, (v) => (why = v))), h('p', { class: 'soft small' }, 'The money goes back to the card or account the customer paid with. This cannot be undone.'),
+      amount.follow(act(`/dashboard/payments/${id}/refund`, before ? 'Refund more of this payment' : 'Refund this payment', [
+        about(p),
+        before > 0 && h('div', { class: 'help' }, h('strong', {}, `${cash(before, c)} is already refunded or on its way`), h('ul', {}, earlier.map((r) => h('li', {}, `${cash(r.amount, c)}, `, h('span', { 'data-time': true }, when(r.created)), `. ${REFUND[r.status][0]}`))), h('label', {}, more, ` This is another refund, on top of ${cash(before, c)}`)),
+        amount.el, labeled('Reason', select([['requested_by_customer', 'Customer asked for it'], ['duplicate', 'Charged twice'], ['fraudulent', 'Looks like fraud']], why, (v) => (why = v))), h('p', { class: 'soft small' }, 'The money goes back to the card or account the customer paid with. This cannot be undone.'),
         p.disputed > 0 && h('div', {}, h('p', { class: 'bad' }, `A chargeback over ${cash(p.disputed, c)} is open. If you refund now and lose it, you pay twice. Accept the chargeback instead.`), h('label', {}, sure, ' The channel told me to refund anyway'))], 'Refund', () => {
-        const n = readAmount(amount, left, c);
+        const n = amount.read();
+        if (before && !more.checked) throw new Error(`${cash(before, c)} is already refunded or on its way. If that is the one you meant, close this window. To give back more, tick the box above.`);
         if (p.disputed && n > free && !sure.checked) throw new Error(free ? `Without the disputed part you can refund ${cash(free, c)}. Tick the box to refund more.` : 'Tick the box if the channel told you to refund anyway.');
-        return { amount: n, reason: why, ...(sure.checked ? { despite_dispute: true } : {}) };
-      }, again);
+        return { amount: n, reason: why, seen: before, ...(sure.checked ? { despite_dispute: true } : {}) };
+      }, again, undefined, refundSaid, (x) => `Refund of ${cash(x.amount, c)}`));
     };
-    const capture = () => {
+    const capture = async () => {
+      const p = await api('GET', `/dashboard/payments/${id}`);
       const max = p.amount_capturable;
-      const amount = amountInput(max, c);
+      if (!max) return toast('Nothing is left to capture'), again();
+      const amount = amountInput(max, c, 'Capture', d.toMajor(max, c));
       let final = true;
       const pick = (v, text) => h('label', {}, h('input', { type: 'radio', name: 'final', checked: final === v, onchange: () => (final = v) }), text);
-      act(`/dashboard/payments/${id}/capture`, 'Capture this payment', [labeled(`Amount in ${c}, up to ${cash(max, c)}`, amount), p.can.capture_in_parts ? h('div', {}, h('span', { class: 'label' }, 'What about the rest?'), h('div', { class: 'options column' }, pick(true, 'Give the rest back to the customer'), pick(false, 'Keep it on hold, I will capture more later'))) : h('p', { class: 'soft small' }, 'This channel allows one capture. Anything left goes back to the customer.')], 'Capture', () => ({ amount: readAmount(amount, max, c), final }), again);
+      amount.follow(act(`/dashboard/payments/${id}/capture`, 'Capture this payment', [about(p), p.amount_captured > 0 && h('p', {}, `${cash(p.amount_captured, c)} of ${cash(p.amount, c)} is already captured. This comes on top.`), amount.el, p.can.capture_in_parts ? h('div', {}, h('span', { class: 'label' }, 'What about the rest?'), h('div', { class: 'options column' }, pick(true, 'Give the rest back to the customer'), pick(false, 'Keep it on hold, I will capture more later'))) : h('p', { class: 'soft small' }, 'This channel allows one capture. Anything left goes back to the customer.')], 'Capture', () => ({ amount: amount.read(), final, seen: p.amount_captured }), again, undefined, () => 'Captured', (x) => `Capture of ${cash(x.amount, c)}`));
     };
     let keepOpen = false;
     const pickOpen = (v, text) => h('label', {}, h('input', { type: 'radio', name: 'open', checked: keepOpen === v, onchange: () => (keepOpen = v) }), text);
-    const cancel = () => act(`/dashboard/payments/${id}/void`, p.amount_captured ? 'Release the rest?' : 'Cancel this payment?', [h('p', {}, p.amount_captured ? `${cash(p.amount_capturable, c)} is still on hold and goes back to the customer. The ${cash(p.amount_captured, c)} you captured stays yours.` : 'The hold on the customer’s money ends and nothing is collected.'), !p.amount_captured && h('div', { class: 'options column' }, pickOpen(false, 'Close the checkout as well'), pickOpen(true, 'Keep the checkout open, so the customer can pay another way'))], p.amount_captured ? 'Release the rest' : 'Cancel payment', () => (p.amount_captured ? {} : { keep_open: keepOpen }), again, p.amount_captured ? undefined : 'Keep it');
+    const cancel = () => act(`/dashboard/payments/${id}/void`, p.amount_captured ? 'Release the rest?' : 'Cancel this payment?', [about(p), h('p', {}, p.amount_captured ? `${cash(p.amount_capturable, c)} is still on hold and goes back to the customer. The ${cash(p.amount_captured, c)} you captured stays yours.` : 'The hold on the customer’s money ends and nothing is collected.'), !p.amount_captured && h('div', { class: 'options column' }, pickOpen(false, 'Close the checkout as well'), pickOpen(true, 'Keep the checkout open, so the customer can pay another way'))], p.amount_captured ? 'Release the rest' : 'Cancel payment', () => (p.amount_captured ? {} : { keep_open: keepOpen }), again, p.amount_captured ? undefined : 'Keep it');
     const facts = [
-      ['Amount', cash(p.amount, c)], p.amount_captured > 0 && ['Collected', cash(p.amount_captured, c)], p.amount_capturable > 0 && ['Still on hold', cash(p.amount_capturable, c)], p.amount_refunded > 0 && ['Refunded', cash(p.amount_refunded, c)], p.amount_returned > 0 && ['Taken back by the bank', cash(p.amount_returned, c)],
-      ['Channel', p.channel ? d.channelName(p.channel) : 'None yet'], cardText(p.card) && ['Card', cardText(p.card)], p.recurring && ['Recurring', p.recurring === 'first' ? 'First payment; the customer agreed to more' : 'Charged without the customer'], p.card?.issuer_country && ['Issued in', regions.of(p.card.issuer_country)], p.installments && ['Installments', `${p.installments} monthly payments`], p.country && ['Billing country', regions.of(p.country)], p.order_id && ['Order', p.order_id], ['Description', p.description ?? 'None'], p.expires_at && p.status === 'requires_payment_method' && ['Checkout closes', h('span', { 'data-time': true }, when(p.expires_at))], ['Our ID', h('code', { 'data-id': true }, p.id)], p.reference && ['Channel reference', h('code', { 'data-id': true }, p.reference)],
+      ['Amount', cash(p.amount, c)], (p.amount_captured > 0 || p.status === 'authorized') && ['Collected', cash(p.amount_captured, c)], p.amount_capturable > 0 && ['Still on hold', cash(p.amount_capturable, c)], p.status === 'succeeded' && p.amount_captured < p.amount && ['Released, never collected', cash(p.amount - p.amount_captured, c)], p.amount_refunded > 0 && ['Refunded', cash(p.amount_refunded, c)], p.amount_refund_pending > 0 && ['Refund not confirmed yet', cash(p.amount_refund_pending, c)], p.amount_returned > 0 && ['Taken back by the bank', cash(p.amount_returned, c)], p.amount_refunded + p.amount_returned > 0 && ['Left with you', cash(p.amount_captured - p.amount_refunded - p.amount_returned, c)],
+      ['Channel', p.channel ? d.channelName(p.channel) : 'None yet'], cardText(p.card) && ['Card', cardText(p.card)], p.recurring && ['Recurring', p.recurring === 'first' ? 'First payment; the customer agreed to more' : 'Charged without the customer'], p.card?.issuer_country && ['Issued in', regions.of(p.card.issuer_country)], p.installments && ['Installments', p.installment_plan?.total ? `${p.installments} monthly payments of ${cash(p.installment_plan.each, c)}. The customer pays ${cash(p.installment_plan.total, c)} in all` : `${p.installments} monthly payments`], p.country && ['Billing country', regions.of(p.country)], p.order_id && ['Order', p.order_id], ['Description', p.description ?? 'None'], p.expires_at && p.status === 'requires_payment_method' && ['Checkout closes', h('span', { 'data-time': true }, when(p.expires_at))], ['Our ID', h('code', { 'data-id': true }, p.id)], p.reference && ['Channel reference', h('code', { 'data-id': true }, p.reference)],
     ].filter(Boolean);
     let paid = false;
     const steps = p.timeline.map((e) => {
       const [title, text, cls] = step(e, p, paid);
       if (e.type === 'payment.authorized') paid = true;
-      return h('li', { class: cls }, h('div', {}, h('strong', {}, title), text && h('p', {}, text)), h('time', { 'data-time': true }, new Date(e.at).toLocaleTimeString('en', { hour12: false })));
+      return h('li', { class: cls }, h('div', {}, h('strong', {}, title), text && h('p', {}, text)), h('time', { 'data-time': true }, new Date(e.at).toLocaleString('en', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23', timeZone: 'UTC' })));
     });
     draw(
       h('button', { class: 'text back', onclick: () => payments().catch(oops) }, 'Back to payments'),
+      news && h('p', { class: 'news', role: 'status' }, news),
       h('div', { class: 'head tight' }, h('div', {}, h('h1', {}, cash(p.amount, c)), h('p', {}, payState(p))), h('div', { class: 'buttons' },
-        may && p.status === 'authorized' && p.can.capture && h('button', { class: 'btn', onclick: capture }, 'Capture'),
+        may && p.status === 'authorized' && p.can.capture && h('button', { class: 'btn', onclick: () => capture().catch(oops) }, 'Capture'),
         may && p.status === 'authorized' && (p.amount_captured ? p.can.release : p.can.void) && h('button', { class: 'btn plain', onclick: cancel }, p.amount_captured ? 'Release the rest' : 'Cancel payment'),
-        may && left > 0 && p.can.refund && h('button', { class: 'btn plain', onclick: refund }, 'Refund'),
+        may && left > 0 && p.can.refund && h('button', { class: 'btn plain', onclick: () => refund().catch(oops) }, given ? 'Refund more' : 'Refund'),
         !may && (p.status === 'authorized' || left > 0) && h('p', { class: 'soft small' }, 'Your account may not refund or capture.'))),
       h('div', { class: 'detail' },
-        h('section', {}, h('h2', {}, 'What happened'), h('p', { class: 'soft' }, h('span', { 'data-time': true }, `Started ${when(p.created)}`)), h('ol', { class: 'timeline' }, steps)),
+        h('section', {}, h('h2', {}, 'What happened'), h('p', { class: 'soft' }, h('span', { 'data-time': true }, `Started ${when(p.created)}`), '. All times are in UTC.'), h('ol', { class: 'timeline' }, steps)),
         h('aside', {}, h('h2', {}, 'Details'), h('dl', {}, facts.map(([k, v]) => [h('dt', {}, k), h('dd', {}, v)])),
           p.attempts.length > 1 && [h('h2', {}, 'Channels tried'), h('ol', { class: 'tries' }, p.attempts.map((a) => h('li', {}, h('span', {}, `${a.number}. ${d.channelName(a.channel)}`), badge(a.status), a.message && h('p', { class: 'soft small' }, a.message))))],
           p.attempts[0]?.rule && h('p', { class: 'soft small' }, p.attempts[0].rule === 'default' ? 'Routed by: all other payments' : `Routed by rule: ${p.attempts[0].rule}`),
+          p.refunds.length > 0 && [h('h2', {}, 'Refunds'), h('ol', { class: 'tries' }, p.refunds.map((r) => h('li', {}, h('span', {}, cash(r.amount, c)), h('span', { class: `badge ${REFUND[r.status][1]}` }, REFUND[r.status][0]), h('p', { class: 'soft small', 'data-time': true }, when(r.created)), r.last_error && h('p', { class: 'bad small' }, r.last_error.message))))],
           p.subscription && link('See the subscription', () => (go('subscriptions', false), subscription(p.subscription).catch(oops))),
-          p.disputes.length > 0 && link('See the chargeback', () => go('chargebacks')))),
+          p.disputes.map((x) => link(`Open the chargeback of ${cash(x.amount, x.currency)}`, () => (go('chargebacks', false), chargeback(x.id).catch(oops)))))),
     );
   }
 
@@ -311,6 +466,7 @@ export function makePages(d) {
 
   async function subscription(id) {
     const draw = d.at(`subscriptions/${id}`);
+    const news = await recall(`subscriptions/${id}`);
     const s = await api('GET', `/dashboard/subscriptions/${id}`);
     const running = s.status !== 'canceled' && s.status !== 'ended';
     const cancel = () => {
@@ -318,6 +474,7 @@ export function makePages(d) {
       const pick = (v, text) => h('label', {}, h('input', { type: 'radio', name: 'end', checked: atEnd === v, onchange: () => (atEnd = v) }), text);
       act(`/dashboard/subscriptions/${id}/cancel`, 'Cancel this subscription', [s.status === 'active' ? h('div', { class: 'options column' }, pick(true, 'When the paid period ends'), pick(false, 'Now')) : null, h('p', { class: 'soft small' }, 'No further charges are made. Payments already made are not refunded; do that on the payment itself.')], 'Cancel subscription', () => ({ at_period_end: atEnd }), () => subscription(id).catch(oops), 'Keep it');
     };
+    const askLink = () => act(`/dashboard/subscriptions/${id}/payment_link`, 'Have the payment link sent?', h('p', {}, 'Your own server gets a webhook and sends the link to the customer, because only it knows how to reach them. The link itself is never shown here: whoever has it can act as the customer.'), 'Ask your server', () => ({}), () => subscription(id).catch(oops), undefined, () => 'Your server has been asked');
     const facts = [
       ['Amount', `${cash(s.amount, s.currency)} ${every(s)}`], ['Payments made', `${s.charges}${s.max_charges ? ` of ${s.max_charges}` : ''}`],
       s.next_charge && !s.cancel_at_period_end && s.status === 'active' && ['Next charge', h('span', { 'data-time': true }, day(s.next_charge))], s.cancel_at_period_end && running && ['Ends', h('span', { 'data-time': true }, day(s.next_charge))], s.cancel_reason && ['Why it stopped', ENDED[s.cancel_reason] ?? word(s.cancel_reason)],
@@ -325,11 +482,14 @@ export function makePages(d) {
     ].filter(Boolean);
     draw(
       h('button', { class: 'text back', onclick: () => subscriptions().catch(oops) }, 'Back to subscriptions'),
+      news && h('p', { class: 'news', role: 'status' }, news),
       h('div', { class: 'head tight' }, h('div', {}, h('h1', {}, `${cash(s.amount, s.currency)} ${every(s)}`), h('p', {}, badge(s.status))), running && !s.cancel_at_period_end && (d.me().staff.money ? h('button', { class: 'btn plain', onclick: cancel }, 'Cancel subscription') : h('p', { class: 'soft small' }, 'Your account may not cancel it.'))),
-      s.status === 'past_due' && h('p', { class: 'notice' }, h('strong', {}, `${s.last_error?.message ?? 'The last charge failed'}. `), s.next_try ? ['We try again on ', h('span', { 'data-time': true }, day(s.next_try)), '. The customer can also pay with another card at the checkout link of the open payment.'] : 'Trying again would not help. Send the customer the checkout link of the open payment, so they can confirm it or pay with another card.'),
+      s.status === 'past_due' && h('p', { class: 'notice' }, h('strong', {}, `${s.last_error?.message ?? 'The last charge failed'}. `), s.next_try ? ['We try again on ', h('span', { 'data-time': true }, day(s.next_try)), '. The customer can also pay with another card at the checkout link of the open payment.'] : 'Trying again would not help. The customer has to confirm it or pay with another card, at the checkout link of the open payment.',
+        d.me().staff.money ? h('div', { class: 'buttons' }, h('button', { class: 'btn', onclick: askLink }, 'Ask your server to send the payment link')) : h('span', {}, ' Ask someone who may move money to have the link sent.'),
+        s.link_requests.map((r) => h('span', { class: 'small line' }, 'Asked ', h('span', { 'data-time': true }, when(r.created)), `${who(r.actor)}. ${{ delivered: 'Your server took the message', pending: 'The message is on its way to your server', failed: 'Your server did not take the message. Look under Webhooks' }[r.delivery]}.`))),
       h('div', { class: 'detail' },
-        h('section', {}, h('h2', {}, 'Payments'), table(['Amount', 'Status', 'Card', 'Created'], s.payments.map((p) => h('tr', { class: 'click', onclick: () => (go('payments', false), payment(p.id).catch(oops)) },
-          h('td', {}, h('button', { class: 'text amount', 'aria-label': `Open payment of ${cash(p.amount, p.currency)}` }, cash(p.amount, p.currency))), h('td', {}, payState(p), p.attempts > 1 && h('div', { class: 'soft small' }, `Tried ${p.attempts} times`)), h('td', {}, cardText(p.card) ?? '-'), h('td', { class: 'soft nowrap', 'data-time': true }, when(p.created)))))),
+        h('section', {}, h('h2', {}, 'Payments'), table(['Amount', 'Status', 'Card', 'Created (UTC)'], s.payments.map((p) => h('tr', { class: 'click', onclick: () => (go('payments', false), payment(p.id).catch(oops)) },
+          h('td', {}, h('button', { class: 'text amount', 'aria-label': `Open payment of ${cash(p.amount, p.currency)}` }, cash(p.amount, p.currency))), h('td', {}, payState(p), p.attempts > 1 && h('div', { class: 'soft small' }, `Tried ${p.attempts} times`)), h('td', {}, cardText(p.card) ?? '-'), h('td', { class: 'soft nowrap', 'data-time': true }, when(p.created, false)))))),
         h('aside', {}, h('h2', {}, 'Details'), h('dl', {}, facts.map(([k, v]) => [h('dt', {}, k), h('dd', {}, v)])))),
     );
   }
@@ -460,7 +620,7 @@ export function makePages(d) {
     let submit = true;
     const mode = (v, t) => h('label', {}, h('input', { type: 'radio', name: 'submit', checked: submit === v, onchange: () => (submit = v) }), t);
     act(`/dashboard/disputes/${x.id}/evidence`, 'Answer the chargeback', [
-      h('p', {}, `${cash(x.amount, x.currency)}. ${reason(x.reason)}.`, x.evidence_due_by && ` Answer by ${day(x.evidence_due_by)}.`),
+      h('p', {}, `${cash(x.amount, x.currency)}. ${reason(x.reason)}.`, x.evidence_due_by && ` Answer by ${deadline(x.evidence_due_by)}.`),
       HELP[x.reason] && h('div', { class: 'help' }, h('strong', {}, 'What helps with this reason'), h('ul', {}, HELP[x.reason].map((t) => h('li', {}, t)))),
       labeled('Your side of the story', text), labeled('Documents, PDF up to 1 MB each', pick), list,
       h('div', { class: 'options column' }, mode(true, 'Submit to the bank now. You can do this once'), mode(false, 'Save at the channel and submit later')),
@@ -476,27 +636,55 @@ export function makePages(d) {
     r.readAsDataURL(file);
   });
 
-  async function chargebacks() {
-    const draw = d.at('chargebacks');
-    const { data, last_30_days: l } = await api('GET', '/dashboard/disputes');
-    const again = () => chargebacks().catch(oops);
+  function caseCard(x, again) {
     const may = d.me().staff.money;
-    const accept = (x) => act(`/dashboard/disputes/${x.id}/accept`, 'Give up this chargeback?', h('p', {}, `The customer keeps ${cash(x.amount, x.currency)} and you cannot answer any more.`), 'Accept the loss', () => ({}), again);
-    const card = (x) => {
+    const accept = (x) => act(`/dashboard/disputes/${x.id}/accept`, 'Give up this chargeback?', [about({ ...x, id: x.payment }), h('p', {}, `The customer keeps ${cash(x.amount, x.currency)} and you cannot answer any more.`)], 'Accept the loss', () => ({}), again);
       const soon = x.evidence_due_by ? Math.ceil((x.evidence_due_by * 1000 - Date.now()) / 86400_000) : null;
       return h('li', { class: `case ${x.status}` },
         h('div', { class: 'row' }, h('h2', {}, cash(x.amount, x.currency)), badge(x.status)),
         h('p', {}, reason(x.reason), h('span', { class: 'soft' }, `, through ${d.channelName(x.processor)}`)),
-        x.status === 'needs_response' && h('p', { class: soon !== null && soon <= 3 ? 'bad' : '' }, x.evidence_due_by ? [h('strong', { 'data-time': true }, soon > 0 ? `${count(soon, 'day')} left` : 'Deadline passed'), h('span', { 'data-time': true }, `, answer by ${day(x.evidence_due_by)}`)] : 'The channel gave no deadline. Answer as soon as you can.'),
+        h('p', { class: 'soft small' }, x.order_id && `Order ${x.order_id}. `, 'Case ', h('code', { 'data-id': true }, x.reference)),
+        x.status === 'needs_response' && h('p', { class: soon !== null && soon <= 3 ? 'bad' : '' }, x.evidence_due_by ? [h('strong', { 'data-time': true }, soon > 0 ? `${count(soon, 'day')} left` : 'Deadline passed'), h('span', { 'data-time': true }, `, answer by ${deadline(x.evidence_due_by)}`)] : 'The channel gave no deadline. Answer as soon as you can.'),
         x.defence.length > 0 && h('ul', { class: 'defence' }, x.defence.map((e) => h('li', {}, h('strong', {}, e.type === 'dispute.accepted' ? 'Given up' : e.type === 'dispute.evidence_saved' ? 'Evidence saved' : 'Evidence submitted'), h('span', { class: 'soft' }, `${who(e.actor)}, `, h('span', { 'data-time': true }, when(e.created))), e.evidence && h('p', {}, evidenceText(e.evidence))))),
         h('div', { class: 'buttons' }, x.status === 'needs_response' && (may ? [x.can.answer && h('button', { class: 'btn', onclick: () => answer(x, again) }, 'Answer'), x.can.accept && h('button', { class: 'btn plain', onclick: () => accept(x) }, 'Give up'), !x.can.answer && h('p', { class: 'soft' }, `Answer this one at ${d.channelName(x.processor)}.`)] : h('p', { class: 'soft small' }, 'Your account may not answer chargebacks.')), link('See the payment', () => (go('payments', false), payment(x.payment).catch(oops)))));
-    };
+    }
+
+  let cases = { status: '', search: '' };
+  async function chargebacks() {
+    const draw = d.at('chargebacks');
+    const again = () => chargebacks().catch(oops);
+    const list = h('ul', { class: 'cases' });
+    const shownText = h('p', { class: 'soft found', role: 'status' });
+    const more = h('button', { class: 'btn plain', onclick: () => add().catch(oops) }, 'Show more');
+    let next = '';
+    let page;
+    async function add() {
+      page = await api('GET', `/dashboard/disputes?${new URLSearchParams(Object.entries({ ...cases, after: next }).filter(([, v]) => v))}`);
+      next = page.next ?? '';
+      more.hidden = !page.has_more;
+      list.append(...page.data.map((x) => caseCard(x, again)));
+      shownText.textContent = `Showing ${list.children.length} of ${count(page.total, 'chargeback')}, the most urgent first.`;
+    }
+    await add();
+    const l = page.last_30_days;
     const rate = l.payments ? (l.disputes / l.payments) * 100 : 0;
+    const search = h('input', { type: 'search', value: cases.search, placeholder: 'Case or order number', 'aria-label': 'Search chargebacks' });
+    const find = () => ((cases.search = search.value.trim()), again());
+    const any = cases.status || cases.search;
     draw(
       head('Chargebacks', 'A customer asked the bank for the money back. Answer in time with proof, or the money is gone.'),
       h('p', { class: 'ratio' }, h('strong', {}, l.payments ? `${rate.toFixed(2)}%` : 'No payments'), ` ${l.payments ? `of payments in the last 30 days became chargebacks (${l.disputes} of ${l.payments}). ` : 'in the last 30 days. '}`, h('span', { class: 'soft' }, 'Visa acts from 1.5% and 1,500 cases a month, counting fraud reports too. '), link('See the rule', () => go('policies'))),
-      data.length ? h('ul', { class: 'cases' }, data.map(card)) : empty('No chargebacks', 'If a customer disputes a payment, it shows up here with the deadline and what to send.'),
+      (list.children.length > 0 || any) && h('form', { class: 'filters', onsubmit: (e) => (e.preventDefault(), find()) }, h('div', { class: 'grow find' }, labeled('Search', search), h('button', { class: 'btn plain' }, 'Search')), labeled('Show', select([['', 'All chargebacks'], ['needs_response', 'Needs your answer'], ['under_review', 'Under review'], ['won', 'Won'], ['lost', 'Lost']], cases.status, (v) => ((cases.status = v), find())))),
+      list.children.length ? [shownText, list, h('p', { class: 'more' }, more)]
+        : any ? empty('Nothing matches', 'No chargeback has this number or status.', h('button', { class: 'btn plain', onclick: () => ((cases = { status: '', search: '' }), again()) }, 'Show all chargebacks'))
+        : empty('No chargebacks', 'If a customer disputes a payment, it shows up here with the deadline and what to send.'),
     );
+  }
+  async function chargeback(id) {
+    const draw = d.at(`chargebacks/${id}`);
+    const news = await recall(`disputes/${id}`);
+    const x = await api('GET', `/dashboard/disputes/${id}`);
+    draw(h('button', { class: 'text back', onclick: () => chargebacks().catch(oops) }, 'Back to chargebacks'), news && h('p', { class: 'news', role: 'status' }, news), head('Chargeback'), h('ul', { class: 'cases' }, caseCard(x, () => chargeback(id).catch(oops))));
   }
 
   // ------------------------------------------------------------- settlements
@@ -609,6 +797,6 @@ export function makePages(d) {
     );
   }
 
-  const one = { payments: payment, subscriptions: subscription, webhooks: webhook, settlements: settlement };
+  const one = { payments: payment, subscriptions: subscription, chargebacks: chargeback, webhooks: webhook, settlements: settlement };
   return { pages: { overview, payments, subscriptions, webhooks, chargebacks, settlements, policies }, one };
 }

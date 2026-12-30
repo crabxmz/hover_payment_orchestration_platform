@@ -3,7 +3,7 @@ import { describe, test } from 'node:test';
 import { Insights } from '../src/core/insights.ts';
 import { airwallex } from '../src/channels/airwallex.ts';
 import { paystack } from '../src/channels/paystack.ts';
-import { fakeApi, start } from './helpers.ts';
+import { fakeApi, start, whole } from './helpers.ts';
 
 /** Found by using the platform with real sandbox accounts, as a shopper and as a merchant. */
 const memory = { DATABASE_URL: ':memory:' };
@@ -137,7 +137,7 @@ test('the dashboard: the chart agrees with the approval rate; payments are found
     assert.deepEqual([await found({}), await found({ from: t - 60, to: t + 60 }), await found({ from: t + 60 }), await found({ to: t - 60 })], [2, 2, 0, 0]);
     assert.equal((await insights.payments('test', { search: `${tag} 100% o` })).data.length, 1);
     assert.equal((await insights.payments('test', { search: `${tag}%100` })).data.length, 0, '% is a character, not a wildcard');
-    assert.equal((await insights.csv('test', { search: tag, from: t + 60 })).trim().split('\r\n').length, 1);
+    assert.equal(((await whole(insights.csv('test', { search: tag, from: t + 60 })))).trim().split('\r\n').length, 1);
   } finally {
     await s.stop();
   }

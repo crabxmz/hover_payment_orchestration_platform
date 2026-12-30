@@ -1,4 +1,5 @@
 import { cardForm, problem } from '../card.js';
+import { t } from '../pay.js';
 
 // Test cards, and what a real channel would know about them. Outcome, brands, funding, country.
 const CARDS = {
@@ -18,7 +19,7 @@ export function mount(box, ctx) {
   const form = cardForm(box, ctx);
   const input = (host, props) => {
     const i = Object.assign(document.createElement('input'), { inputMode: 'numeric', autocomplete: 'off', ...props });
-    i.setAttribute('aria-label', props.label);
+    i.setAttribute('aria-label', t(props.label));
     host.append(i);
     host.classList.add('own'); // the input draws the box, not its host
     return i;
@@ -50,7 +51,7 @@ export function mount(box, ctx) {
 
   const list = document.createElement('details');
   list.className = 'test-cards';
-  list.append(Object.assign(document.createElement('summary'), { textContent: 'Test cards' }));
+  list.append(Object.assign(document.createElement('summary'), { textContent: t('Test cards') }));
   for (const [n, c] of Object.entries(CARDS)) {
     const b = Object.assign(document.createElement('button'), { type: 'button' });
     b.append(Object.assign(document.createElement('span'), { textContent: n.replace(/(.{4})(?=.)/g, '$1 ') }), c[4]);

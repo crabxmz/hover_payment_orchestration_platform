@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test, { after, before, describe } from 'node:test';
 import { hmac } from '../src/channels/http.ts';
 import { Insights } from '../src/core/insights.ts';
-import { fakeApi, rand, start } from './helpers.ts';
+import { fakeApi, rand, start, whole } from './helpers.ts';
 
 /** What the platform does when nobody asks, and what it refuses to let anyone do by mistake. */
 describe('upkeep', () => {
@@ -270,11 +270,11 @@ describe('running the channels', () => {
     const s = await start({ DATABASE_URL: ':memory:' });
     await s.pay('sim_success', { amount: 1234, currency: 'JPY', order_id: 'A,1', description: '=HYPERLINK("x")' });
     await s.pay('sim_success.visa.credit.FR.1001', { amount: 1050, order_id: 'B-2', customer: { email: 'secret@customer.test' } });
-    const csv = await new Insights(s.service).csv('test', {});
+    const csv = (await whole(new Insights(s.service).csv('test', {})));
     const [head, second, first] = csv.replace('\uFEFF', '').trim().split('\r\n');
     assert.ok(head!.startsWith('payment,order,created_utc,status,currency,amount,collected'));
-    assert.match(second!, /,B-2,.*,succeeded,USD,10\.50,10\.50,0\.00,0\.00,simulator,.*,visa,1001,/);
-    assert.match(first!, /,"A,1",.*,JPY,1234,1234,0,0,.*,"'=HYPERLINK\(""x""\)"$/);
+    assert.match(second!, /,B-2,.*,succeeded,USD,10\.50,10\.50,0\.00,0\.00,0\.00,0\.00,simulator,.*,visa,1001,/);
+    assert.match(first!, /,"A,1",.*,JPY,1234,1234,0,0,0,0,.*,"'=HYPERLINK\(""x""\)"$/);
     assert.ok(!csv.includes('secret@customer.test'));
     assert.equal((await fetch(`${s.url}/dashboard/payments.csv`)).status, 401);
     await s.stop();

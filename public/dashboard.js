@@ -30,10 +30,10 @@ async function api(method, path, body, more = {}) {
   let res;
   try {
     res = await fetch(path, { method, headers: { 'x-hover-dashboard': mode, ...more, ...(body ? { 'content-type': 'application/json' } : {}) }, body: body && JSON.stringify(body) });
-  } catch {
-    throw new Error('The server cannot be reached. Check your connection and try again');
-  }
-  const data = await res.json().catch(() => null);
+  } catch {}
+  const data = await res?.json().catch(() => null);
+  // `lost`: nobody can say what the server did. That is not a no.
+  if (!res || (!data && (res.ok || res.status >= 500))) throw Object.assign(new Error('The server cannot be reached. Check your connection and try again'), { lost: true });
   if (res.ok) return data;
   const e = Object.assign(new Error(data?.error?.message ?? `The server answered ${res.status}`), { code: data?.error?.code });
   if (e.code === 'signed_out') login('Your session has ended. Sign in again.');
@@ -56,7 +56,15 @@ const regions = new Intl.DisplayNames('en', { type: 'region' });
 const money = new Intl.DisplayNames('en', { type: 'currency' });
 const digits = (code) => currencies.find((c) => c.code === code)?.exponent ?? 2;
 const toMajor = (n, code) => (n / 10 ** digits(code)).toFixed(digits(code));
-const toMinor = (text, code) => Math.round(Number(text) * 10 ** digits(code));
+/** What a person typed, in the smallest unit. Never rounded: an amount this currency does not have is refused, not changed. */
+function toMinor(text, code) {
+  const [, whole, part = ''] = /^(\d*)(?:\.(\d*))?$/.exec(String(text).trim()) ?? [];
+  if (!whole && !part) throw new Error('Enter an amount as a number, for example 12.');
+  const exact = part.replace(/0+$/, '');
+  const k = digits(code);
+  if (exact.length > k) throw new Error(k ? `${code} has ${k} decimals at most, so ${text} is not an exact amount.` : `${code} has no decimals. Enter a whole amount.`);
+  return Number(`${whole || 0}${exact.padEnd(k, '0')}`);
+}
 
 const WORDS = { amex: 'American Express', jcb: 'JCB', unionpay: 'UnionPay', cartes_bancaires: 'Cartes Bancaires', rupay: 'RuPay', wechat_pay: 'WeChat Pay', paypal: 'PayPal', ideal: 'iDEAL', upi: 'UPI', eftpos: 'eftpos', mada: 'mada', customer: 'Customer-initiated (CIT)', merchant: 'Merchant-initiated (MIT)', not_performed: 'Not performed' };
 const word = (v) => WORDS[v] ?? v.charAt(0).toUpperCase() + v.slice(1).replaceAll('_', ' ');
@@ -143,6 +151,9 @@ function openDialog(title, content, { done, submit, remove, keepOpen, back = 'Ca
     e.preventDefault();
     if (document.activeElement?.tagName === 'INPUT') document.activeElement.blur(); // takes over a value still being typed
     if (form.querySelector(':invalid')) return form.reportValidity();
+    const go = form.querySelector('footer .btn:not(.plain)');
+    if (go.disabled) return;
+    go.disabled = true;
     try {
       await submit();
       error.hidden = true;
@@ -153,6 +164,8 @@ function openDialog(title, content, { done, submit, remove, keepOpen, back = 'Ca
       error.textContent = x.message;
       error.hidden = false;
       error.scrollIntoView({ block: 'nearest' });
+    } finally {
+      go.disabled = false;
     }
   } }, h('h2', {}, title), content, error, h('footer', {},
     remove && h('button', { type: 'button', class: 'text', onclick: () => (d.close(), remove()) }, 'Delete rule'),
@@ -161,7 +174,11 @@ function openDialog(title, content, { done, submit, remove, keepOpen, back = 'Ca
   const d = h('dialog', { 'aria-label': title, onclose: () => d.remove() }, form);
   document.body.append(d);
   d.showModal();
-  return { button: (text) => (form.querySelector('footer .btn:not(.plain)').textContent = text) };
+  return {
+    button: (text) => (form.querySelector('footer .btn:not(.plain)').textContent = text),
+    say: (text) => ((error.textContent = text), (error.hidden = false)),
+    isOpen: () => d.open,
+  };
 }
 
 // ----------------------------------------------------------- the rule editor
@@ -400,29 +417,58 @@ function missText(m, r) {
   return `Passed by: ${label} is ${value}`;
 }
 
+/** Fees as they are being typed, so that a half-finished one survives a redraw. */
+const feeText = new Map();
+let feeNote = []; // what the last save changed
+const feeOf = (id) => {
+  const cost = draft.costs[id];
+  if (!feeText.has(id)) feeText.set(id, { percent: cost ? String(cost.percent) : '', fixed: Object.entries(cost?.fixed ?? {}).map(([code, n]) => ({ code, text: toMajor(n, code) })) });
+  return feeText.get(id);
+};
+function feeFaults() {
+  return [...feeText].flatMap(([id, f]) => [
+    ...(Number(f.percent) > 100 || Number(f.percent) < 0 ? [`${channelName(id)}: a fee is between 0 and 100 percent.`] : []),
+    ...f.fixed.flatMap((x) => {
+      try {
+        return toMinor(x.text, x.code) && [];
+      } catch (e) {
+        return [x.text === '' ? `${channelName(id)}: enter the fixed fee in ${x.code}, or remove the line.` : `${channelName(id)}: ${e.message}`];
+      }
+    }),
+  ]).filter((x) => typeof x === 'string');
+}
+function feeChanges(a, b) {
+  const out = [];
+  for (const id of new Set([...Object.keys(a), ...Object.keys(b)])) {
+    if ((a[id]?.percent ?? 0) !== (b[id]?.percent ?? 0)) out.push(`${channelName(id)}: ${a[id]?.percent ?? 0}% is now ${b[id]?.percent ?? 0}%`);
+    for (const c of new Set([...Object.keys(a[id]?.fixed ?? {}), ...Object.keys(b[id]?.fixed ?? {})])) {
+      const say = (n) => (n === undefined ? 'no fee' : `${toMajor(n, c)} ${c}`);
+      if (a[id]?.fixed?.[c] !== b[id]?.fixed?.[c]) out.push(`${channelName(id)}: ${say(a[id]?.fixed?.[c])} is now ${say(b[id]?.fixed?.[c])}`);
+    }
+  }
+  return out;
+}
+
 function settings() {
   const set = (k) => (e) => ((draft[k] = Number(e.target.value)), drawSave());
+  /** A percentage, and any number of fixed fees, each in a currency of its own. Choosing a currency adds a line; it never changes another one. */
   const fee = (c) => {
-    const cost = draft.costs[c.id];
-    const [code, fixed] = Object.entries(cost?.fixed ?? {})[0] ?? ['USD', undefined];
-    const more = Object.keys(cost?.fixed ?? {}).length > 1;
-    const percent = h('input', { type: 'number', min: 0, max: 100, step: 'any', value: cost?.percent ?? '', 'aria-label': `${c.name} percent`, oninput: write });
-    const amount = h('input', { type: 'number', min: 0, step: 'any', value: fixed === undefined ? '' : toMajor(fixed, code), 'aria-label': `${c.name} fixed fee`, oninput: write });
-    const cur = h('select', { 'aria-label': `${c.name} fee currency`, onchange: write }, currencies.map((x) => h('option', { selected: x.code === code }, x.code)));
+    const f = feeOf(c.id);
+    const lines = h('div', { class: 'fixed' });
+    const percent = h('input', { type: 'number', min: 0, max: 100, step: 'any', value: f.percent, 'aria-label': `${c.name} percent`, oninput: () => ((f.percent = percent.value), write()) });
     function write() {
-      if (percent.value === '' && amount.value === '') delete draft.costs[c.id];
-      else {
-        const kept = { ...draft.costs[c.id]?.fixed };
-        delete kept[row.code];
-        row.code = cur.value;
-        if (amount.value !== '') kept[cur.value] = toMinor(amount.value, cur.value);
-        draft.costs[c.id] = { percent: Number(percent.value) || 0, fixed: kept };
-      }
+      try {
+        const fixed = Object.fromEntries(f.fixed.map((x) => [x.code, toMinor(x.text, x.code)]));
+        if (f.percent === '' && !f.fixed.length) delete draft.costs[c.id];
+        else draft.costs[c.id] = { percent: Number(f.percent) || 0, fixed };
+      } catch {} // feeFaults names it
       drawSave();
     }
-    const row = h('tr', {}, h('td', {}, c.name, more && h('span', { class: 'soft small' }, ` and fees in ${Object.keys(cost.fixed).length - 1} more currencies`)), h('td', {}, percent), h('td', {}, amount), h('td', {}, cur));
-    row.code = code;
-    return row;
+    const draw = () => lines.replaceChildren(
+      ...f.fixed.map((x, i) => h('div', { class: 'one' }, h('span', {}, x.code), h('input', { type: 'number', min: 0, step: 'any', value: x.text, 'aria-label': `${c.name} fixed fee in ${x.code}`, oninput: (e) => ((x.text = e.target.value), write()) }), h('button', { type: 'button', class: 'icon', 'aria-label': `Remove the ${x.code} fee of ${c.name}`, onclick: () => (f.fixed.splice(i, 1), draw(), write()) }, '×'))),
+      select([['', f.fixed.length ? 'Add a currency' : 'No fixed fee'], ...currencies.filter((x) => !f.fixed.some((y) => y.code === x.code)).map((x) => [x.code, x.code])], '', (code) => code && (f.fixed.push({ code, text: '' }), draw(), write(), lines.querySelector('.one:last-of-type input').focus()), { 'aria-label': `Add a fixed fee for ${c.name} in another currency` }));
+    draw();
+    return h('tr', {}, h('td', {}, c.name), h('td', {}, percent), h('td', {}, lines));
   };
   return h('fieldset', { class: 'settings', disabled: !canEdit() },
     h('div', {}, h('h2', {}, 'Fallback and checkout'), h('div', { class: 'grid' },
@@ -430,16 +476,22 @@ function settings() {
       h('div', {}, labeled('Payments used to compare channels, in percent', h('input', { type: 'number', min: 0, max: 50, value: draft.explore, oninput: set('explore') })), h('small', {}, 'With “best expected result first”, this share goes to another channel so its numbers stay current.')),
       h('div', {}, labeled('Customers see at checkout', select([['best', 'One card option, chosen by routing'], ['all', 'Every channel']], draft.checkout, (v) => ((draft.checkout = v), drawRouting()))), h('small', {}, draft.checkout === 'best' ? 'Your rules pick the card processor. Wallets and PayPal are shown next to it.' : 'The customer picks, so your rules do not apply at checkout, only to payments your server sends.')))),
     h('div', {}, h('h2', {}, 'What each channel charges you'), h('p', { class: 'soft' }, 'Used by “best expected result first” to weigh approval rates against cost.'),
-      h('div', { class: 'scroll' }, h('table', { class: 'fees' }, h('thead', {}, h('tr', {}, ['Channel', 'Percent', 'Fixed fee', 'Currency'].map((t) => h('th', {}, t)))), h('tbody', {}, connected().map(fee))))));
+      h('div', { class: 'scroll' }, h('table', { class: 'fees' }, h('thead', {}, h('tr', {}, ['Channel', 'Percent', 'Fixed fee per payment, by currency'].map((t) => h('th', {}, t)))), h('tbody', {}, connected().map(fee)))), feeNote.length > 0 && h('div', { class: 'help', role: 'status' }, h('strong', {}, 'Saved, and read back from the server'), h('ul', {}, feeNote.map((x) => h('li', {}, x))))));
 }
 
 function saveBar() {
-  return h('div', { class: 'save', id: 'save', hidden: !dirty(), role: 'region', 'aria-label': 'Unsaved changes' }, h('div', { class: 'in' }, h('p', {}, mode === 'live' ? 'Unsaved changes. Saving applies them to live payments at once.' : 'Unsaved changes'),
-    h('button', { class: 'text', onclick: () => ((draft = copy(saved)), (tested = undefined), drawRouting()) }, 'Discard'),
+  return h('div', { class: 'save', id: 'save', hidden: !dirty() && !feeFaults().length, role: 'region', 'aria-label': 'Unsaved changes' }, h('div', { class: 'in' }, h('p', {}, mode === 'live' ? 'Unsaved changes. Saving applies them to live payments at once.' : 'Unsaved changes'),
+    h('button', { class: 'text', onclick: () => ((draft = copy(saved)), feeText.clear(), (feeNote = []), (tested = undefined), drawRouting()) }, 'Discard'),
     h('button', { class: 'btn', onclick: async (e) => {
       e.target.disabled = true;
       try {
-        saved = await api('PUT', '/v1/routing', draft);
+        const [fault] = feeFaults();
+        if (fault) throw new Error(fault);
+        const before = saved.costs;
+        await api('PUT', '/v1/routing', draft);
+        saved = await api('GET', '/v1/routing'); // what is really in force, not what we meant to send
+        feeNote = feeChanges(before, saved.costs);
+        feeText.clear();
         draft = copy(saved);
         drawRouting();
         toast('Routing saved');
@@ -450,7 +502,7 @@ function saveBar() {
       }
     } }, 'Save routing')));
 }
-const drawSave = () => (document.getElementById('save').hidden = !dirty());
+const drawSave = () => (document.getElementById('save').hidden = !dirty() && !feeFaults().length);
 
 /** Try a payment against the rules on screen, saved or not. */
 function makeTester() {
@@ -461,13 +513,12 @@ function makeTester() {
   const choice = (id) => pick(id, field(id).label, [['', field(id).sent ? 'Not known' : 'Automatic'], ...field(id).values.map((x) => [x, word(x)])].filter(([x]) => x !== 'automatic'));
   let ran = false;
   async function run() {
-    const amount = toMinor(v.amount, v.currency);
     const data = {};
     for (const f of fields) if (f.sent && v[f.id] && !f.id.startsWith('item_')) data[f.id] = f.type === 'number' ? Number(v[f.id]) : v[f.id];
     const item = Object.fromEntries(['id', 'sku', 'category'].filter((k) => v[`item_${k}`]).map((k) => [k, v[`item_${k}`]]));
     if (Object.keys(item).length) data.line_items = [item];
     try {
-      tested = await api('POST', '/v1/routing/simulate', { amount, currency: v.currency, country: v.country || undefined, capture_method: v.capture_method || undefined, metadata: v.key ? { [v.key]: v.val ?? '' } : undefined, routing_data: data, routing: draft });
+      tested = await api('POST', '/v1/routing/simulate', { amount: toMinor(v.amount, v.currency), currency: v.currency, country: v.country || undefined, capture_method: v.capture_method || undefined, metadata: v.key ? { [v.key]: v.val ?? '' } : undefined, routing_data: data, routing: draft });
       ran = true;
       const splitRule = draft.rules.find((r) => r.name === tested.rule)?.split;
       out.replaceChildren(h('div', { class: 'result' },
@@ -610,6 +661,8 @@ function header() {
   const nav = h('nav', { 'aria-label': 'Main', id: 'nav' }, PAGES.map(([title, items]) => h('div', {}, title && h('p', {}, title), items.filter(([id]) => allowed(id)).map(([id, text]) => h('button', { 'aria-current': page === id && 'page', onclick: () => go(id) }, text, id === 'routing' && dirty() && h('span', { class: 'dot', title: 'Unsaved changes' }))))));
   const menu = h('button', { class: 'menu', 'aria-expanded': 'false', 'aria-controls': 'nav', onclick: () => menu.setAttribute('aria-expanded', String(side.classList.toggle('open'))) }, 'Menu');
   const side = h('header', { class: 'side' }, h('div', { class: 'brandline' }, logo(), menu),
+    // On a phone the rest is folded away. Whose money this is, and if it is real, must not be.
+    h('p', { class: 'where' }, h('strong', {}, me.merchant), h('span', { class: `mode ${mode}` }, mode === 'live' ? 'Live mode' : 'Test mode')),
     h('div', { class: 'shop' }, h('strong', {}, me.merchant),
       me.modes.length > 1
         ? select([['test', 'Test mode'], ['live', 'Live mode']], mode, async (v) => {
@@ -668,7 +721,8 @@ const ROLES = {
   editor: ['Editor', 'Also changes routing and channels, and imports settlement files.'],
   admin: ['Admin', 'Also manages staff and webhooks.'],
 };
-const when = (t) => new Date(t * 1000).toLocaleString('en', { dateStyle: 'medium', timeStyle: 'short' });
+/** One clock for everyone and every page: UTC, as in the overview, the filters and the export. In a table the heading says so. */
+const when = (t, zone = true) => `${new Date(t * 1000).toLocaleString('en', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'UTC' })}${zone ? ' UTC' : ''}`;
 
 /** Asks for role and live access. `get` reads the answer. */
 function accessInput(s) {
@@ -728,10 +782,10 @@ async function drawStaff() {
   const STATUS = { active: 'Active', invited: 'Invited, has not signed in', off: 'Off' };
   app.replaceChildren(header(), h('main', { class: 'in' },
     h('div', { class: 'head' }, h('div', {}, h('h1', {}, 'Staff'), h('p', {}, 'Everyone signs in as themselves, so the activity page shows who changed what. Refunding and capturing is a separate permission.')), h('button', { class: 'btn', onclick: add }, 'Add a person')),
-    h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, ['Person', 'Role', 'May refund', 'Modes', 'Account', 'Last sign-in', ''].map((t) => h('th', {}, t)))), h('tbody', {}, data.map((s) => {
+    h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, ['Person', 'Role', 'May refund', 'Modes', 'Account', 'Last sign-in (UTC)', ''].map((t) => h('th', {}, t)))), h('tbody', {}, data.map((s) => {
       const mine = s.id === me.staff.id;
       const barred = mine || (s.live && !me.staff.live) || (s.money && !me.staff.money);
-      return h('tr', {}, h('td', {}, h('strong', {}, s.name), mine && ' (you)', h('div', { class: 'soft small' }, s.email)), h('td', {}, ROLES[s.role][0]), h('td', {}, s.money ? 'Yes' : 'No'), h('td', {}, s.live ? 'Test and live' : 'Test'), h('td', {}, STATUS[s.status]), h('td', { class: 'soft', 'data-time': true }, s.last_sign_in ? when(s.last_sign_in) : 'Never'),
+      return h('tr', {}, h('td', {}, h('strong', {}, s.name), mine && ' (you)', h('div', { class: 'soft small' }, s.email)), h('td', {}, ROLES[s.role][0]), h('td', {}, s.money ? 'Yes' : 'No'), h('td', {}, s.live ? 'Test and live' : 'Test'), h('td', {}, STATUS[s.status]), h('td', { class: 'soft', 'data-time': true }, s.last_sign_in ? when(s.last_sign_in, false) : 'Never'),
         h('td', { class: 'actions' }, barred ? h('span', { class: 'soft small' }, mine ? 'Another admin can change your access' : 'Needs an admin with the same access') : [s.status !== 'off' && h('button', { class: 'text', 'aria-label': `New link for ${s.name}`, onclick: () => newLink(s) }, 'New link'), h('button', { class: 'text', 'aria-label': `Edit ${s.name}`, onclick: () => edit(s) }, 'Edit')]));
     }))))), saveNote());
 }
@@ -766,7 +820,7 @@ async function drawActivity() {
     const list = await api('GET', `/dashboard/activity${last ? `?before=${last}` : ''}`);
     last = list.data.at(-1)?.id;
     more.hidden = !list.has_more;
-    rows.append(...list.data.map((e) => h('tr', {}, h('td', { class: 'soft', 'data-time': true }, when(e.created)),
+    rows.append(...list.data.map((e) => h('tr', {}, h('td', { class: 'soft', 'data-time': true }, when(e.created, false)),
       h('td', {}, e.actor?.type === 'staff' ? [h('strong', {}, e.actor.name), h('div', { class: 'soft small' }, e.actor.email)] : e.actor?.type === 'api_key' ? 'API key' : e.actor?.type === 'command_line' ? 'Server command line' : h('span', { class: 'soft' }, 'Not recorded')),
       h('td', {}, describe(e).map((t) => h('div', {}, t))))));
   }
@@ -774,7 +828,7 @@ async function drawActivity() {
   if (page !== 'activity') return;
   app.replaceChildren(header(), h('main', { class: 'in' },
     h('div', { class: 'head' }, h('div', {}, h('h1', {}, 'Activity'), h('p', {}, `Who changed routing, channels and webhooks in ${mode} mode, and who changed staff access.`))),
-    rows.children.length ? [h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, ['When', 'Who', 'What'].map((t) => h('th', {}, t)))), rows)), h('p', { class: 'more' }, more)] : h('p', { class: 'soft' }, 'Nothing has been changed yet.')), saveNote());
+    rows.children.length ? [h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, ['When (UTC)', 'Who', 'What'].map((t) => h('th', {}, t)))), rows)), h('p', { class: 'more' }, more)] : h('p', { class: 'soft' }, 'Nothing has been changed yet.')), saveNote());
 }
 
 const reloadChannels = async () => (channels = named(await api('GET', '/v1/channels')));
@@ -875,6 +929,8 @@ async function load() {
   channels = named(list);
   saved = routing;
   draft = copy(saved);
+  feeText.clear();
+  feeNote = [];
   testForm = makeTester();
   tested = undefined;
   setPages();

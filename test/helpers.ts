@@ -61,4 +61,11 @@ export function fakeApi(answer: (c: { method: string; url: URL; headers: Headers
   return { calls, restore: () => (globalThis.fetch = realFetch) };
 }
 
+/** An export, all of it. */
+export async function whole(parts: AsyncIterable<string>) {
+  let out = '';
+  for await (const p of parts) out += p;
+  return out;
+}
+
 export const rand = () => randomBytes(6).toString('hex');

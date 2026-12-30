@@ -50,6 +50,9 @@ const SCHEMA = [
     recurring_token TEXT,
     subscription_id TEXT,
     three_d_secure TEXT,
+    refund_pending BIGINT NOT NULL DEFAULT 0,
+    installment_quote TEXT,
+    installment_plan TEXT,
     reopen BIGINT NOT NULL DEFAULT 0,
     amount_returned BIGINT NOT NULL DEFAULT 0,
     order_id TEXT,
@@ -315,6 +318,9 @@ const LATER = [
   ['payments', 'order_id'],
   ['payments', 'expires_at', 'BIGINT'],
   ['payments', 'next_check', 'BIGINT'],
+  ['payments', 'refund_pending', 'BIGINT NOT NULL DEFAULT 0'],
+  ['payments', 'installment_quote'],
+  ['payments', 'installment_plan'],
   ['refunds', 'next_check', 'BIGINT'],
   ['attempts', 'reference'],
   ['attempts', 'trouble', 'BIGINT'],
@@ -328,11 +334,15 @@ export async function openDb(url: string): Promise<Db> {
   for (const sql of SCHEMA) await db.run(sql);
   // Columns that came later. Only Postgres knows ADD COLUMN IF NOT EXISTS, and only there can two servers start at once.
   let returnsAreNew = false;
+  let pendingIsNew = false;
   for (const [table, column, type = 'TEXT'] of LATER) {
     const has = await db.all(`SELECT ${column} FROM ${table} LIMIT 1`).then(() => true, () => false);
     if (!has && column === 'amount_returned') returnsAreNew = true;
+    if (!has && column === 'refund_pending') pendingIsNew = true;
     if (!has) await db.run(`ALTER TABLE ${table} ADD COLUMN ${db.kind === 'postgres' ? 'IF NOT EXISTS ' : ''}${column} ${type}`);
   }
+  // `amount_refunded` holds what is reserved for refunds; this is the part no channel has confirmed yet.
+  if (pendingIsNew) await db.run("UPDATE payments SET refund_pending = (SELECT COALESCE(SUM(r.amount), 0) FROM refunds r WHERE r.payment_id = payments.id AND r.status = 'pending') WHERE amount_refunded > 0");
   // Chargebacks lost before we kept count.
   if (returnsAreNew)
     await db.batch([
@@ -346,6 +356,7 @@ export async function openDb(url: string): Promise<Db> {
   await db.run('CREATE INDEX IF NOT EXISTS refunds_status ON refunds (status, updated)');
   await db.run('CREATE INDEX IF NOT EXISTS attempts_reference ON attempts (reference)');
   await db.run('CREATE INDEX IF NOT EXISTS idempotency_created ON idempotency_keys (created)');
+  await db.run('CREATE INDEX IF NOT EXISTS disputes_payment ON disputes (payment_id)');
   await db.run('CREATE INDEX IF NOT EXISTS payments_subscription ON payments (subscription_id)');
   return db;
 }

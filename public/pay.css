@@ -86,3 +86,21 @@ noscript { display: block; text-align: center; padding: 24px; }
 #notice[hidden] { display: none; }
 
 .resume { display: inline; width: auto; font: inherit; font-weight: 600; color: inherit; background: none; border: 0; padding: 0; margin: 0; text-decoration: underline; cursor: pointer; }
+
+#checking { padding: 14px 16px; border-radius: 6px; background: #fff4d6; color: #4d3500; margin-top: 16px; }
+#checking strong { display: block; }
+#plan { display: grid; grid-template-columns: 1fr auto; gap: 4px 16px; margin-top: 18px; padding: 14px 16px; border-radius: 6px; background: var(--page); font-size: 15px; font-variant-numeric: tabular-nums; }
+#plan .wide { grid-column: 1 / -1; }
+#plan strong { font-weight: 650; }
+#plan > :nth-child(even):not(.wide) { text-align: right; }
+#retry { margin-top: 16px; }
+#retry a { display: inline-block; margin-top: 16px; color: var(--go); font-weight: 600; }
+#retry .note { margin-top: 16px; }
+#retry .note a, #receipt a, #result-more a { display: inline; margin: 0; color: inherit; }
+#receipt { display: grid; grid-template-columns: auto 1fr; gap: 8px 20px; margin: 20px 0 0; padding-top: 16px; border-top: 1px solid var(--line); font-size: 15px; }
+#receipt dt { color: var(--soft); }
+#receipt dd { margin: 0; text-align: right; font-weight: 500; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+#result-more > * { margin-top: 16px; }
+.wrong { color: var(--bad); }
+.panel > .note:only-child { padding-bottom: 2px; }
+.channel:has([data-broken]) label { color: var(--soft); cursor: default; }

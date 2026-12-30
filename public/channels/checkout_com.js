@@ -1,5 +1,5 @@
 import { cardForm, problem } from '../card.js';
-import { loadScript } from '../pay.js';
+import { loadScript, t } from '../pay.js';
 
 // Checkout.com Frames: one frame each for number, expiry and code. It offers the brand choice of a dual-branded card itself.
 // It spells brands its own way.
@@ -7,7 +7,7 @@ const brand = (name) => {
   const b = name?.toLowerCase().replace(/[\s-]+/g, '_');
   return { american_express: 'amex', diners_club: 'diners', diners_club_international: 'diners', union_pay: 'unionpay' }[b] ?? b;
 };
-const FIELDS = { 'card-number': 'card number', 'expiry-date': 'expiry date', cvv: 'security code' };
+const FIELDS = { 'card-number': 'Card number', 'expiry-date': 'Expiry date', cvv: 'Security code' };
 
 export async function mount(box, ctx) {
   const form = cardForm(box, ctx);
@@ -27,11 +27,10 @@ export async function mount(box, ctx) {
   return {
     async submit() {
       if (!Frames.isCardValid()) {
-        const list = (want) => Object.keys(FIELDS).filter((k) => want(fields[k])).map((k) => FIELDS[k]);
+        const list = (want) => Object.keys(FIELDS).filter((k) => want(fields[k])).map((k) => t(FIELDS[k]).toLowerCase());
         const wrong = list((f) => !f.isValid && !f.isEmpty);
         const empty = list((f) => f.isEmpty);
-        const and = (l) => (l.length < 2 ? l.join('') : `${l.slice(0, -1).join(', ')} and ${l.at(-1)}`);
-        throw problem(wrong.length ? `Check the ${and(wrong)}.` : empty.length ? `Fill in the ${and(empty)}.` : 'Check the card number, expiry date and security code.');
+        throw problem(wrong.length ? 'Check: {fields}.' : empty.length ? 'Fill in: {fields}.' : 'Check the card number, expiry date and security code.', { fields: (wrong.length ? wrong : empty).join(', ') });
       }
       try {
         const data = await Frames.submitCard();

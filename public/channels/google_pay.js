@@ -1,4 +1,4 @@
-import { loadScript } from '../pay.js';
+import { loadScript, t } from '../pay.js';
 
 export async function mount(box, ctx) {
   const c = ctx.config;
@@ -21,9 +21,9 @@ export async function mount(box, ctx) {
       ctx.setBusy(true);
       await ctx.follow(await ctx.confirm({ token: data.paymentMethodData.tokenizationData.token }));
     } catch (e) {
-      if (e.statusCode !== 'CANCELED') ctx.showError(e.message ?? 'Google Pay could not take the payment. Try again.');
+      if (e.statusCode === 'CANCELED') return ctx.setBusy(false);
+      await ctx.failed(e.message ? e : new Error(t('{channel} could not take the payment. Try again.', { channel: 'Google Pay' })));
     }
-    ctx.setBusy(false);
   }
   box.append(client.createButton({ onClick: pay, buttonSizeMode: 'fill', buttonType: 'pay', allowedPaymentMethods: [card] }));
 }

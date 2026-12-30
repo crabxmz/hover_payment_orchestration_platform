@@ -9,7 +9,7 @@ export const ROLES = ['viewer', 'editor', 'admin'] as const;
 export type Role = (typeof ROLES)[number];
 
 /** Who made a change, as the event log keeps it. A copy, so it stays true after the person has left. */
-export type Actor = { type: 'staff'; id: string; name: string; email: string } | { type: 'api_key' } | { type: 'command_line' };
+export type Actor = { type: 'staff'; id: string; name: string; email: string } | { type: 'api_key' } | { type: 'command_line' } | { type: 'customer' };
 export const actorOf = (s: Row): Actor => ({ type: 'staff', id: s.id, name: s.name, email: s.email });
 export const allows = (s: Row, role: Role) => ROLES.indexOf(s.role) >= ROLES.indexOf(role);
 

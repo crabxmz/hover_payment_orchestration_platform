@@ -1,5 +1,5 @@
 import { cardForm, problem } from '../card.js';
-import { loadScript } from '../pay.js';
+import { loadScript, t } from '../pay.js';
 
 // Mercado Pago's secure fields. It also wants the holder's name, email and, in most countries, a tax id.
 const BRAND = { master: 'mastercard', debmaster: 'mastercard', debvisa: 'visa' };
@@ -15,7 +15,7 @@ export async function mount(box, ctx) {
     const input = Object.assign(document.createElement(props.options ? 'select' : 'input'), { id: `mp-${name}`, ...props });
     for (const o of props.options ?? []) input.append(new Option(o.name, o.id));
     const row = Object.assign(document.createElement('div'), { className: 'row' });
-    row.append(Object.assign(document.createElement('label'), { className: 'field-name', htmlFor: input.id, textContent: text }), input);
+    row.append(Object.assign(document.createElement('label'), { className: 'field-name', htmlFor: input.id, textContent: t(text) }), input);
     form.more.append(row);
     return input;
   };

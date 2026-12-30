@@ -1,4 +1,4 @@
-import { loadScript } from '../pay.js';
+import { loadScript, t } from '../pay.js';
 
 export async function mount(box, ctx) {
   if (!window.Yuno) await loadScript('https://sdk-web.y.uno/v1.9/main.js');
@@ -13,19 +13,18 @@ export async function mount(box, ctx) {
       const p = await ctx.confirm({ token, session });
       await ctx.follow(p, () => yuno.continuePayment({ showPaymentStatus: false }));
     } catch (e) {
-      ctx.showError(e.message);
+      await ctx.failed(e);
       // A session takes one payment, so a second try needs a new one.
       session = (await ctx.session()).checkout_session;
       await yuno.updateCheckoutSession(session);
     }
-    ctx.setBusy(false);
   }
 
   await yuno.startCheckout({
     checkoutSession: session,
     elementSelector: '#yuno-root',
     countryCode: ctx.config.country,
-    language: navigator.language.slice(0, 2),
+    language: document.documentElement.lang.slice(0, 2),
     showLoading: true,
     showPaymentStatus: false,
     automaticallyUnmount: false,
@@ -33,7 +32,7 @@ export async function mount(box, ctx) {
     // Yuno's docs use both names, depending on the SDK version.
     createPayment: pay,
     yunoCreatePayment: pay,
-    error: (message) => ctx.showError(typeof message === 'string' ? message : 'Yuno could not take the payment. Try again.'),
+    error: (message) => ctx.showError(typeof message === 'string' ? message : t('{channel} could not take the payment. Try again.', { channel: 'Yuno' })),
   });
   await yuno.mountCheckout();
   return { submit: () => yuno.startPayment() };

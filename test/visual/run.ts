@@ -51,6 +51,14 @@ function inspect(): string[] {
       if (!label?.trim()) bad.push(`has no name for a screen reader: ${name(e)}`);
     }
   }
+  // Something can hang over the left edge without making the page wider, so the width above does not show it.
+  for (const e of root.querySelectorAll('button, a[href], input:not([type=hidden]), select, textarea, h1, h2, h3, summary')) {
+    if (!visible(e)) continue;
+    let box: Element | null = e.parentElement;
+    while (box && !['auto', 'scroll'].includes(getComputedStyle(box).overflowX)) box = box.parentElement;
+    const r = e.getBoundingClientRect();
+    if (!box && (r.left < -1 || r.right > innerWidth + 1)) bad.push(`hangs over the edge (${Math.round(r.left)} to ${Math.round(r.right)} of ${innerWidth}): ${name(e)}`);
+  }
   // Two things to click must not lie on top of each other.
   const targets = [...root.querySelectorAll('button, a[href], input:not([type=hidden]), select, textarea')].filter((e) => visible(e) && !e.closest('.save, .side, p')); // links in running text wrap, so their boxes may touch
   for (const [i, a] of targets.entries())
@@ -101,13 +109,13 @@ globalThis.Date = class extends RealDate {
 const { demo } = await import('./demo.ts');
 const shop = await demo();
 const browser = await chromium.launch({ ...(process.env.CHROME ? { executablePath: process.env.CHROME } : { channel: 'chrome' }), args: ['--no-sandbox', '--no-proxy-server', '--font-render-hinting=none', '--disable-lcd-text'] });
-const open = async (width = 1360, height = 900) => {
-  const context = await browser.newContext({ viewport: { width, height }, locale: 'en-US', timezoneId: 'UTC', hasTouch: width < 600 });
+const open = async (width = 1360, height = 900, locale = 'en-US') => {
+  const context = await browser.newContext({ viewport: { width, height }, locale, timezoneId: 'UTC', hasTouch: width < 600 });
   await context.clock.setFixedTime(Date.now()); // timers go on as usual
   const page = await context.newPage();
   page.setDefaultTimeout(8000);
   page.on('pageerror', (e) => say(false, `script error: ${e.message}`));
-  page.on('console', (m) => m.type() === 'error' && !/status of 4/.test(m.text()) && say(false, `console: ${m.text()}`));
+  page.on('console', (m) => m.type() === 'error' && !/status of 4|net::ERR_INTERNET_DISCONNECTED/.test(m.text()) && say(false, `console: ${m.text()}`));
   return page;
 };
 const join = async (page: Page, link: string) => {
@@ -155,16 +163,21 @@ try {
   say(story[0] === 'Payment created' && story.filter((x) => x === 'Captured in part').length === 2, `payment: the story is in order (${story.join(' > ')})`);
   await look(page, 'payment');
   await page.getByRole('button', { name: 'Capture', exact: true }).click();
+  await page.locator('dialog .about').waitFor();
   await look(page, 'capture');
   await page.getByLabel(/^Amount/).fill('60');
   await page.getByLabel('Keep it on hold').check();
-  await page.locator('dialog').getByRole('button', { name: 'Capture', exact: true }).click();
+  await page.locator('dialog').getByRole('button', { name: 'Capture €60.00' }).click();
   await page.getByText('€380.00', { exact: true }).waitFor();
-  await page.getByRole('button', { name: 'Refund', exact: true }).click();
+  await page.getByRole('button', { name: 'Refund more' }).click();
   await page.getByLabel(/^Amount/).fill('999');
   await page.locator('dialog .btn:not(.plain)').click();
   say(await page.locator('dialog').isVisible(), 'refund: more than was collected is refused');
   await page.getByLabel(/^Amount/).fill('340');
+  await page.locator('dialog .btn:not(.plain)').click();
+  await page.getByText('is already refunded or on its way. If that').waitFor();
+  await page.getByLabel('This is another refund').check();
+  await look(page, 'refund-more');
   await page.locator('dialog .btn:not(.plain)').click();
   await page.getByText('€380.00', { exact: true }).nth(1).waitFor();
   say(true, 'payment: captured another part, then refunded everything collected');
@@ -176,7 +189,7 @@ try {
   await page.getByText('proof.pdf').waitFor();
   await look(page, 'answer-chargeback');
   await page.locator('dialog').getByRole('button', { name: 'Send' }).click();
-  await page.getByText('Under review').waitFor();
+  await page.locator('.badge', { hasText: 'Under review' }).first().waitFor();
   say((await page.locator('.defence').first().textContent())!.includes('by Ana Silva'), 'chargeback: the answer is logged with a name');
 
   await to(page, 'Settlements');
@@ -271,7 +284,7 @@ try {
   say(/^whsec_/.test(await page.getByRole('textbox', { name: 'Signing secret' }).inputValue()), 'webhook: the secret is shown once');
   await page.getByRole('button', { name: 'Close' }).click();
   await page.getByRole('button', { name: 'Send a test' }).click();
-  await page.getByText('Test message').waitFor();
+  await page.getByText('Test message').first().waitFor();
   await page.locator('td').getByText('Delivered', { exact: true }).waitFor();
   say(got.join() === 'webhook.test', `webhook: a test arrives (${got})`);
   server.close();
@@ -282,7 +295,7 @@ try {
 
   const ask = (await shop.get('/v1/routing')).body.rules[0];
   say(ask.three_d_secure === 'after_decline', 'rule: 3D Secure after a decline is saved');
-  const held = (await shop.post('/v1/payments', { amount: 7_700, currency: 'EUR', country: 'US', capture_method: 'manual', channel: 'simulator', payment_method: { token: 'sim_success' } })).body;
+  const held = (await shop.post('/v1/payments', { amount: 7_700, currency: 'EUR', country: 'US', description: 'Watering can', capture_method: 'manual', channel: 'simulator', payment_method: { token: 'sim_success' } })).body;
   await to(page, 'Payments');
   await page.getByText('€77.00').click();
   await page.getByRole('button', { name: 'Cancel payment' }).click();
@@ -298,7 +311,7 @@ try {
   await to(viewer, 'Payments');
   await viewer.locator('tr.click').first().click();
   await viewer.locator('.timeline').waitFor();
-  say(!(await viewer.getByRole('button', { name: 'Refund', exact: true }).count()), 'viewer: no refund button');
+  say(!(await viewer.getByRole('button', { name: /^Refund/ }).count()), 'viewer: no refund button');
   await to(viewer, 'Routing');
   say(!(await viewer.locator('.tray, .handle').count()), 'viewer: nothing to drag');
 
@@ -314,8 +327,27 @@ try {
     await look(phone, `phone-${slug(name)}`);
   }
 
+  await to(phone, 'Payments');
+  await phone.locator('tr.click', { hasText: 'Flower box' }).first().click();
+  await phone.locator('.timeline').waitFor();
+  await phone.getByRole('button', { name: 'Refund', exact: true }).click();
+  await phone.locator('dialog').getByLabel(/^Amount/).fill('5');
+  await look(phone, 'phone-refund');
+  await phone.getByRole('button', { name: 'Cancel', exact: true }).click();
+
+  // What each kind of worker looks for: a file for the books, one case, a fee in two currencies.
+  await to(page, 'Payments');
+  await page.getByRole('button', { name: 'Download as CSV' }).click();
+  await page.locator('dialog table').waitFor();
+  await look(page, 'download');
+  await page.getByRole('button', { name: 'Close' }).click();
+  await to(page, 'Chargebacks');
+  await page.getByLabel(/^Show/).selectOption('won');
+  await page.getByText('Showing 1 of 1 chargeback').waitFor();
+  await look(page, 'chargebacks-won');
+
   // -------------------------------------------------------------- checkout
-  const pay = async (more: object) => (await shop.post('/v1/payments', { amount: 34_000, currency: 'EUR', country: 'FR', description: 'Oak table', channels: ['simulator'], ...more })).body;
+  const pay = async (more: object) => (await shop.post('/v1/payments', { amount: 34_000, currency: 'EUR', country: 'FR', description: 'Oak table', order_id: 'O-1', channels: ['simulator'], ...more })).body;
   const here = (url: string) => shop.url + url.slice(url.indexOf('/pay/'));
   const buyer = await open(900, 900);
   let asked = '';
@@ -337,12 +369,50 @@ try {
   await buyer.getByLabel('How to pay').selectOption('6');
   await look(buyer, 'checkout-two-brands');
   await buyer.getByLabel('Visa').check();
-  await buyer.getByRole('button', { name: /^Pay/ }).click();
+  await buyer.getByRole('button', { name: 'Confirm 6 payments' }).click();
   await buyer.getByText('Payment complete').waitFor();
   const done = (await shop.get(`/v1/payments/${p.id}`)).body;
   say(done.card.network === 'visa' && done.installments === 6 && done.card.last4 === '1001', `checkout: brand and installments arrive (${JSON.stringify(done.card)}, ${done.installments})`);
   say(!asked.replace(/\s/g, '').includes('4000002500001001'), 'checkout: the card number never left the browser');
   await look(buyer, 'checkout-paid');
+
+  const states: [string, any][] = [
+    ['held', await pay({ capture_method: 'manual', channel: 'simulator', payment_method: { token: 'sim_success' } })],
+    ['partly', await pay({ capture_method: 'manual', channel: 'simulator', payment_method: { token: 'sim_success' } })],
+  ];
+  await shop.post(`/v1/payments/${states[1]![1].id}/capture`, { amount: 10_000 });
+  for (const [name, p] of states) {
+    await buyer.goto('about:blank');
+    await buyer.goto(here(p.checkout_url));
+    await buyer.locator('#result').waitFor();
+    await look(buyer, `checkout-${name}`);
+  }
+  // The connection drops just after paying.
+  const lost = await pay({});
+  await buyer.goto('about:blank');
+  await buyer.goto(here(lost.checkout_url));
+  await buyer.locator('.card-form input').first().waitFor();
+  await type(buyer, '4242424242424242');
+  await buyer.route('**/checkout/**', (r) => r.abort('internetdisconnected'));
+  await buyer.getByRole('button', { name: /^Pay/ }).click();
+  await buyer.getByText('Do not pay again').waitFor();
+  await look(buyer, 'checkout-unsure');
+  await buyer.unroute('**/checkout/**');
+  await buyer.getByText('You have not been charged. Try again.').waitFor();
+  say(await buyer.getByRole('button', { name: /^Pay/ }).isEnabled(), 'checkout: back online, it says that nothing was sent and lets the customer try again');
+  for (const [locale, word] of [['zh-CN', '卡号'], ['es-MX', 'Número de tarjeta'], ['pt-BR', 'Número do cartão'], ['fr-FR', 'Numéro de carte'], ['de-DE', 'Kartennummer']] as const) {
+    const foreign = await open(390, 844, locale);
+    const p = await pay({ max_installments: 12, order_id: 'O-1' });
+    await foreign.goto(here(p.checkout_url));
+    await foreign.locator('.card-form input').first().waitFor();
+    await type(foreign, '4242424242424242');
+    await foreign.locator('.card-form select').selectOption('12');
+    say((await foreign.locator('.card-form').innerText()).includes(word), `checkout in ${locale}`);
+    await look(foreign, `checkout-${locale.slice(0, 2)}`);
+    await foreign.locator('#submit').click();
+    await foreign.locator('#result').waitFor();
+    await look(foreign, `checkout-${locale.slice(0, 2)}-paid`);
+  }
 
   const sub = (await shop.post('/v1/subscriptions', { amount: 1_900, currency: 'EUR', interval: 'month', description: 'Flower box' })).body;
   const joiner = await open(900, 900);
@@ -354,6 +424,11 @@ try {
   await joiner.getByText('Payment complete').waitFor();
   const running = (await shop.get(`/v1/subscriptions/${sub.id}`)).body;
   say(running.status === 'active' && running.charges === 1, `checkout: the subscription runs (${running.status})`);
+  await look(joiner, 'checkout-subscribed');
+  await joiner.getByRole('button', { name: 'Cancel subscription' }).click();
+  await joiner.getByRole('button', { name: 'Yes, cancel it' }).click();
+  await joiner.getByText('Your subscription is canceled').waitFor();
+  say((await shop.get(`/v1/subscriptions/${sub.id}`)).body.cancel_at_period_end, 'receipt: the customer cancels the subscription for the end of the period');
 
   const small = await open(390, 844);
   await small.goto(here((await pay({ max_installments: 12 })).checkout_url));
@@ -363,6 +438,29 @@ try {
   await small.getByRole('button', { name: /^Pay/ }).click();
   await small.getByText('There is not enough money on this card').waitFor();
   await look(small, 'phone-checkout-declined');
+
+  // -------------------------------------------------------------- the product website
+  const site = createServer((req, res) => {
+    const name = req.url === '/' ? 'index.html' : req.url!.slice(1);
+    try {
+      res.writeHead(200, { 'content-type': name.endsWith('.png') ? 'image/png' : 'text/html' }).end(readFileSync(new URL(`../../site/${name}`, import.meta.url)));
+    } catch {
+      res.writeHead(404).end();
+    }
+  }).listen(4011, 'localhost');
+  for (const width of [1360, 768, 390, 320]) {
+    const visitor = await open(width, 844);
+    await visitor.route(/fonts\.g/, (r) => r.fulfill({ contentType: 'text/css', body: '' }));
+    await visitor.goto('http://localhost:4011/');
+    await visitor.waitForTimeout(200);
+    say(!(await visitor.evaluate(inspect)).length, `website at ${width}px: layout ${(await visitor.evaluate(inspect)).slice(0, 5).join('; ')}`);
+    if (width < 860) {
+      await visitor.locator('.menu summary').click();
+      const bad = (await visitor.evaluate(inspect)).filter((b) => !/^overlap/.test(b)); // an open menu lies on the page
+      say(!bad.length, `website at ${width}px: the open menu ${bad.slice(0, 3).join('; ')}`);
+    }
+  }
+  site.close();
 } catch (e: any) {
   say(false, `stopped: ${e.message}`);
 } finally {

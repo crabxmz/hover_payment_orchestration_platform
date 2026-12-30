@@ -18,20 +18,25 @@
     </header>
     <section id="pay" aria-label="Payment" aria-busy="true">
       <p id="notice" role="status" hidden></p>
-      <p class="note" id="loading">Loading…</p>
+      <p class="note" id="loading" data-t>Loading…</p>
       <fieldset id="channels" hidden>
-        <legend>Pay with</legend>
+        <legend data-t>Pay with</legend>
       </fieldset>
       <p id="agreement" hidden></p>
+      <div id="retry" role="alert" hidden></div>
+      <p id="plan" role="status" hidden></p>
       <p id="error" role="alert" hidden></p>
+      <p id="checking" role="alert" hidden><strong data-t>We are checking your payment. Do not pay again.</strong> <span data-t>Once your connection is back, this page finds out by itself.</span></p>
       <button id="submit" type="button" hidden></button>
     </section>
     <section id="result" role="status" hidden>
       <h1 id="result-title"></h1>
       <p id="result-text"></p>
-      <a id="result-link" hidden>Back to the shop</a>
+      <dl id="receipt" hidden></dl>
+      <div id="result-more"></div>
+      <a id="result-link" data-t hidden>Back to the shop</a>
     </section>
-    <p id="test" hidden>Test mode. No real money moves.</p>
+    <p id="test" data-t hidden>Test mode. No real money moves.</p>
   </main>
   <noscript>This page needs JavaScript to take your payment safely.</noscript>
 </body>

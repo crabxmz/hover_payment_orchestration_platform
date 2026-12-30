@@ -164,7 +164,7 @@ async function payByCard(amount: number, currency: string) {
   const page = await open();
   await page.goto(p.checkout_url);
   await typeCard(page, STRIPE);
-  await page.getByText('Your card was declined.').waitFor();
+  await page.getByText('O cartão foi recusado').waitFor();
   assert.deepEqual((await shop.get(`/v1/payments/${p.id}/route`)).body.options[0].channel, 'checkout_com');
   step(`${currency}: the first card is declined at Stripe, the checkout moves to Checkout.com`);
 
@@ -177,7 +177,8 @@ async function payByCard(amount: number, currency: string) {
   assert.equal([...books.stripe.values()].at(-1)!.asked, null, 'the first try did not ask');
   assert.equal((await read(p.id)).status, 'requires_action', 'nothing is approved before the customer confirms');
   await page.getByRole('button', { name: 'Confirmar compra' }).click();
-  await page.getByText('Payment complete').waitFor();
+  await page.getByText('Pagamento autorizado').waitFor();
+  assert.match(await page.locator('#result-text').innerText(), /Nada foi cobrado ainda/, 'a hold is not called a payment');
   const held = await read(p.id);
   assert.deepEqual([held.status, held.channel, held.amount_captured, held.amount_capturable], ['authorized', 'checkout_com', 0, amount]);
   step(`${currency}: 3D Secure is asked for and confirmed at the bank; the card is authorized, nothing collected`);
@@ -204,16 +205,16 @@ try {
     assert.equal(release.status, 200, JSON.stringify(release.body));
     assert.equal((await shop.post(`/v1/payments/${p.id}/capture`)).status, 409, 'no capture while the hold is being released');
     assert.equal((await checkoutComSays('payment_voided', charge)).status, 200);
-    await page.getByText('The shop released your earlier payment').waitFor();
+    await page.getByText('A loja liberou seu pagamento anterior').waitFor();
     assert.deepEqual([charge.status, charge.collected, (await read(p.id)).status], ['Voided', 0, 'requires_payment_method']);
-    await page.locator('#submit', { hasText: /^Pay .*\d/ }).waitFor();
-    assert.equal(await page.getByText('Loading').isVisible(), false);
+    await page.locator('#submit', { hasText: /^Pagar .*\d/ }).waitFor();
+    assert.equal(await page.getByText('Carregando').isVisible(), false);
     if (currency === 'BRL') await page.screenshot({ path: `${out}released.png` });
     step(`${currency}: the hold is released, and the page the customer still has open offers to pay again`);
 
     await page.getByLabel('Google Pay').check();
     await page.getByRole('button', { name: 'Buy with Google Pay' }).click();
-    await page.getByText('Payment complete').waitFor();
+    await page.getByText('Pagamento autorizado').waitFor();
     assert.deepEqual(await page.evaluate(() => [(window as any).sheet.currencyCode, (window as any).sheet.totalPrice, (window as any).sheet.countryCode]), [currency, (amount / 100).toFixed(2), 'BR']);
     const wallet = [...books.stripe.values()].at(-1)!;
     assert.equal(wallet.asked, null, 'a wallet is not asked for 3D Secure');
@@ -253,9 +254,9 @@ try {
   const inParts = await open();
   await inParts.goto(yen.checkout_url);
   for (const [k, v] of [[STRIPE[0], card], [STRIPE[1], '12/34'], [STRIPE[2], '123']] as const) await inParts.getByLabel(k, { exact: true }).fill(v);
-  await inParts.getByLabel('How to pay').selectOption('3');
+  await inParts.getByLabel('Como pagar').selectOption('3');
   await inParts.locator('#submit').click();
-  await inParts.getByText('Payment complete').waitFor();
+  await inParts.getByText('Pagamento concluído').waitFor();
   assert.deepEqual(((p) => [p.status, p.installments])(await read(yen.id)), ['succeeded', 3]);
   await inParts.close();
   step('JPY: paid in three installments');

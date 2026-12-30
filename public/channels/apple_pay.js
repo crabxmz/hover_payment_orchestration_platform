@@ -1,3 +1,5 @@
+import { t } from '../pay.js';
+
 const VERSION = 3;
 
 export function mount(box, ctx) {
@@ -6,7 +8,7 @@ export function mount(box, ctx) {
   const { merchant_name, merchant_country, networks, currency, amount } = ctx.config;
 
   const button = Object.assign(document.createElement('button'), { type: 'button', className: 'apple-pay' });
-  button.setAttribute('aria-label', 'Pay with Apple Pay');
+  button.setAttribute('aria-label', t('Pay with {channel}', { channel: 'Apple Pay' }));
   button.addEventListener('click', () => {
     ctx.showError();
     const session = new ApplePaySession(VERSION, {
@@ -32,7 +34,7 @@ export function mount(box, ctx) {
         await ctx.follow(p);
       } catch (e) {
         if (!p) session.completePayment({ status: ApplePaySession.STATUS_FAILURE });
-        ctx.showError(e.message);
+        await ctx.failed(e);
       }
     };
     session.begin();

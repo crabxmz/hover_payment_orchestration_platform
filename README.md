@@ -9,25 +9,32 @@ One small payments API in front of many payment channels. Take a payment, refund
 - **Card forms** that send the number straight to the channel, with installments and a choice of brand on dual-branded cards
 - **Recurring payments** and subscriptions with the token a channel returns; no card is stored
 - **Webhooks** to your own server: signed, retried, with a log
-- **Database:** 18 tables, on Postgres, or on SQLite for testing
+- **Database:** <!-- tables -->18<!-- /tables --> tables, on Postgres, or on SQLite for testing
 
 ## Start
 
+You need Node 22.18 or newer.
+
 ```sh
+git clone https://github.com/crabxmz/hover_payment_orchestration_platform
+cd hover_payment_orchestration_platform
 npm install
-cp .env.example .env      # set TEST_API_KEY: openssl rand -hex 24
-npm start
+echo "TEST_API_KEY=$(openssl rand -hex 24)" > .env      # all other settings: .env.example
+npm start                                               # http://localhost:8080
 ```
 
-Take a first payment with the simulator:
+Take a first payment with the simulator, in a second window in the same folder:
 
 ```sh
+export $(grep TEST_API_KEY .env)
 curl localhost:8080/v1/payments -H "Authorization: Bearer $TEST_API_KEY" \
   -d '{"amount": 1050, "currency": "USD", "description": "Order 7"}'
 ```
 
 Open the `checkout_url` from the answer, or pay without a browser by adding
 `"channel": "simulator", "payment_method": {"token": "sim_success"}`.
+
+Then [make yourself an account](#dashboard) and find the payment at `http://localhost:8080/dashboard`.
 
 ## Put the checkout into your own site
 
@@ -49,12 +56,16 @@ List your site in the platform's settings, or browsers will refuse to show it: `
 | `url` | The payment's `checkout_url` |
 | `accent` | Button color, e.g. `#2f6b4a` |
 | `hide-summary` | Leave out shop name, amount and description |
+| `lang` | Language of the checkout, e.g. `es`. Otherwise the browser's: English, Chinese, Spanish, Portuguese, French or German |
 
 | Event | When | `event.detail` |
 | --- | --- | --- |
-| `ready` | The form is shown | `payment` |
+| `ready` | The customer can pay now: at least one way to pay has started | `payment` |
 | `paid` | The payment succeeded or was authorized | `payment`, `status` |
-| `failed` | A try was declined; the customer can try again | `payment`, `message` |
+| `failed` | A try did not work; the customer can try again | `payment`, `message`, `reason`: `declined`, `channel_unavailable` or `not_sent` |
+| `invalid` | The form is not filled in correctly. Nothing was sent to the bank | `payment`, `message` |
+| `unknown` | The connection dropped after paying, so nobody knows yet. The checkout locks itself, asks again, and then sends one of the other events | `payment` |
+| `unavailable` | No way to pay works right now. The checkout offers to try again | `payment` |
 | `processing` | The bank has not decided yet | `payment` |
 | `canceled` | The payment was canceled | `payment` |
 | `reopened` | You released an authorization and kept the checkout open; it was `paid`, now it is not | `payment` |
@@ -63,9 +74,10 @@ List your site in the platform's settings, or browsers will refuse to show it: `
 It is a standard custom element without dependencies, so it works in plain HTML, Vue and Svelte as is, and in React 19 (`<hover-checkout url={url} onpaid={...} />`; in older versions, add the listener through a ref). It grows with its content. Card details stay in the channel's own frame and never touch your page.
 
 - **Set `return_url` on the payment.** Channels with a page of their own, and some bank checks, take over the whole tab. Afterwards the customer lands on `return_url` with `?payment=<id>`.
+- **One order, one payment.** Store the payment's id with your order, and use the same payment when the page is reloaded, opened twice or left and opened again. Create another one only after the first is `canceled` with nothing collected. Send `order_id` and an `Idempotency-Key`, so that a repeated request cannot make a second payment. A customer whose connection dropped may have paid already: a new payment for the same order is how people get charged twice.
 - **Never ship on the `paid` event alone.** Anyone can fake it in their own browser. Ask `GET /v1/payments/:id` from your server first.
 
-`examples/shop.ts` is a complete shop in one file: start the platform with `EMBED_ORIGINS=http://localhost:4000 npm start`, then run `npm run example`.
+`examples/shop.ts` is a complete shop in one file, including `paymentFor(order)`, which does the above: start the platform with `EMBED_ORIGINS=http://localhost:4000 npm start`, then run `npm run example`.
 
 ## Dashboard
 
@@ -78,9 +90,9 @@ npm run staff -- ana@example.com --name "Ana Silva" --role admin --live --money
 In Docker, run `node src/staff-cli.ts` with the same arguments inside the container. After that, admins add everyone else under *Staff* at `/dashboard`.
 
 - **Overview:** what needs you today, including channels in trouble, payments without an answer and [money that came after all](#money-that-came-after-all), approval rate, payments saved by switching channel, and how fast each channel answers.
-- **Payments:** the full story of each one: every request to a channel and how long it took, every switch and why, captures, refunds, chargebacks and who did what. Refund, capture or release from here. Search by order number or description, also in part, filter by date, and download the list as CSV. Every payment has its own address, to send to a colleague.
-- **Subscriptions:** what runs, what was not paid and why. Cancel now or when the paid period ends.
-- **Chargebacks:** the deadline, what helps with this reason, and your answer with documents. Every answer is logged.
+- **Payments:** the full story of each one: every request to a channel and how long it took, every switch and why, captures, refunds, chargebacks and who did what. Refund, capture or release from here. Search by order number or description, also in part, filter by date, and download the list as CSV: complete, however long, and checked against its totals. If the answer to a refund or capture gets lost, the page finds out what happened before you can do it again, also after a reload or in another browser. Every payment has its own address, to send to a colleague.
+- **Subscriptions:** what runs, what was not paid and why. Ask your server to send the customer the [payment link](#recurring-payments) of an unpaid bill. Cancel now or when the paid period ends.
+- **Chargebacks:** all of them, the most urgent first, with search by case, payment or order number; the deadline, what helps with this reason, and your answer with documents. Every answer is logged.
 - **Settlements:** import a [settlement file](#settlement-files) and see what does not match.
 - **Routing:** drag rules into order and channels onto them, or use the arrow keys. Split traffic, switch a rule off, set fees and fallback. *Test a payment* shows where a payment would go under the rules on screen, before you save, and why each earlier rule let it pass.
 - **Channels:** see how each one does right now and which keys a new one needs, *Test* the connection, and see if its webhooks reach you. Switch a channel off for new payments, limit it to some currencies and billing countries, or allow installments. This counts everywhere, also when a request names the channel. Refunds and running payments are not affected.
@@ -94,6 +106,8 @@ In Docker, run `node src/staff-cli.ts` with the same arguments inside the contai
 | Viewer | Sees every page; can test a payment |
 | Editor | Also changes routing and channels |
 | Admin | Also manages staff and webhooks |
+
+All dates and times are in UTC, on every page, in the filters and in the export.
 
 Two permissions are separate from the role:
 
@@ -143,7 +157,7 @@ Set your rules with `PUT /v1/routing`. The first rule that matches decides:
 | `split` | Divides payments between routes by `weight`. A payment always stays in its group |
 | `three_d_secure` | For cards: `automatic` (the bank decides), `challenge` (always [ask](#3d-secure)) or `after_decline`. Also in `default` |
 | `strategy` | `order` (as written) or `smart` |
-| `costs` | What each channel charges; used by `smart` |
+| `costs` | What each channel charges; used by `smart`. `percent`, and `fixed` with an amount for each currency that has one |
 | `max_attempts` | Channels to try per payment, default 3 |
 | `explore` | Percentage of `smart` payments sent to another healthy channel to keep its numbers current, default 5 |
 | `checkout` | `best`: the customer sees one card option, chosen by routing, next to PayPal, wallets and so on. `all`: every channel. Default `best` |
@@ -242,11 +256,13 @@ Send your key as `Authorization: Bearer <key>`. As with Stripe, the key decides 
 
 Fields for `POST /v1/payments`: `amount`, `currency`, `capture_method` (`automatic` for a sale, `manual` to authorize now and capture later), `order_id` (your own number, to search by), `expires_at` (Unix seconds; the checkout closes then), `max_installments` (at checkout), `recurring` (`first` or `repeat`), `three_d_secure` (outranks the routing rule), `channels` (limit the choice at checkout), `description`, `country`, `customer` (`email`, `first_name`, `last_name`, `document`), `metadata`, `routing_data`, `return_url`.
 
-**Status:** `requires_payment_method`, `processing`, `requires_action`, `authorized`, `succeeded`, `canceled`. A decline answers HTTP 402 and puts the payment back to `requires_payment_method`, so the customer can try again. Refunds show in `amount_refunded`, which includes pending ones.
+**Status:** `requires_payment_method`, `processing`, `requires_action`, `authorized`, `succeeded`, `canceled`. A decline answers HTTP 402 and puts the payment back to `requires_payment_method`, so the customer can try again. Refunds show in `amount_refunded` once the channel has confirmed them. Until then they are in `amount_refund_pending`; that part is reserved and cannot be refunded again.
 
 **Retries:** send an `Idempotency-Key` with every POST. Repeating the request returns the first answer for 24 hours. If a payment was created but could not be paid, the error holds it as `error.payment`.
 
 **At checkout,** a customer can have 10 cards declined per payment and day, so that nobody can test stolen cards on your link. Customers read plain words for a decline, never that a card was reported stolen; the full reason is in `last_error` and the dashboard.
+
+**The receipt** at the same link says what really happened to the money: reserved, charged, released, refunded or still on its way back. Set `MERCHANT_CONTACT`, and it also says where to ask.
 
 ### Card details
 
@@ -260,7 +276,7 @@ The customer types the card on your checkout page, and the number goes from the 
 | Simulator | A made-up card form for testing. Use only its test cards |
 
 - **Dual-branded cards** (such as Cartes Bancaires with Visa): the customer picks the brand, as EU rules ask. With your own token, send `payment_method.network`.
-- **Installments:** allow them for the channel, then set `max_installments` on the payment. The channel says which plans the card gets. With your own token, send `payment_method.installments`. At Stripe, asking for the plans uses the token up; make a new one for the payment.
+- **Installments:** allow them for the channel, then set `max_installments` on the payment. The channel says which plans the card gets. With your own token, send `payment_method.installments`. At Stripe, asking for the plans uses the token up; make a new one for the payment. The customer sees price, fee and total before paying, and again on the receipt (`installment_plan`). Where the channel names no amounts, as Stripe, the checkout says that the bank decides.
 
 This usually means the short PCI questionnaire (SAQ A), but your acquirer decides that. Not legal advice.
 
@@ -326,9 +342,11 @@ Send the customer to the `checkout_url` in the answer. Or start at once from a t
 - **Stolen card, or the bank wants the customer:** not tried again. The customer has 9 days to pay with another card at the `checkout_url` of `latest_payment`, and the new card is used from then on.
 - **The channel is down or switched off:** tried again every hour, and not counted against the customer.
 - **After an outage** of ours, each subscription is charged once, not once for every missed period.
+- **The customer can cancel** at the link of any payment of the subscription, which shows the next date, too: it then ends with the period that is paid for. Not offered with `max_charges`. If you have a page of your own for this, set `SUBSCRIPTION_MANAGE_URL`, and the receipt leads there instead.
+- **Sending the payment link:** staff can ask for it under *Subscriptions*. Your server then gets `subscription.payment_link_requested` with the `payment`; read its `checkout_url` with `GET /v1/payments/:id` and send it to the customer. Staff never see the link.
 - **When it ends,** the token is erased here and at the channel.
 
-The token is shown only to your API key, never in events, webhooks or the dashboard. Many countries also want you to announce renewals and offer an easy way to cancel; that part is yours.
+The token is shown only to your API key, never in events, webhooks or the dashboard. Many countries also want you to announce renewals; that part is yours.
 
 ## Webhooks to your server
 
@@ -374,6 +392,7 @@ It runs against the channel's real sandbox. Where the channel has test tokens (S
 
 ## Channels
 
+<!-- channels: made by npm run facts from docs/channels.json -->
 | Channel | Customer pays on | Needs on the payment | Capture later | Chargebacks reported | Tested against the real sandbox |
 | --- | --- | --- | --- | --- | --- |
 | Stripe | our checkout | | yes; in parts if enabled | yes | **card form, 3D Secure, decline, authorize, capture, cancel, refund, chargeback, brand choice, installments (JPY), recurring, subscriptions** in BRL, USD, CNY; event messages replayed into the webhook handler; also Bancontact, EPS, KakaoPay, Naver Pay, PAYCO, Samsung Pay and WeChat Pay |
@@ -396,6 +415,7 @@ It runs against the channel's real sandbox. Where the channel has test tokens (S
 | Flutterwave | its page | `customer.email` | | | login only |
 | Apple Pay | our checkout, charged by Stripe or Yuno | | as the acquirer | as the acquirer | login only |
 | Google Pay | our checkout, charged by Stripe | | as Stripe | as Stripe | **payment, decline and refund** with Stripe's test token; not yet with a real wallet |
+<!-- /channels -->
 
 "Login only" means the real server refused a made-up key as expected. The payment calls were tested against stand-ins of our own (`test/providers.ts`), so run `npm run verify` with your keys before you rely on a channel.
 
@@ -452,7 +472,7 @@ src/core/       payments, refunds, disputes, webhooks: the rules, once; routing.
 src/app.ts      HTTP API and checkout endpoints
 src/db.ts       SQLite and Postgres
 public/         the checkout page and the dashboard; channels/ holds plugins, one shared by all hosted pages
-site/           the product website: static files, ready for any web host
+site/           the product website: static files, ready for any web host. It and this file get their claims from docs/channels.json and the code: npm run facts
 ```
 
 - **An unanswered request is never treated as a failure.** After a timeout the payment stays `processing` and a refund stays `pending`, with its amount reserved, until the channel says what happened.
@@ -466,6 +486,8 @@ To add a channel, see [docs/adding-a-channel.md](docs/adding-a-channel.md).
 
 `test/scenarios.test.ts` puts every hosted-page channel through the same bad day: triple webhooks, forged webhooks, webhooks that never come, customers who go back or switch channel, declines, outages, rate limits, partial and excess refunds, lost refund replies, and chargebacks.
 
+`npm run test:review` plays what goes wrong between a server and a person: the answer to a payment or refund gets lost, somebody reloads, opens a second tab or the dialog again, a channel's form does not load, a refund waits for the bank, a list is longer than a page. It compares what the screen says with what the server knows, each finding of our product review by its number. `npm run test:review -- 01 02` runs only some.
+
 `npm run test:e2e` runs a drone shop in Brazil through a whole sale, in BRL, USD and CNY: card declined at Stripe, 3D Secure at Checkout.com, authorized, released, Google Pay in the same checkout, captured, partly taken back by the bank, and the rest refunded. The acquirers are stand-ins that keep their own books, which must agree with ours.
 
 `npm run test:visual` uses the dashboard and the checkout in a real browser, on a computer and a phone: it drags rules and channels, captures, refunds, answers a chargeback, imports a file and pays with a dual-branded card. On every page it checks that nothing overflows, overlaps, is cut off, too pale to read or without a name for screen readers, and compares it with the picture in `test/visual/baseline`. After a change you meant to make, run `npm run test:visual -- --update` and look at the pictures before you commit them.
@@ -474,6 +496,7 @@ To add a channel, see [docs/adding-a-channel.md](docs/adding-a-channel.md).
 npm run typecheck
 npm test
 npm run test:visual     # needs Chrome
+npm run test:review     # needs Chrome
 npm run test:e2e        # needs Chrome
 TEST_DATABASE_URL=postgres://user:password@localhost/hover_test npm test
 ```

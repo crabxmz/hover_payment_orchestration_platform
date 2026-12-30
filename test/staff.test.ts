@@ -227,5 +227,5 @@ test('changes are described in words', () => {
   const x = set([rule('1'), rule('2'), rule('3')]);
   assert.deepEqual(describeChanges(x, set([{ route: ['a'], when: { currency: ['EUR'], country: ['DE'] }, name: '1' }, rule('2'), rule('3')])), []);
   assert.deepEqual(describeChanges(x, set([rule('3'), rule('1', { route: ['b'] }), rule('4')], { max_attempts: 2, checkout: 'best' })), ['Rule "1" changed', 'Rule "4" added', 'Rule "2" deleted', 'Order of rules changed', 'Channels to try per payment: 3 to 2', 'Checkout now shows one card option']);
-  assert.deepEqual(describeChanges(DEFAULT_RULES, set([], { costs: { a: { percent: 1 } }, default: { route: ['a'] }, checkout: 'best' })), ['Route for all other payments changed', 'Channel fees changed']);
+  assert.deepEqual(describeChanges(DEFAULT_RULES, set([], { costs: { a: { percent: 1 } }, default: { route: ['a'] }, checkout: 'best' })), ['Route for all other payments changed', 'Fee of a: 0% to 1%']);
 });

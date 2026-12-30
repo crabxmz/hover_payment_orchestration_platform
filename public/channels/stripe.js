@@ -1,12 +1,12 @@
 import { cardForm, problem } from '../card.js';
-import { loadScript } from '../pay.js';
+import { loadScript, t } from '../pay.js';
 
 // Two tabs: our card form with Stripe's fields in it, and Stripe's own element for the many other ways to pay.
 const STYLE = { base: { fontSize: '16px', color: '#17233a', fontFamily: 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif', '::placeholder': { color: '#5b667a' } }, invalid: { color: '#b3261e' } };
 
 export async function mount(box, ctx) {
   await loadScript('https://js.stripe.com/v3/'); // Stripe requires loading it from their domain
-  const stripe = window.Stripe(ctx.config.publishable_key);
+  const stripe = window.Stripe(ctx.config.publishable_key, { locale: document.documentElement.lang.startsWith('zh') ? 'zh' : document.documentElement.lang.startsWith('pt') ? 'pt-BR' : document.documentElement.lang });
   const next = async ({ client_secret }) => {
     const { error } = await stripe.handleNextAction({ clientSecret: client_secret });
     if (error) throw new Error(error.message);
@@ -24,7 +24,7 @@ export async function mount(box, ctx) {
     await made[id];
   }
   for (const [id, text] of [['card', 'Card'], ['other', 'Other ways to pay']]) {
-    const b = Object.assign(document.createElement('button'), { type: 'button', textContent: text, onclick: () => (ctx.showError(), show(id)).catch((e) => ctx.showError(e.message)) });
+    const b = Object.assign(document.createElement('button'), { type: 'button', textContent: t(text), onclick: () => (ctx.showError(), show(id)).catch((e) => ctx.showError(e.message)) });
     b.setAttribute('role', 'tab');
     b.dataset.id = id;
     tabs.append(b);
@@ -89,7 +89,7 @@ export async function mount(box, ctx) {
     return {
       async submit() {
         const checked = await elements.submit();
-        if (checked.error) throw new Error(checked.error.message);
+        if (checked.error) throw problem(checked.error.message);
         const { error, confirmationToken } = await stripe.createConfirmationToken({ elements, params: { return_url: location.href } });
         if (error) throw new Error(error.message);
         return ctx.follow(await ctx.confirm({ token: confirmationToken.id }), next);

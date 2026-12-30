@@ -145,7 +145,7 @@ describe('platform', () => {
     assert.equal(by('refund.created').actor.email, clerk.email);
     assert.equal(by('dispute.evidence_submitted').data.evidence.text, 'Delivered on 3 May');
     assert.deepEqual(seen.timeline.slice(0, 4).map((e: any) => e.operation ?? e.type), ['payment.created', 'pay', 'payment.succeeded', 'dispute.created'], 'in order');
-    const listed = (await viewer.call('GET', '/dashboard/disputes')).body.data.find((x: any) => x.id === d.id);
+    const listed = (await viewer.call('GET', `/dashboard/disputes?search=${p.id}`)).body.data.find((x: any) => x.id === d.id);
     assert.deepEqual([listed.status, listed.defence.length, listed.defence[0].actor.email], ['under_review', 1, clerk.email]);
 
     const found = (await viewer.call('GET', `/dashboard/payments?search=${p.id}`)).body.data;

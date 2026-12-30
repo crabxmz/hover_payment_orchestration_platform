@@ -14,8 +14,10 @@
     "staff": "node --env-file-if-exists=.env src/staff-cli.ts",
     "test:visual": "node test/visual/run.ts",
     "test:e2e": "node test/e2e/drones.ts",
+    "test:review": "node test/review/run.ts",
     "demo": "node test/visual/demo.ts",
     "example": "node --env-file-if-exists=.env examples/shop.ts",
+    "facts": "node scripts/facts.ts",
     "typecheck": "tsc",
     "test": "node --test --test-concurrency=1 'test/*.test.ts'"
   },
