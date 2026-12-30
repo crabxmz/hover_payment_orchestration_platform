@@ -64,12 +64,12 @@ List your site in the platform's settings, or browsers will refuse to show it: `
 | `paid` | The payment succeeded or was authorized | `payment`, `status` |
 | `failed` | A try did not work; the customer can try again | `payment`, `message`, `reason`: `declined`, `channel_unavailable` or `not_sent` |
 | `invalid` | The form is not filled in correctly. Nothing was sent to the bank | `payment`, `message` |
-| `unknown` | The connection dropped after paying, so nobody knows yet. The checkout locks itself, asks again, and then sends one of the other events | `payment` |
+| `unknown` | The customer pressed pay and no answer came: the connection dropped, or the bank takes more than ten seconds. The checkout locks itself, asks again, and then sends one of the other events | `payment` |
 | `unavailable` | No way to pay works right now. The checkout offers to try again | `payment` |
 | `processing` | The bank has not decided yet | `payment` |
 | `canceled` | The payment was canceled | `payment` |
 | `reopened` | You released an authorization and kept the checkout open; it was `paid`, now it is not | `payment` |
-| `error` | The checkout could not be shown | `message` |
+| `error` | The checkout could not be shown. The customer sees a link to its own page instead | `message` |
 
 It is a standard custom element without dependencies, so it works in plain HTML, Vue and Svelte as is, and in React 19 (`<hover-checkout url={url} onpaid={...} />`; in older versions, add the listener through a ref). It grows with its content. Card details stay in the channel's own frame and never touch your page.
 
@@ -90,8 +90,8 @@ npm run staff -- ana@example.com --name "Ana Silva" --role admin --live --money
 In Docker, run `node src/staff-cli.ts` with the same arguments inside the container. After that, admins add everyone else under *Staff* at `/dashboard`.
 
 - **Overview:** what needs you today, including channels in trouble, payments without an answer and [money that came after all](#money-that-came-after-all), approval rate, payments saved by switching channel, and how fast each channel answers.
-- **Payments:** the full story of each one: every request to a channel and how long it took, every switch and why, captures, refunds, chargebacks and who did what. Refund, capture or release from here. Search by order number or description, also in part, filter by date, and download the list as CSV: complete, however long, and checked against its totals. If the answer to a refund or capture gets lost, the page finds out what happened before you can do it again, also after a reload or in another browser. Every payment has its own address, to send to a colleague.
-- **Subscriptions:** what runs, what was not paid and why. Ask your server to send the customer the [payment link](#recurring-payments) of an unpaid bill. Cancel now or when the paid period ends.
+- **Payments:** the full story of each one: every request to a channel and how long it took, every switch and why, captures, refunds, chargebacks and who did what. Refund, capture or release from here; what a channel has only accepted shows as pending until it is confirmed. A refund that failed stays on the overview until you refund again or mark it as paid back another way. Search by order number or description, also in part, filter by date, and download the list as CSV: complete, however long, and checked against its totals. If the answer to a refund or capture gets lost, the page finds out what happened before you can do it again, also after a reload or in another browser. Every payment has its own address, to send to a colleague.
+- **Subscriptions:** what runs, what was not paid and why, with search by description or ID. Ask your server to send the customer the [payment link](#recurring-payments) of an unpaid bill. Cancel now or when the paid period ends.
 - **Chargebacks:** all of them, the most urgent first, with search by case, payment or order number; the deadline, what helps with this reason, and your answer with documents. Every answer is logged.
 - **Settlements:** import a [settlement file](#settlement-files) and see what does not match.
 - **Routing:** drag rules into order and channels onto them, or use the arrow keys. Split traffic, switch a rule off, set fees and fallback. *Test a payment* shows where a payment would go under the rules on screen, before you save, and why each earlier rule let it pass.
@@ -250,13 +250,15 @@ Send your key as `Authorization: Bearer <key>`. As with Stripe, the key decides 
 | `GET /v1/settlements`, `/:id`, `DELETE /:id` | Imported settlement files and what does not match |
 | `POST /v1/settlements` | Import one: `channel`, `name`, `content`, optional `mapping`. `dry_run: true` only reads it |
 | `GET /v1/policies` | [Policy updates](#policy-updates), those that touch you first |
-| `GET /v1/{payments,refunds,disputes,events}` | List, newest first: `status` and `order_id` (payments), `payment` (refunds, disputes), `limit`, `starting_after` (older), `ending_before` (newer). Add `/:id` for one |
+| `GET /v1/{payments,refunds,disputes,events}` | List, newest first: `status` and `order_id` (payments), `payment` (refunds, disputes), `limit`, `starting_after` (older), `ending_before` (newer). Add `/:id` for one. Every list says `has_more` when there is more |
 | `GET /v1/channels` | What is switched on, what it can do, and its webhook URL |
 | `POST /v1/channels/:id/verify` | Check a channel against its sandbox |
 
 Fields for `POST /v1/payments`: `amount`, `currency`, `capture_method` (`automatic` for a sale, `manual` to authorize now and capture later), `order_id` (your own number, to search by), `expires_at` (Unix seconds; the checkout closes then), `max_installments` (at checkout), `recurring` (`first` or `repeat`), `three_d_secure` (outranks the routing rule), `channels` (limit the choice at checkout), `description`, `country`, `customer` (`email`, `first_name`, `last_name`, `document`), `metadata`, `routing_data`, `return_url`.
 
 **Status:** `requires_payment_method`, `processing`, `requires_action`, `authorized`, `succeeded`, `canceled`. A decline answers HTTP 402 and puts the payment back to `requires_payment_method`, so the customer can try again. Refunds show in `amount_refunded` once the channel has confirmed them. Until then they are in `amount_refund_pending`; that part is reserved and cannot be refunded again.
+
+**Accepted is not done:** some channels, among them Adyen and Checkout.com, only accept a capture or cancellation and confirm it later. Until then `pending_operation` is `capture` or `void`, and `amount_captured` stays as it was. Ship when `payment.succeeded` or `payment.partially_captured` arrives. If the channel says no after all, you get `payment.capture_failed` or `payment.void_failed`, with the reason in `operation_error`.
 
 **Retries:** send an `Idempotency-Key` with every POST. Repeating the request returns the first answer for 24 hours. If a payment was created but could not be paid, the error holds it as `error.payment`.
 
@@ -292,9 +294,44 @@ By default the bank decides whether the customer must confirm a card payment. Yo
 
 `POST /v1/payments/:id/void` with `{"keep_open": true}` gives an authorized amount back without ending the payment. The same `checkout_url` works again, and a checkout page that is still open notices by itself and lets the customer pay another way. Only before the first capture. Some channels, such as Checkout.com, confirm the release by webhook a moment later; until then nothing can be captured or paid. The event is `payment.reopened`.
 
+### Errors
+
+Every error is `{"error": {"code", "message"}}`, some with more fields. Decide by `code`; `message` is for people.
+
+| `code` | HTTP | What it means for you |
+| --- | --- | --- |
+| `invalid_request` | 400 | Something in the request is wrong; `param` says what |
+| `invalid_state` | 400 | The payment is not in a state that allows this; see `current_status` |
+| `amount_too_large` | 400 | More than what is left to capture or refund |
+| `not_supported` | 400 | The channel cannot do this |
+| `no_route` | 400 | No channel can take this payment |
+| `three_d_secure_unavailable` | 400 | A 3D Secure check is needed and this channel cannot ask for one |
+| `expired` | 400 | The payment is past its `expires_at` |
+| `channel_rejected_request` | 400 | The channel found a fault in the request; see `channel_code` |
+| `invalid_webhook` | 400 | To a channel: its message was not signed as it should be |
+| `declined` | 402 | The bank said no. The customer can try again |
+| `unauthorized` | 401 | The API key is missing or wrong |
+| `not_found` | 404 | There is no such thing in this mode |
+| `method_not_allowed` | 405 | The address exists, but not for this method |
+| `already_exists`, `already_imported` | 409 | It is there already: the webhook address, or the settlement file |
+| `attempt_in_progress` | 409 | The customer is still busy with an earlier try |
+| `channel_not_configured` | 409 | The channel of this payment is no longer connected |
+| `conflict` | 409 | Somebody else changed the same thing at the same moment. Read it again |
+| `dispute_open` | 409 | A chargeback is open over this money. See [below](#refunds-and-open-chargebacks) |
+| `manual_check_needed` | 409 | Nobody can say if this refund was made. Look it up at the channel |
+| `operation_in_progress` | 409 | An earlier capture or cancellation is not finished |
+| `request_in_progress` | 409 | The first request with this `Idempotency-Key` is still running. Ask again in a moment |
+| `outcome_unknown` | 409, 502 | It may have happened. Look it up before you repeat it |
+| `too_large` | 413 | The request body is too large |
+| `too_many_tries` | 429 | Too many cards were declined for this payment |
+| `internal_error` | 500 | Our fault. Repeat it with the same `Idempotency-Key` |
+| `channel_unavailable`, `channel_auth_failed` | 502 | The channel does not answer, or refuses your keys |
+
+Only the dashboard sees `signed_out`, `wrong_password`, `link_expired`, `forbidden`, `out_of_date` (the page was older than the payment), `just_asked` and `nobody_listens` (about sending a payment link).
+
 ### Money the bank takes back
 
-When you lose a chargeback, the bank takes the money. It shows in `amount_returned`, with the event `fund_return.created`, and counts like a refund: only what is left can still be refunded, so the customer is not paid twice. If the chargeback is won after all, the amount comes back with `fund_return.reversed`.
+When you lose a chargeback, the bank takes the money. It shows in `amount_returned`, with the event `fund_return.created`, and counts like a refund: only what is left can still be refunded, so the customer is not paid twice. If the chargeback is won after all, the amount comes back with `fund_return.reversed`. The same happens when a bank confirms a capture and refuses it afterwards; the `reason` is then `capture_failed`.
 
 Lost chargebacks are counted by themselves for channels that report them. For any other return, such as one your acquirer tells you about by letter, record it with `POST /v1/payments/:id/returns`. The `reference` counts once, so repeating the call is safe.
 
@@ -365,14 +402,29 @@ function fromHover(header, body, secret) {
 // fromHover(req.headers['hover-signature'], body, process.env.HOVER_WEBHOOK_SECRET)
 ```
 
+These are the events you can choose from:
+
+<!-- events -->
+- `payment.created`, `payment.requires_action`, `payment.processing`, `payment.authorized`, `payment.partially_captured`, `payment.succeeded`, `payment.failed`, `payment.reopened`, `payment.canceled`, `payment.capture_failed`, `payment.void_failed`
+- `refund.created`, `refund.succeeded`, `refund.failed`, `refund.settled_elsewhere`
+- `fund_return.created`, `fund_return.reversed`
+- `dispute.created`, `dispute.updated`, `dispute.evidence_saved`, `dispute.evidence_submitted`, `dispute.accepted`, `dispute.closed`
+- `attempt.approved_late`
+- `channel.unhealthy`, `channel.recovered`
+- `subscription.created`, `subscription.activated`, `subscription.renewed`, `subscription.payment_failed`, `subscription.payment_link_requested`, `subscription.updated`, `subscription.canceled`, `subscription.ended`
+<!-- /events -->
+
 - **Answer with a 2xx status within 10 seconds,** then do the work. Anything else is tried again for about three days, with growing pauses.
 - **A message can come twice or out of order.** Remember the event `id`, and read the payment from the API when the order matters.
 - **New secret:** for 24 hours messages carry both signatures, so you can switch without losing any.
+- **One address, one entry.** The same address twice would get everything twice, so it is refused.
 - **Addresses** must use `https://` and be on the public internet. On your own computer, `http://localhost` works too, as long as `BASE_URL` is on localhost.
 
 ## Settlement files
 
 Import the file a channel sends with a payout, under *Settlements* or with the API. Stripe (itemized payout reconciliation or balance change), Adyen (settlement detail report) and PayPal (settlement report) are recognised; for other CSV files you name the columns. Each line is matched to a payment or refund, and you see different amounts, payments missing from the file, and lines that are not yours. The same file is not taken twice.
+
+Nothing in a file is guessed. An amount its currency cannot have, such as 10.005 EUR, stops the import, and so does 1.234 EUR, which could mean either of two amounts. Dates count in UTC; one like 03/04/2026, which means different days in different countries, is left out, and the page says that missing payments may then go unnoticed.
 
 ## Policy updates
 
@@ -486,7 +538,7 @@ To add a channel, see [docs/adding-a-channel.md](docs/adding-a-channel.md).
 
 `test/scenarios.test.ts` puts every hosted-page channel through the same bad day: triple webhooks, forged webhooks, webhooks that never come, customers who go back or switch channel, declines, outages, rate limits, partial and excess refunds, lost refund replies, and chargebacks.
 
-`npm run test:review` plays what goes wrong between a server and a person: the answer to a payment or refund gets lost, somebody reloads, opens a second tab or the dialog again, a channel's form does not load, a refund waits for the bank, a list is longer than a page. It compares what the screen says with what the server knows, each finding of our product review by its number. `npm run test:review -- 01 02` runs only some.
+`npm run test:review` plays what goes wrong between a server and a person: the answer to a payment or refund gets lost, somebody reloads, opens a second tab or the dialog again, a channel's form does not load, a refund waits for the bank, a list is longer than a page. It compares what the screen says with what the server knows, each finding of our product review by its number; from 21 on, the same kinds of mistake in other places. `npm run test:review -- 01 02` runs only some.
 
 `npm run test:e2e` runs a drone shop in Brazil through a whole sale, in BRL, USD and CNY: card declined at Stripe, 3D Secure at Checkout.com, authorized, released, Google Pay in the same checkout, captured, partly taken back by the bank, and the rest refunded. The acquirers are stand-ins that keep their own books, which must agree with ours.
 

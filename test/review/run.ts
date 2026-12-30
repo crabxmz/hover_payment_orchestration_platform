@@ -585,6 +585,321 @@ const checks: Record<string, () => Promise<void>> = {
     say('19', /卡号/.test(form) && !/Card number|Expiry date|Pay with/.test(form), `in a Chinese browser: "${form.slice(0, 70)}"`);
     await zh.context().close();
   },
+
+  // ------------------------------------------------------------------ the same kinds of mistake in other places
+
+  /** 04 again: accepted is not done. Many channels confirm a capture later, and some then say no. */
+  '21': async () => {
+    const ch: any = s.registry.get('simulator', 'test');
+    const real = ch.capture;
+    ch.capture = async ({ reference }: any) => ({ reference, status: 'processing' });
+    try {
+      const p = await paid({ capture_method: 'manual', description: 'Ships today' });
+      await visit(desk, `payments/${p.id}`);
+      await desk.locator('.head').getByRole('button', { name: 'Capture' }).click();
+      await submit(desk).click();
+      await desk.locator('dialog').waitFor({ state: 'detached' });
+      await desk.waitForTimeout(400);
+      const [badge, toast] = [await text(desk, '.head .badge'), await text(desk, '#toast')];
+      say('21', /capture/i.test(badge) && !/^captured$/i.test(toast), `nothing collected yet: the page says "${badge}", the message "${toast}"`);
+      say('21', (await read(p.id)).pending_operation === 'capture' && !(await desk.locator('.head').getByRole('button', { name: 'Capture' }).count()), 'the API names what is pending, and nobody is invited to capture again');
+      await s.service.handleEvent('simulator', 'test', { type: 'operation_failed', operation: 'capture', reference: (await read(p.id)).reference, error: { code: 'expired_auth', message: 'The authorization has expired' } } as any).catch(() => {});
+      await visit(desk, `payments/${p.id}`);
+      const told = (await s.get(`/v1/events?limit=100`)).body.data.filter((e: any) => /capture_failed/.test(e.type)).length;
+      say('21', /authorization has expired/.test(await text(desk, 'main')) && told > 0, `the channel then refuses the capture: the page ${/authorization has expired/.test(await text(desk, 'main')) ? 'says so' : 'says nothing'}, the shop's server hears ${told} event(s)`);
+    } finally {
+      ch.capture = real;
+    }
+  },
+
+  /** 01 again: a connection that hangs instead of breaking. */
+  '22': async () => {
+    const p = await make();
+    const page = await open({ width: 700 });
+    await page.goto(p.checkout_url);
+    await page.locator('.card-form input').first().waitFor();
+    await typeCard(page);
+    await page.route(/\/confirm$/, () => {}); // never answered
+    await page.locator('#submit').click();
+    const told = await page.getByText(/do not pay again/i).first().waitFor({ timeout: 14_000 }).then(() => true, () => false);
+    say('22', told, `no answer for 14 seconds: the customer reads ${told ? 'what is going on' : 'nothing'}`);
+    await page.context().close();
+  },
+
+  /** 07 again: a form that never finishes loading, and a checkout that never appears in the shop. */
+  '23': async () => {
+    const page = await open({ width: 700 });
+    await page.route(/channels\/simulator\.js/, () => {});
+    await page.goto((await make()).checkout_url);
+    say('23', await page.getByRole('button', { name: /try again/i }).waitFor({ timeout: 24_000 }).then(() => true, () => false), 'the form hangs while loading: there is a way on');
+    await page.context().close();
+    const p = await make();
+    const other = await open({ width: 700 });
+    hostPage = `<hover-checkout url="${p.checkout_url}"></hover-checkout><script src="${base}/assets/embed.js"></script>`;
+    await other.route(/\/pay\//, (r) => (r.request().frame().parentFrame() ? r.abort() : r.fallback()));
+    await other.goto(`http://localhost:${sitePort}/host`);
+    const link = other.locator('hover-checkout a');
+    const there = await link.waitFor({ timeout: 18_000 }).then(() => true, () => false);
+    say('23', there, `the frame does not load in the shop: the customer sees ${there ? `"${await other.locator('hover-checkout').innerText()}"` : 'an empty box'}`);
+    if (there) {
+      await link.click();
+      say('23', await other.locator('.card-form input').first().waitFor().then(() => true, () => false), 'and can pay on the full page');
+    }
+    await other.context().close();
+  },
+
+  /** 02 again: the answer to a change of settings gets lost. */
+  '24': async () => {
+    const page = await staffPage();
+    await visit(page, 'routing');
+    await page.getByLabel('Channels to try per payment').fill('4');
+    const on = async (r: any) => (r.request().method() === 'PUT' ? (await r.fetch(), r.abort('internetdisconnected')) : r.fallback());
+    await page.route(/\/v1\/routing$/, on);
+    await page.getByText('Save routing').click();
+    await page.waitForTimeout(700);
+    await page.unroute(/\/v1\/routing$/, on);
+    if (await page.locator('#save').isVisible()) await page.getByText('Save routing').click();
+    await page.waitForTimeout(700);
+    const left = await page.locator('#save').isVisible();
+    say('24', !left && (await s.get('/v1/routing')).body.max_attempts === 4, `routing was saved, the answer got lost: ${left ? `"${await text(page, '#save p')}"` : 'the page finds out'}`);
+    await page.evaluate(() => (window.onbeforeunload = null));
+    await visit(page, 'webhooks');
+    const lose = async (r: any) => (r.request().method() === 'POST' ? (await r.fetch(), r.abort('internetdisconnected')) : r.fallback());
+    await page.getByText('Add a webhook').click();
+    await page.getByLabel('Web address on your server').fill('https://twice.example.com/in');
+    await page.route(/\/v1\/webhook_endpoints$/, lose);
+    await submit(page).click();
+    await page.waitForTimeout(500);
+    await page.unroute(/\/v1\/webhook_endpoints$/, lose);
+    await submit(page).click();
+    await page.waitForTimeout(700);
+    const same = (await s.get('/v1/webhook_endpoints')).body.data.filter((e: any) => e.url.includes('twice'));
+    say('24', same.length === 1, `a webhook added again after a lost answer: ${same.length} of them, so the server hears everything ${same.length === 1 ? 'once' : 'twice'}`);
+    await page.context().close();
+  },
+
+  /** 08 again: saving one setting overwrites another that somebody else changed meanwhile. */
+  '25': async () => {
+    const page = await staffPage();
+    await visit(page, 'channels');
+    await page.getByRole('button', { name: 'Edit Simulator' }).click();
+    await s.put('/v1/channels/simulator', { countries: ['DE', 'FR'] });
+    await page.locator('dialog').getByLabel('Only these').first().check();
+    await page.locator('dialog').getByLabel('Currencies', { exact: true }).fill('EUR');
+    await page.keyboard.press('Enter');
+    await submit(page).click();
+    await page.locator('dialog').waitFor({ state: 'detached' });
+    const now = (await s.get('/v1/channels')).body.data.find((c: any) => c.id === 'simulator').settings;
+    say('25', now.currencies?.[0] === 'EUR' && now.countries?.length === 2, `one person limits currencies, another countries: left are ${JSON.stringify([now.currencies, now.countries])}`);
+    await s.put('/v1/channels/simulator', { countries: null, currencies: null });
+    await page.context().close();
+  },
+
+  /** 05, 09, 10 and 17 again, in settlement files. */
+  '26': async () => {
+    const mapping = { date: 'Date', reference: 'Order', type: 'Kind', gross: 'Amount', currency: 'Currency' };
+    const send = (rows: string[], name = 'f.csv') => s.post('/v1/settlements', { channel: 'simulator', name, mapping, content: ['Date;Order;Kind;Amount;Currency', ...rows].join('\n') });
+    for (const amount of ['10.005', '1.234']) {
+      const r = await send([`2026-12-01;x;sale;${amount};EUR`]);
+      say('26', r.status === 400, `${amount} EUR in a file: ${r.status === 400 ? 'refused' : `read as ${r.body.differences[0].found / 100}`}`);
+    }
+    const p = await paid({ order_id: 'undated' });
+    const r = await send([`someday;${p.id};sale;84;EUR`], 'undated.csv');
+    await visit(desk, `settlements/${r.body.id}`);
+    say('26', /date we can read/i.test(await text(desk, 'main')), 'a file without readable dates: the page says that missing payments cannot be found');
+    const many = await send(Array.from({ length: 620 }, (_, i) => `2020-01-01;stranger-${i};sale;1;EUR`), 'strangers.csv');
+    say('26', many.body.different === 620, `620 lines are not ours: it says ${many.body.different}`);
+    for (let i = 0; i < 103; i++) await send([`2020-01-01;s${i};sale;1;EUR`], `n${i}.csv`);
+    const list = (await s.get('/v1/settlements')).body;
+    await visit(desk, 'settlements');
+    const more = desk.getByRole('button', { name: 'Show older' });
+    for (let i = 0; i < 10 && (await more.count()) && (await more.isVisible()); i++) {
+      const n = await desk.locator('tbody tr').count();
+      await more.click();
+      await until(async () => (await desk.locator('tbody tr').count()) > n);
+    }
+    const seen = await desk.locator('tbody tr').count();
+    say('26', seen >= 105 && (list.has_more || list.data.length >= 105), `105 files: ${seen} on the page; the API returns ${list.data.length} and says has_more: ${list.has_more}`);
+    await s.db.run('DELETE FROM settlement_lines');
+    await s.db.run('DELETE FROM settlements');
+  },
+
+  /** 09 again: lists that end without saying so, and things nobody can look up. */
+  '27': async () => {
+    const sub = (await s.post('/v1/subscriptions', { amount: 1_000, currency: 'EUR', interval: 'day', description: 'Daily bread' })).body;
+    await s.post(`/v1/payments/${sub.latest_payment}/confirm`, { channel: 'simulator', payment_method: { token: 'sim_success.visa.credit.DE.4242' } });
+    const [row] = await s.db.all('SELECT * FROM payments WHERE id = ?', [sub.latest_payment]);
+    const cols = Object.keys(row!);
+    await s.db.batch(Array.from({ length: 130 }, (_, i) => ({ sql: `INSERT INTO payments (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`, params: cols.map((c) => (c === 'id' ? `pay_0001${String(i).padStart(10, '0')}bb` : row![c])) })));
+    await visit(desk, `subscriptions/${sub.id}`);
+    const older = desk.getByRole('button', { name: 'Show older' });
+    for (let i = 0; i < 10 && (await older.count()) && (await older.isVisible()); i++) {
+      const n = await desk.locator('tbody tr').count();
+      await older.click();
+      await until(async () => (await desk.locator('tbody tr').count()) > n);
+    }
+    say('27', (await desk.locator('tbody tr').count()) === 131, `131 payments of a daily subscription: ${await desk.locator('tbody tr').count()} can be seen`);
+    const api = (await s.get(`/v1/subscriptions/${sub.id}/payments`)).body;
+    say('27', api.has_more === true || api.data.length === 131, `the API returns ${api.data.length} and says has_more: ${api.has_more}`);
+    await s.db.run("DELETE FROM payments WHERE id LIKE 'pay_0001%bb'");
+    await visit(desk, 'subscriptions');
+    const box = desk.getByLabel('Search subscriptions');
+    if (await box.count()) {
+      await box.fill('daily');
+      await desk.keyboard.press('Enter');
+      await desk.waitForTimeout(500);
+    }
+    say('27', (await box.count()) > 0 && /Daily bread/.test(await text(desk, 'table')) && (await desk.locator('tbody tr').count()) === 1, 'a subscription can be found by name');
+    const hook = (await s.post('/v1/webhook_endpoints', { url: 'https://log.example.com/in', events: ['refund.failed'] })).body;
+    const [e] = await s.db.all('SELECT id FROM events LIMIT 1');
+    for (let i = 0; i < 40; i++) await s.db.run("INSERT INTO webhook_deliveries (id, livemode, endpoint_id, event_id, status, tries, next_try, created) VALUES (?, 0, ?, ?, 'failed', 9, 0, ?)", [`wd_rev${String(i).padStart(4, '0')}`, hook.id, e!.id, seconds()]).catch((x) => { throw new Error(`deliveries: ${x.message}`); });
+    await visit(desk, `webhooks/${hook.id}`);
+    if (await older.count()) (await older.click(), await desk.waitForTimeout(500));
+    say('27', (await desk.locator('tbody tr').count()) === 40, `40 webhook messages: ${await desk.locator('tbody tr').count()} can be seen`);
+    await s.db.run('DELETE FROM webhook_deliveries WHERE endpoint_id = ?', [hook.id]);
+    await s.db.run('DELETE FROM webhook_endpoints WHERE id = ?', [hook.id]);
+  },
+
+  /** 11 again: an alert that counts one thing and opens another. */
+  '28': async () => {
+    const ch: any = s.registry.get('simulator', 'test');
+    const real = ch.refund;
+    const fail = async (daysAgo: number, again: boolean, description: string) => {
+      const p = await paid({ description });
+      ch.refund = async ({ refundId }: any) => ({ reference: `f_${refundId}`, status: 'failed', error: { code: 'x', message: 'Account closed' } });
+      await s.post('/v1/refunds', { payment: p.id });
+      ch.refund = real;
+      await s.db.run('UPDATE refunds SET updated = updated - ?, created = created - ? WHERE payment_id = ?', [daysAgo * 86400, daysAgo * 86400 + 5, p.id]);
+      if (again) await s.post('/v1/refunds', { payment: p.id });
+    };
+    await s.db.run("DELETE FROM refunds WHERE status = 'failed'");
+    await fail(1, false, 'Still owed');
+    await fail(1, true, 'Made good since');
+    await fail(9, false, 'Owed for nine days');
+    await visit(desk, 'overview');
+    const alert = desk.locator('.todo button', { hasText: /refund/ });
+    const said = await alert.innerText();
+    await alert.click();
+    await desk.locator('h1', { hasText: 'Payments' }).waitFor();
+    await desk.waitForTimeout(500);
+    const list = (await text(desk, 'tbody')).match(/Still owed|Made good since|Owed for nine days/g) ?? [];
+    say('28', Number(/(\d+)/.exec(said)![1]) === list.length && list.length === 2, `the alert counts ${/(\d+)/.exec(said)![1]}, the list shows: ${list.join(', ')}`);
+  },
+
+  /** 16 again: what somebody typed or chose is gone. */
+  '29': async () => {
+    const p = await paid({}, 'sim_dispute.visa.credit.DE.4242');
+    await until(async () => (await s.get(`/v1/disputes?payment=${p.id}`)).body.data.length > 0);
+    const page = await staffPage();
+    await visit(page, 'chargebacks');
+    await page.getByRole('button', { name: 'Answer', exact: true }).first().click();
+    await page.getByLabel('Your side of the story').fill('Delivered on 3 December and signed for by the customer herself.');
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(300);
+    if (!(await page.locator('dialog[open]').count())) await page.getByRole('button', { name: 'Answer', exact: true }).first().click();
+    const kept = await page.getByLabel('Your side of the story').inputValue();
+    say('29', kept.startsWith('Delivered'), `a long answer, then Escape: ${kept ? 'it is still there' : 'the text is gone'}`);
+    await visit(page, 'payments');
+    await page.getByLabel(/^Show/).selectOption('succeeded');
+    await page.waitForTimeout(400);
+    await page.reload();
+    await page.locator('h1', { hasText: 'Payments' }).waitFor();
+    say('29', (await page.getByLabel(/^Show/).inputValue()) === 'succeeded', 'filters survive a reload');
+    await page.getByLabel(/^Show/).selectOption('');
+    // The session ends while someone is working on the rules.
+    const mail = `tmp${Date.now()}@example.com`;
+    const { token: t2 } = await new Staff(s.db).grant({ email: mail, name: 'Eva Lind', role: 'editor', money: false });
+    const eva = await open();
+    await eva.goto(`${base}/dashboard#invite=${t2}`);
+    await eva.getByLabel(/^Password/).fill('olive tree by the window');
+    await eva.getByText('Set password and sign in').click();
+    await eva.locator('h1', { hasText: 'Overview' }).waitFor();
+    await visit(eva, 'routing');
+    await eva.getByLabel('Channels to try per payment').fill('6');
+    await eva.context().clearCookies();
+    await eva.getByText('Save routing').click();
+    await eva.getByText('Your session has ended').waitFor();
+    await eva.getByLabel('Email').fill(mail);
+    await eva.getByLabel('Password').fill('olive tree by the window');
+    await eva.getByRole('button', { name: 'Sign in' }).click();
+    await eva.locator('main h1', { hasNotText: 'Sign in' }).waitFor();
+    if (!/routing/.test(eva.url())) await eva.locator('nav').getByRole('button', { name: 'Routing' }).click();
+    const value = await eva.getByLabel('Channels to try per payment').inputValue();
+    say('29', value === '6', `signed out in the middle of a change to routing: after signing in it is ${value === '6' ? 'still there' : 'gone'}`);
+    await eva.context().close();
+    await page.context().close();
+  },
+
+  /** 03 again, for staff and customers: gross is not net. */
+  '30': async () => {
+    const p = await paid();
+    await s.post('/v1/refunds', { payment: p.id, amount: 1_000 });
+    await visit(desk, 'overview');
+    const kpi = (await desk.locator('.kpi').first().innerText()).replace(/\s+/g, ' ');
+    say('30', /refunded/i.test(kpi), `the overview: "${kpi}"`);
+    const q = await paid();
+    await s.service.returnFunds((await s.db.all('SELECT * FROM payments WHERE id = ?', [q.id]))[0]!, { amount: 8_400, reference: `ret_${q.id}`, reason: 'bank_return' });
+    const page = await open({ width: 700 });
+    await page.goto(q.checkout_url);
+    await page.locator('#result').waitFor();
+    const t = (await text(page, '#result')).replace(/\s+/g, ' ');
+    say('30', /returned|gave|back/i.test(t), `the bank gave the money back: the customer reads "${t}"`);
+    await page.context().close();
+  },
+
+  /** 15 again: the first person at the dashboard. 12 again: dialogs that do not say whose money it is. */
+  '31': async () => {
+    const fresh = await start({ DATABASE_URL: ':memory:' });
+    const page = await open();
+    await page.goto(`${fresh.url}/dashboard`);
+    await page.getByLabel('Password').waitFor();
+    await page.waitForTimeout(400);
+    say('31', /npm run staff/.test(await text(page, 'main')), `nobody has an account yet: "${(await text(page, 'main')).replace(/\s+/g, ' ')}"`);
+    await page.context().close();
+    await fresh.stop();
+    const sub = (await s.post('/v1/subscriptions', { amount: 2_100, currency: 'EUR', interval: 'month', description: 'Herb box' })).body;
+    await visit(desk, `subscriptions/${sub.id}`);
+    await desk.getByRole('button', { name: 'Cancel subscription' }).click();
+    const d = (await text(desk, 'dialog')).replace(/\s+/g, ' ');
+    say('31', /Nightline/.test(d) && /Test mode/.test(d) && /Herb box/.test(d), `canceling a subscription: "${d.slice(0, 90)}"`);
+  },
+
+  /** 01 again, for the shop's server: we stopped in the middle of its request. */
+  '32': async () => {
+    const body = JSON.stringify({ amount: 100, currency: 'EUR' });
+    const ask = () => fetch(`${base}/v1/payments`, { method: 'POST', headers: { authorization: `Bearer ${KEY}`, 'idempotency-key': 'cut-short' }, body }).then((r) => r.json() as any);
+    await ask();
+    await s.db.run("UPDATE idempotency_keys SET status = NULL, response = NULL, created = created - 3600 WHERE id = 'test:cut-short'");
+    const { error } = await ask();
+    say('32', error?.code === 'outcome_unknown', `asked again an hour after a crash: "${error?.message}"`);
+  },
+
+  /** 13 and 19 again: every page on the smallest phone. */
+  '33': async () => {
+    const page = await staffPage({ width: 320, height: 640 });
+    const wide = () => page.evaluate(() => [document.documentElement.scrollWidth, ...[...document.querySelectorAll('button, input, select, h1, h2')].filter((e) => { const r = e.getBoundingClientRect(); let b = e.parentElement; while (b && !['auto', 'scroll'].includes(getComputedStyle(b).overflowX)) b = b.parentElement; return r.width && !b && (r.right > innerWidth + 1 || r.left < -1); }).map((e) => (e.getAttribute('aria-label') ?? e.textContent ?? '').slice(0, 30))]);
+    const bad: string[] = [];
+    for (const where of ['overview', 'payments', 'subscriptions', 'chargebacks', 'settlements', 'routing', 'channels', 'webhooks', 'policies', 'activity', 'staff']) {
+      await visit(page, where);
+      await page.waitForTimeout(150);
+      const [w, ...out] = await wide();
+      if (Number(w) > 320 || out.length) bad.push(`${where} (${w}px ${out.slice(0, 2).join(', ')})`);
+    }
+    say('33', !bad.length, `dashboard at 320px: ${bad.join('; ') || 'everything fits'}`);
+    await page.context().close();
+    const odd: string[] = [];
+    for (const locale of ['en-US', 'zh-CN', 'es-MX', 'pt-BR', 'fr-FR', 'de-DE']) {
+      const c = await open({ width: 320, height: 640, locale });
+      await c.goto((await make({ amount: 1_234_500, max_installments: 12 })).checkout_url);
+      await c.locator('.card-form input').first().waitFor();
+      await typeCard(c);
+      await c.locator('.card-form select').selectOption('12');
+      const w = await c.evaluate(() => document.documentElement.scrollWidth);
+      if (w > 320) odd.push(`${locale} ${w}px`);
+      await c.context().close();
+    }
+    say('33', !odd.length, `checkout at 320px, six languages: ${odd.join(', ') || 'fits'}`);
+  },
 };
 
 try {

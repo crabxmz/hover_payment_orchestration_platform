@@ -1,8 +1,9 @@
 import { readFile, writeFile } from 'node:fs/promises';
+import { WEBHOOK_EVENTS } from '../src/core/webhooks.ts';
 
 /**
- * What the website and the README claim about the product, made from what is true: the channel list in docs/channels.json
- * and the database schema. `npm run facts` writes it into both; test/facts.test.ts fails when they no longer agree.
+ * What the website and the README claim about the product, made from what is true: the channel list in docs/channels.json,
+ * the database schema and the list of webhook events. `npm run facts` writes it into both; test/facts.test.ts fails when they no longer agree.
  *
  * `sandbox` in the list says how far a channel was tried with the provider's real sandbox:
  *   payments  money moved, as far as money moves there     page  its payment page opened     login  only the login
@@ -32,6 +33,8 @@ export async function facts(): Promise<Record<string, string>> {
 
   let readme = put(await read('README.md'), 'channels', `\n${table}\n`);
   readme = put(readme, 'tables', tables);
+  const kinds = [...new Set(WEBHOOK_EVENTS.map((e) => e.split('.')[0]!))];
+  readme = put(readme, 'events', `\n${kinds.map((k) => `- ${WEBHOOK_EVENTS.filter((e) => e.startsWith(`${k}.`)).map((e) => `\`${e}\``).join(', ')}`).join('\n')}\n`);
   let site = put(await read('site/index.html'), 'proof', `\n${proof}\n`);
   for (const [k, v] of [['tables', tables], ['count', String(list.length)], ['sandboxed', String(tried.length)]] as const) site = put(site, k, v);
   site = put(site, 'channels', JSON.stringify(list.map((c) => [c.site, c.how, c.regions])), ['/* ', ' */']);

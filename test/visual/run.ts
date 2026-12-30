@@ -107,6 +107,7 @@ globalThis.Date = class extends RealDate {
   static override now = () => RealDate.now() + shift;
 } as DateConstructor;
 const { demo } = await import('./demo.ts');
+const { start } = await import('../helpers.ts');
 const shop = await demo();
 const browser = await chromium.launch({ ...(process.env.CHROME ? { executablePath: process.env.CHROME } : { channel: 'chrome' }), args: ['--no-sandbox', '--no-proxy-server', '--font-render-hinting=none', '--disable-lcd-text'] });
 const open = async (width = 1360, height = 900, locale = 'en-US') => {
@@ -304,6 +305,46 @@ try {
   await page.locator('dialog').getByRole('button', { name: 'Cancel payment' }).click();
   await page.getByText('Hold released by Ana Silva').waitFor();
   say((await shop.get(`/v1/payments/${held.id}`)).body.status === 'requires_payment_method', 'payment: hold released, checkout still open');
+
+  // A channel that only accepts a capture, then says no; and a refund that failed.
+  const sim: any = shop.registry.get('simulator', 'test');
+  const real = [sim.capture, sim.refund];
+  sim.capture = async ({ reference }: any) => ({ reference, status: 'processing' });
+  sim.refund = async ({ refundId }: any) => ({ reference: `f_${refundId}`, status: 'failed', error: { code: 'x', message: 'The account is closed' } });
+  const slow = (await shop.post('/v1/payments', { amount: 8_800, currency: 'EUR', country: 'US', description: 'Hedge cutter', capture_method: 'manual', channel: 'simulator', payment_method: { token: 'sim_success' } })).body;
+  await shop.post(`/v1/payments/${slow.id}/capture`);
+  await to(page, 'Payments');
+  await page.getByText('€88.00').click();
+  await page.getByText('Nothing is collected yet').waitFor();
+  await look(page, 'capture-pending');
+  await shop.service.handleEvent('simulator', 'test', { type: 'operation_failed', operation: 'capture', reference: slow.reference, error: { code: 'x', message: 'The hold has expired' } });
+  await to(page, 'Payments');
+  await page.getByText('€88.00').click();
+  await page.getByText('The capture did not work').waitFor();
+  await look(page, 'capture-failed');
+  const owed = (await shop.post('/v1/payments', { amount: 9_900, currency: 'EUR', country: 'US', description: 'Rain barrel', channel: 'simulator', payment_method: { token: 'sim_success' } })).body;
+  await shop.post('/v1/refunds', { payment: owed.id });
+  [sim.capture, sim.refund] = real;
+  await to(page, 'Overview');
+  await page.locator('.todo button', { hasText: 'refund that failed' }).click();
+  await page.getByText('Rain barrel').click();
+  await page.getByRole('button', { name: 'I paid it back another way' }).click();
+  await page.locator('dialog .about').waitFor();
+  await look(page, 'refund-paid-back');
+  await page.locator('dialog').getByRole('button', { name: 'It is paid back' }).click();
+  await page.getByText('Marked as paid back another way by Ana Silva').waitFor();
+  await to(page, 'Overview');
+  say(!(await page.locator('.todo', { hasText: 'refund that failed' }).count()), 'payment: a refund paid back another way is no longer asked for');
+  await to(page, 'Payments');
+  await page.getByRole('button', { name: 'Show all payments' }).click();
+  await page.getByText('Rain barrel').waitFor();
+
+  const fresh = await start({ DATABASE_URL: ':memory:' });
+  const first = await open();
+  await first.goto(`${fresh.url}/dashboard`);
+  await first.getByText('Nobody has an account yet').waitFor();
+  await look(first, 'first-run');
+  await fresh.stop();
 
   // -------------------------------------------------------------- without permission, and on a phone
   const viewer = await open();

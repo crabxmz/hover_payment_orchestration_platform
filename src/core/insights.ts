@@ -23,6 +23,18 @@ const RANK = "CASE WHEN d.status = 'needs_response' THEN 0 WHEN d.status = 'unde
 const DUE = 'COALESCE(d.evidence_due_by, 9999999999)';
 const FAILED = "(SELECT COALESCE(SUM(r.amount), 0) FROM refunds r WHERE r.payment_id = p.id AND r.status = 'failed') AS refund_failed";
 
+/**
+ * What needs a person. The overview counts with the same words that the payment filter uses, so a number there and the
+ * list behind it always agree.
+ */
+const NEEDS: Record<string, () => [sql: string, ...params: unknown[]]> = {
+  // Until a later refund went out or somebody said it was settled another way, however long ago it failed.
+  refund_owed: () => ["EXISTS (SELECT 1 FROM refunds r WHERE r.payment_id = p.id AND r.status = 'failed' AND r.settled IS NULL AND NOT EXISTS (SELECT 1 FROM refunds n WHERE n.payment_id = p.id AND n.status <> 'failed' AND n.id > r.id))"],
+  no_answer: () => ["((p.status = 'processing' AND p.updated < ?) OR (p.pending_op IS NOT NULL AND p.op_started < ?))", now() - 3600, now() - 3600],
+  late_new: () => ["EXISTS (SELECT 1 FROM attempts x WHERE x.payment_id = p.id AND x.code = 'late_approval' AND x.updated > ?)", now() - 7 * 86400],
+  operation_failed: () => ["p.op_error IS NOT NULL AND p.status IN ('authorized', 'requires_action')"],
+};
+
 export class Insights {
   db: Db;
   service: Service;
@@ -47,6 +59,7 @@ export class Insights {
     else if (q.status === 'switched') and('(SELECT COUNT(DISTINCT a.channel) FROM attempts a WHERE a.payment_id = p.id) > 1');
     else if (q.status === 'failed') and("p.status = 'requires_payment_method' AND p.attempt > 0");
     else if (q.status === 'late') and("EXISTS (SELECT 1 FROM attempts x WHERE x.payment_id = p.id AND x.code = 'late_approval')");
+    else if (q.status && NEEDS[q.status]) and(...NEEDS[q.status]!());
     else if (q.status) and('p.status = ?', q.status);
     if (q.channel) and('p.processor = ?', q.channel);
     if (q.search) {
@@ -111,8 +124,8 @@ export class Insights {
     const timeline = [
       ...events.map((e) => {
         const d = parse(e.data);
-        const { amount, amount_captured, amount_refunded, status, channel, installments, reason, last_error, evidence, reference, collected, attempt } = d;
-        return { id: e.id, at: Math.floor(madeAt(e.id) / 1000), type: e.type, actor: parse(e.actor), data: { amount, amount_captured, amount_refunded, status, channel, installments, reason, last_error, evidence, ...(e.type === 'attempt.approved_late' ? { reference, collected, attempt } : {}) } };
+        const { amount, amount_captured, amount_refunded, status, channel, installments, reason, last_error, operation_error, evidence, reference, collected, attempt } = d;
+        return { id: e.id, at: Math.floor(madeAt(e.id) / 1000), type: e.type, actor: parse(e.actor), data: { amount, amount_captured, amount_refunded, status, channel, installments, reason, last_error, operation_error, evidence, ...(e.type === 'attempt.approved_late' ? { reference, collected, attempt } : {}) } };
       }),
       ...calls.map((c) => ({ id: c.id, at: Number(c.at), type: 'channel.call', channel: c.channel, operation: c.operation, outcome: c.outcome, code: c.code, ms: c.ms })),
     ]
@@ -122,6 +135,7 @@ export class Insights {
     return {
       ...this.#payment(p),
       disputed: await this.service.disputed(p),
+      operation_since: p.pending_op ? p.op_started : null,
       attempts: attempts.data,
       captures: captures.data,
       refunds: refunds.map((r) => this.service.view('refunds', r)),
@@ -174,7 +188,11 @@ export class Insights {
     const live = Number(mode === 'live');
     // Whole days in UTC, today included: the same days as in the chart and in the payment filter.
     const since = Math.floor(now() / 86400) * 86400 - (days - 1) * 86400;
-    const [volume, daily, attempts, calls, disputes, due, stuck, late, bounced] = await Promise.all([
+    const needs = (status: string) => {
+      const { where, params } = this.#where(mode, { status });
+      return this.db.all(`SELECT COUNT(*) AS n FROM payments p WHERE ${where}`, params);
+    };
+    const [volume, daily, attempts, calls, disputes, due, stuck, late, bounced, undone, unpaid] = await Promise.all([
       this.db.all('SELECT currency, COUNT(*) AS n, SUM(amount_captured) AS captured, SUM(amount_refunded - refund_pending) AS refunded FROM payments WHERE livemode = ? AND amount_captured > 0 AND created >= ? GROUP BY currency ORDER BY n DESC', [live, since]),
       // Counted like the approval rate: only payments a channel or bank has decided. Someone who never paid was not refused.
       this.db.all(
@@ -188,9 +206,11 @@ export class Insights {
       this.db.all("SELECT channel, operation, outcome, ms FROM channel_calls WHERE livemode = ? AND at > ? AND operation IN ('pay', 'capture', 'refund') ORDER BY at DESC LIMIT ?", [live, since * 1000, MOST]),
       this.db.all('SELECT status, COUNT(*) AS n FROM disputes WHERE livemode = ? AND created > ? GROUP BY status', [live, since]),
       this.db.all("SELECT COUNT(*) AS n, MIN(evidence_due_by) AS first FROM disputes WHERE livemode = ? AND status = 'needs_response'", [live]),
-      this.db.all("SELECT COUNT(*) AS n FROM payments WHERE livemode = ? AND status = 'processing' AND updated < ?", [live, now() - 3600]),
-      this.db.all("SELECT COUNT(*) AS n FROM attempts WHERE livemode = ? AND code = 'late_approval' AND updated > ?", [live, now() - 7 * 86400]),
-      this.db.all("SELECT COUNT(DISTINCT payment_id) AS n FROM refunds WHERE livemode = ? AND status = 'failed' AND updated > ?", [live, now() - 7 * 86400]),
+      needs('no_answer'),
+      needs('late_new'),
+      needs('refund_owed'),
+      needs('operation_failed'),
+      this.db.all("SELECT COUNT(*) AS n FROM subscriptions WHERE livemode = ? AND status = 'past_due'", [live]),
     ]);
 
     const byPayment = new Map<string, Row[]>();
@@ -241,6 +261,8 @@ export class Insights {
       stuck: Number(stuck[0]!.n),
       late_approvals: Number(late[0]!.n),
       failed_refunds: Number(bounced[0]!.n),
+      failed_operations: Number(undone[0]!.n),
+      unpaid_subscriptions: Number(unpaid[0]!.n),
       from: since,
       until: now(),
       sample: MOST,

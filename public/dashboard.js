@@ -29,14 +29,14 @@ function toast(text) {
 async function api(method, path, body, more = {}) {
   let res;
   try {
-    res = await fetch(path, { method, headers: { 'x-hover-dashboard': mode, ...more, ...(body ? { 'content-type': 'application/json' } : {}) }, body: body && JSON.stringify(body) });
+    res = await fetch(path, { method, headers: { 'x-hover-dashboard': mode, ...more, ...(body ? { 'content-type': 'application/json' } : {}) }, body: body && JSON.stringify(body), signal: AbortSignal.timeout(method === 'GET' ? 30_000 : 120_000) }); // a connection can hang without ever breaking
   } catch {}
   const data = await res?.json().catch(() => undefined); // `null` is an answer too: nobody is signed in
   // `lost`: nobody can say what the server did. That is not a no.
   if (!res || (data === undefined && (res.ok || res.status >= 500))) throw Object.assign(new Error('The server cannot be reached. Check your connection and try again'), { lost: true });
   if (res.ok) return data;
   const e = Object.assign(new Error(data?.error?.message ?? `The server answered ${res.status}`), { code: data?.error?.code });
-  if (e.code === 'signed_out') login('Your session has ended. Sign in again.');
+  if (e.code === 'signed_out') (stash(), login('Your session has ended. Sign in again.'));
   throw e;
 }
 
@@ -145,7 +145,14 @@ function routeInput(route) {
   return box;
 }
 
-function openDialog(title, content, { done, submit, remove, keepOpen, back = 'Cancel' }) {
+/** `guard`: work goes into this one, so ask before throwing it away. True, or a function that says if there is any. */
+function openDialog(title, content, { done, submit, remove, keepOpen, back = 'Cancel', guard }) {
+  let touched = false;
+  const leave = () => {
+    const sending = form.querySelector('footer .btn:not(.plain)').disabled;
+    if (!sending && touched && (typeof guard === 'function' ? guard() : guard) && !confirm('Close this and lose what you entered?')) return;
+    d.close();
+  };
   const error = h('p', { class: 'bad', role: 'alert', hidden: true });
   const form = h('form', { novalidate: true, oninput: () => (error.hidden = true), onsubmit: async (e) => {
     e.preventDefault();
@@ -169,9 +176,10 @@ function openDialog(title, content, { done, submit, remove, keepOpen, back = 'Ca
     }
   } }, h('h2', {}, title), content, error, h('footer', {},
     remove && h('button', { type: 'button', class: 'text', onclick: () => (d.close(), remove()) }, 'Delete rule'),
-    h('button', { type: 'button', class: 'btn plain', onclick: () => d.close() }, keepOpen ? 'Close' : back),
+    h('button', { type: 'button', class: 'btn plain', onclick: leave }, keepOpen ? 'Close' : back),
     h('button', { class: 'btn' }, 'Done')));
-  const d = h('dialog', { 'aria-label': title, onclose: () => d.remove() }, form);
+  const d = h('dialog', { 'aria-label': title, onclose: () => d.remove(), oncancel: (e) => e.target === d && (e.preventDefault(), leave()), onkeydown: (e) => e.key === 'Escape' && (e.preventDefault(), leave()),
+    oninput: () => (touched = true), onchange: () => (touched = true), onclick: (e) => e.target.closest('button') && !e.target.closest('footer') && (touched = true) }, form);
   document.body.append(d);
   d.showModal();
   return {
@@ -247,6 +255,7 @@ function editRule(index) {
     labeled('Try the channels', strategy),
     askInput(rule),
   ], {
+    guard: true,
     remove: old && (() => {
       draft.rules.splice(index, 1);
       drawRouting();
@@ -296,7 +305,7 @@ function editDefault() {
     h('div', { class: 'options' }, kind(true, 'Every channel that can take the payment'), kind(false, 'Only these channels')), box,
     labeled('Try the channels', select([['smart', 'Best expected result first'], ['order', 'In the order written']], strategy, (v) => (strategy = v))),
     askInput(ask),
-  ], { done: drawRouting, submit: () => {
+  ], { guard: true, done: drawRouting, submit: () => {
     if (!all && !route.length) throw new Error('Choose at least one channel.');
     draft.default = { ...(all ? {} : { route }), strategy, ...asked(ask) };
   } });
@@ -488,8 +497,15 @@ function saveBar() {
         const [fault] = feeFaults();
         if (fault) throw new Error(fault);
         const before = saved.costs;
-        await api('PUT', '/v1/routing', draft);
-        saved = await api('GET', '/v1/routing'); // what is really in force, not what we meant to send
+        const refused = await api('PUT', '/v1/routing', draft).then(() => null, (x) => x);
+        if (refused?.code === 'signed_out') return;
+        // What is really in force, not what we meant to send. An answer can get lost although the change was made, and the
+        // next try is then refused, because the rules are no longer the old ones: they are ours.
+        const now = await api('GET', '/v1/routing').catch((x) => {
+          throw refused?.lost ? new Error('No answer came back, so we cannot say yet if this was saved. Press Save routing again to find out') : x;
+        });
+        if (refused && !sameRules(now, draft)) throw refused.lost ? new Error('No answer came back, and the old rules are still in force. Try again') : refused;
+        saved = now;
         feeNote = feeChanges(before, saved.costs);
         feeText.clear();
         draft = copy(saved);
@@ -501,6 +517,12 @@ function saveBar() {
         if (p) (p.textContent = x.message), (p.className = 'bad');
       }
     } }, 'Save routing')));
+}
+/** Equal, whatever order the fields come in and whichever version they are. */
+function sameRules(a, b) {
+  const plain = (v) => (Array.isArray(v) ? v.map(plain) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, plain(v[k])])) : v);
+  const text = ({ version, object, livemode, ...rules }) => JSON.stringify(plain(rules));
+  return text(a) === text(b);
 }
 const drawSave = () => (document.getElementById('save').hidden = !dirty() && !feeFaults().length);
 
@@ -572,7 +594,12 @@ function drawChannels() {
     const b = part('Billing countries', cou, 'All', countryInput(cou, 'Billing countries'));
     let parts = c.settings.installments;
     const plans = c.capabilities?.installments && h('div', {}, h('h2', {}, 'Installments'), labeled('Let customers pay a credit card in monthly parts', select([['', 'Do not offer'], ...[3, 6, 9, 12, 18, 24].map((n) => [String(n), `Up to ${n} months`])], parts ? String(parts) : '', (v) => (parts = v ? Number(v) : null))), h('p', { class: 'soft small' }, 'You are paid at once; the bank collects the parts. The channel decides which cards qualify and may charge you extra.'));
-    openDialog(c.name, [a.el, b.el, plans, h('p', { class: 'soft small' }, 'With a country list, payments that name no billing country skip this channel.')], { done: drawChannels, submit: () => put(c, { currencies: a.get(), countries: b.get(), ...(plans ? { installments: parts } : {}) }) }).button('Save channel');
+    openDialog(c.name, [h('p', { class: 'about' }, h('strong', {}, me.merchant), h('span', { class: `mode ${mode}` }, mode === 'live' ? 'Live mode' : 'Test mode')), a.el, b.el, plans, h('p', { class: 'soft small' }, 'With a country list, payments that name no billing country skip this channel.')], { guard: true, done: drawChannels, submit: () => {
+      // Only what was changed here: a colleague may have changed the rest since this page was drawn.
+      const next = { currencies: a.get(), countries: b.get(), ...(plans ? { installments: parts } : {}) };
+      const change = Object.fromEntries(Object.entries(next).filter(([k, v]) => JSON.stringify(v) !== JSON.stringify(c.settings[k] ?? null)));
+      return Object.keys(change).length ? put(c, change) : undefined;
+    } }).button('Save channel');
   };
   const NAMES = { credentials: 'Sign in', open_payment_page: 'Open a payment page', read_unpaid_payment: 'Look up an unpaid payment', close_payment_page: 'Close a payment page', purchase: 'Take a payment', retrieve: 'Look it up', partial_refund: 'Refund a part', refund_remainder: 'Refund the rest', authorize_and_capture: 'Authorize, then capture', capture_in_two_parts: 'Capture in two parts', authorize_and_void: 'Authorize, then cancel', decline: 'Understand a declined card' };
   const news = (w) => w.received && (!w.rejected || w.received >= w.rejected) ? `Last message ${when(w.received)}` : w.rejected ? `Turned away a message ${when(w.rejected)}. ${w.error}` : w.ready ? 'No message yet' : 'Not set up: its secret is missing in the server settings';
@@ -625,7 +652,7 @@ function drawChannels() {
         h('td', {}, switcher(c.settings.active ? 'On' : 'Off', c.settings.active, async (on, input) => {
           input.disabled = true;
           try {
-            await put(c, { active: on });
+            if (on || mode !== 'live' || confirm(`Stop taking live payments with ${c.name}? Customers of ${me.merchant} no longer see it, from now on.`)) await put(c, { active: on });
           } catch (x) {
             toast(x.message);
           }
@@ -758,6 +785,7 @@ async function drawStaff() {
     const access = accessInput({ role: 'viewer', live: false, money: false });
     let made;
     openDialog('Add a person', [labeled('Name', name), labeled('Email', email), access.el], {
+      guard: true,
       submit: async () => (made = await api('POST', '/dashboard/staff', { name: name.value, email: email.value, ...access.get() })),
       done: () => (again(), showLink(`${made.staff.name} is invited`, made)),
     }).button('Create invite link');
@@ -872,6 +900,27 @@ async function go(id, show = true) {
   }
 }
 
+// Unsaved routing, for when the session ends in the middle of the work. Only for the same person, in this tab.
+const DRAFT = 'hover-draft';
+function stash() {
+  try {
+    if (me && saved && dirty()) sessionStorage.setItem(DRAFT, JSON.stringify({ staff: me.staff.id, mode, draft }));
+  } catch {}
+}
+function unstash() {
+  let kept;
+  try {
+    kept = JSON.parse(sessionStorage.getItem(DRAFT));
+    if (kept?.staff !== me.staff.id || kept.mode !== mode) return;
+    sessionStorage.removeItem(DRAFT);
+  } catch {
+    return;
+  }
+  if (kept.draft.version !== saved.version) return toast('Someone changed the routing meanwhile, so your unsaved changes no longer fit and were dropped');
+  draft = kept.draft;
+  toast('Your unsaved routing changes are still here');
+}
+
 /** A small form in the middle of the page, for signing in and for choosing a password. */
 function door(title, intro, inputs, action, submit, note) {
   me = saved = draft = tested = undefined;
@@ -896,6 +945,8 @@ function login(note) {
   const email = h('input', { type: 'email', name: 'email', autocomplete: 'username', required: true });
   const password = h('input', { type: 'password', name: 'password', autocomplete: 'current-password', required: true });
   door('Sign in', null, [labeled('Email', email), labeled('Password', password)], 'Sign in', () => api('POST', '/dashboard/login', { email: email.value, password: password.value }), note);
+  const form = app.querySelector('form');
+  api('GET', '/dashboard/setup').then(({ accounts }) => accounts || form.querySelector('h1').after(h('div', { class: 'help' }, h('strong', {}, 'Nobody has an account yet'), h('p', {}, 'Make the first one on the server. The command prints a link to choose a password:'), h('code', {}, 'npm run staff -- you@example.com --name "Your Name" --role admin --money'))), () => {});
 }
 async function invited(token) {
   // Out of the address bar and the history: the link is as good as a password.
@@ -929,6 +980,7 @@ async function load() {
   channels = named(list);
   saved = routing;
   draft = copy(saved);
+  unstash();
   feeText.clear();
   feeNote = [];
   testForm = makeTester();

@@ -189,6 +189,7 @@ dialog footer .text { margin-right: auto; color: var(--stop); }
 .actions { white-space: nowrap; text-align: right; }
 .actions .text { margin-left: 12px; }
 .more { padding: 24px 0; }
+.more:has(> [hidden]) { display: none; }
 input[readonly] { background: var(--pale) !important; }
 
 /* What happened */
@@ -301,7 +302,7 @@ input[type=file] { padding: 8px 10px !important; }
 
 /* On a phone a row you can open is a small block instead: nothing to scroll sideways for. */
 @media (max-width: 600px) {
-  table:has(tr.click) thead { position: absolute; clip-path: inset(50%); }
+  table:has(tr.click) thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); } /* read aloud, not shown */
   tr.click { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 16px; padding: 14px 0; border-bottom: 1px solid var(--line); }
   tr.click td { padding: 0 !important; border: 0; }
   tr.click td:nth-child(even) { text-align: right; }

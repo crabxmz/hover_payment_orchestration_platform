@@ -98,9 +98,14 @@ export const adyen: ChannelDefinition = {
               break;
             case 'CAPTURE':
               if (ok) out.push({ type: 'payment', reference: payment, attempt, state: { reference: payment, status: 'succeeded', captured: minor(n.amount) } });
+              else out.push({ type: 'operation_failed', operation: 'capture', reference: payment, error: { code: 'capture_failed', message: n.reason || 'Adyen refused the capture' } });
+              break;
+            case 'CAPTURE_FAILED': // said yes at first; the bank or the card network then said no
+              out.push({ type: 'operation_failed', operation: 'capture', reference: payment, error: { code: 'capture_failed', message: n.reason || 'The bank refused the capture' }, undone: { amount: minor(n.amount), currency: n.amount?.currency, reference: n.pspReference } });
               break;
             case 'CANCELLATION':
               if (ok) out.push({ type: 'payment', reference: payment, attempt, state: { reference: payment, status: 'canceled' } });
+              else out.push({ type: 'operation_failed', operation: 'void', reference: payment, error: { code: 'void_failed', message: n.reason || 'Adyen refused to cancel' } });
               break;
             case 'REFUND':
             case 'REFUND_FAILED': {

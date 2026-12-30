@@ -30,6 +30,8 @@ try {
 history.replaceState(null, '', location.pathname);
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/** How long to wait for an answer, in milliseconds. A connection can also hang without ever breaking. */
+const PATIENCE = { '/confirm': 90_000, '/sync': 30_000, '/session': 30_000, '/installments': 30_000 };
 /** `lost`: nobody answered, so nobody knows what the server did. Not the same as a no. */
 async function api(path, body) {
   let res, data;
@@ -38,6 +40,7 @@ async function api(path, body) {
       method: body ? 'POST' : 'GET',
       headers: { authorization: `Bearer ${secret}`, 'content-type': 'application/json' },
       body: body && JSON.stringify(body),
+      signal: AbortSignal.timeout(PATIENCE[path] ?? 15_000),
     });
     data = await res.json();
   } catch {}
@@ -67,7 +70,8 @@ async function patient(path, body) {
 
 /** While we do not know if the customer has paid, nothing here may be pressed. */
 let unsure = false;
-function checking(on) {
+function checking(on, slow = false) {
+  $('checking').lastElementChild.hidden = slow; // the connection is fine then, only the bank takes its time
   if (on === unsure) return;
   unsure = on;
   $('checking').hidden = !on;
@@ -85,10 +89,15 @@ let sent = false; // did the try that runs now get as far as the server?
 async function confirm(channel, payment_method) {
   sent = true;
   const before = tries;
+  const slow = setTimeout(() => checking(true, true), 10_000); // most answers take two seconds; say something before the customer leaves
   try {
-    return await api('/confirm', { channel, payment_method });
+    const p = await api('/confirm', { channel, payment_method });
+    checking(false);
+    return p;
   } catch (e) {
-    if (!e.lost) throw e;
+    if (!e.lost) throw (checking(false), e);
+  } finally {
+    clearTimeout(slow);
   }
   checking(true);
   let p;
@@ -161,13 +170,16 @@ $('channels').addEventListener('input', () => showError());
 /** What happened to the customer's money, in words and as a receipt. Never the price where less, or nothing, was charged. */
 function receipt(p) {
   const m = (n) => money(n, p.currency);
-  const [held, back, coming] = [p.amount_capturable, p.amount_refunded, p.amount_refund_pending];
+  const [held, back, coming, returned] = [p.amount_capturable, p.amount_refunded, p.amount_refund_pending, p.amount_returned];
   const plan = p.installment_plan ?? (p.installments ? (plans.get(selected)?.count === p.installments ? plans.get(selected) : { count: p.installments }) : null);
   let title = t('Payment complete');
   let text = t('{amount} has been paid.', { amount: m(p.amount_captured) });
   if (p.status === 'authorized' && !p.amount_captured) {
     title = t('Payment approved');
     text = t('{amount} is reserved. You have not been charged yet; {merchant} collects it later, for example when your order ships.', { amount: m(p.amount), merchant: shop.merchant });
+  } else if (returned && returned >= p.amount_captured - back - coming) {
+    title = t('Payment returned');
+    text = t('{amount} went back to you through your bank.', { amount: m(returned) });
   } else if (coming) {
     title = t('Refund on its way');
     text = t('{amount} is being refunded. Your bank has not confirmed it yet.', { amount: m(coming) });
@@ -177,7 +189,7 @@ function receipt(p) {
   } else if (held) text = t('{amount} has been charged. Another {rest} is still reserved.', { amount: m(p.amount_captured), rest: m(held) });
   else if (p.amount_released) text = t('{amount} has been charged. The other {rest} that was reserved is released.', { amount: m(p.amount_captured), rest: m(p.amount_released) });
   else if (plan) text = plan.total ? t('You pay {plan}, {total} in total.', { plan: planText(plan, p.currency), total: m(plan.total) }) : t('You pay in {count} monthly parts. Your bank confirms the amount of each.', { count: plan.count });
-  const differs = p.amount_captured !== p.amount || back || coming;
+  const differs = p.amount_captured !== p.amount || back || coming || returned;
   const s = p.subscription;
   const every = s && period(s);
   return {
@@ -189,6 +201,7 @@ function receipt(p) {
       p.amount_released > 0 && [t('Released'), m(p.amount_released)],
       coming > 0 && [t('Refund not confirmed yet'), m(coming)],
       back > 0 && [t('Refunded'), m(back)],
+      returned > 0 && [t('Returned by your bank'), m(returned)],
       plan?.total > p.amount && [t('Installment fee'), m(plan.total - p.amount)],
       s && [t('Subscription'), `${m(p.amount)} ${every}${s.max_charges ? `, ${t('{count} payments in all', { count: s.max_charges })}` : ''}`],
       s && ['active', 'past_due'].includes(s.status) && s.next_charge && (s.ends ? [t('Ends on'), date(s.next_charge)] : [t('Next payment'), date(s.next_charge)]),
@@ -385,11 +398,14 @@ async function select(channel, view, panel) {
     };
     const drawing = drawn;
     try {
+      const until = AbortSignal.timeout(20_000);
+      const late = new Promise((_, fail) => until.addEventListener('abort', () => fail(new Error(`${channel.id} did not load in time`)), { once: true }));
+      late.catch(() => {});
       // A module that failed to load is remembered as failed, so another try needs another address.
-      const { mount } = await import(`/assets/channels/${channel.flow === 'redirect' ? 'redirect' : channel.id}.js${retries ? `?again=${retries}` : ''}`);
+      const { mount } = await Promise.race([late, import(`/assets/channels/${channel.flow === 'redirect' ? 'redirect' : channel.id}.js${retries ? `?again=${retries}` : ''}`)]);
       const box = document.createElement('div');
       panel.replaceChildren(box); // SDKs measure their container, so it must be on the page
-      const plugin = (await mount(box, ctx)) ?? {};
+      const plugin = (await Promise.race([late, mount(box, ctx)])) ?? {};
       if (drawing !== drawn) return;
       plugins.set(channel.id, plugin);
     } catch (e) {

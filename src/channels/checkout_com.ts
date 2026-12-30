@@ -195,6 +195,9 @@ export const checkoutCom: ChannelDefinition = {
           // Found by the payment's own id only. On Checkout.com's page we hold the page's id instead, and there the
           // customer may still try another card.
           out.push({ type: 'payment', reference: d.payment_id ?? d.id });
+        } else if (type === 'payment_capture_declined' || type === 'payment_void_declined') {
+          const operation = type === 'payment_void_declined' ? 'void' : 'capture';
+          out.push({ type: 'operation_failed', operation, reference: d.id, error: { code: String(d.response_code ?? `${operation}_declined`), message: d.response_summary || 'Checkout.com refused it' } });
         } else if (type.startsWith('payment_')) {
           out.push({ type: 'payment', reference: d.id, attempt: d.reference });
         }

@@ -13,7 +13,19 @@ export function makePages(d) {
   const time = (ms) => (ms === null ? 'No data' : ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`);
   const count = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
   const head = (title, text, ...right) => h('div', { class: 'head' }, h('div', {}, h('h1', {}, title), text && h('p', {}, text)), right);
-  const table = (cols, rows, cls) => h('div', { class: 'scroll' }, h('table', { class: cls }, h('thead', {}, h('tr', {}, cols.map((c) => h('th', { class: c.num && 'num' }, c.text ?? c)))), h('tbody', {}, rows)));
+  const table = (cols, rows, cls) => h('div', { class: 'scroll' }, h('table', { class: cls }, h('thead', {}, h('tr', {}, cols.map((c) => h('th', { class: c.num && 'num' }, c.text ?? c)))), rows instanceof Element ? rows : h('tbody', {}, rows)));
+  /** Fill `rows` with a page of a list and return the button that adds the next one. No list ends without saying so. */
+  const older = (rows, first, line, next) => {
+    let last;
+    const add = (list) => {
+      last = list.data.at(-1)?.id;
+      button.hidden = !list.has_more;
+      rows.append(...list.data.map(line));
+    };
+    const button = h('button', { class: 'btn plain', onclick: () => next(last).then(add).catch(oops) }, 'Show older');
+    add(first);
+    return button;
+  };
   const empty = (title, text, ...action) => h('div', { class: 'empty' }, h('h2', {}, title), h('p', {}, text), action);
 
   const STATUS = {
@@ -25,7 +37,7 @@ export function makePages(d) {
   };
   const REFUND = { pending: ['Waiting for the channel', 'wait'], succeeded: ['Refunded', 'good'], failed: ['Failed', 'bad'] };
   const badge = (s) => h('span', { class: `badge ${STATUS[s]?.[1] ?? 'idle'}` }, STATUS[s]?.[0] ?? word(s));
-  const payState = (p) => (p.amount_returned > 0 && p.amount_returned >= p.amount_captured ? h('span', { class: 'badge bad' }, 'Taken back') : p.status === 'requires_payment_method' && !p.channel ? h('span', { class: 'badge idle' }, 'Not started') : p.status === 'succeeded' && p.amount_refund_pending > 0 && p.amount_refunded + p.amount_refund_pending + p.amount_returned >= p.amount_captured ? h('span', { class: 'badge wait' }, 'Refund pending') : p.amount_refunded && p.amount_refunded + p.amount_returned >= p.amount_captured && p.status === 'succeeded' ? h('span', { class: 'badge idle' }, 'Refunded') : p.amount_refunded > 0 && p.status === 'succeeded' ? h('span', { class: 'badge idle' }, 'Partly refunded') : p.amount_captured && p.status === 'authorized' ? h('span', { class: 'badge wait' }, 'Partly captured') : badge(p.status));
+  const payState = (p) => (p.pending_operation ? h('span', { class: 'badge wait' }, p.pending_operation === 'capture' ? 'Capture pending' : 'Cancellation pending') : p.amount_returned > 0 && p.amount_returned >= p.amount_captured ? h('span', { class: 'badge bad' }, 'Taken back') : p.status === 'requires_payment_method' && !p.channel ? h('span', { class: 'badge idle' }, 'Not started') : p.status === 'succeeded' && p.amount_refund_pending > 0 && p.amount_refunded + p.amount_refund_pending + p.amount_returned >= p.amount_captured ? h('span', { class: 'badge wait' }, 'Refund pending') : p.amount_refunded && p.amount_refunded + p.amount_returned >= p.amount_captured && p.status === 'succeeded' ? h('span', { class: 'badge idle' }, 'Refunded') : p.amount_refunded > 0 && p.status === 'succeeded' ? h('span', { class: 'badge idle' }, 'Partly refunded') : p.amount_captured && p.status === 'authorized' ? h('span', { class: 'badge wait' }, 'Partly captured') : badge(p.status));
   const cardText = (c) => (c?.network ? `${word(c.network)} ${c.funding ?? ''}${c.last4 ? ` ending ${c.last4}` : ''}`.replace('  ', ' ') : null);
   const link = (text, onclick, props = {}) => h('button', { class: 'text', onclick, ...props }, text);
   const REASON = { product_not_received: 'Goods not received', fraudulent: 'Customer says it was not them', duplicate: 'Charged twice', product_unacceptable: 'Goods not as described', credit_not_processed: 'Refund never came', subscription_canceled: 'Subscription was canceled', unrecognized: 'Customer does not recognise it', general: 'No reason given' };
@@ -33,7 +45,21 @@ export function makePages(d) {
 
   // ---------------------------------------------------------------- overview
 
-  let days = '30';
+  // What somebody is looking at, so that a reload does not throw it away. In this tab, for this person and mode only.
+  const VIEW = `hover-view:${d.me().staff.id}:${d.mode()}`;
+  const kept = (() => {
+    try {
+      return JSON.parse(sessionStorage.getItem(VIEW)) ?? {};
+    } catch {
+      return {};
+    }
+  })();
+  const keep = () => {
+    try {
+      sessionStorage.setItem(VIEW, JSON.stringify({ days, filter, subs, cases }));
+    } catch {}
+  };
+  let days = kept.days ?? '30';
   const only = (f) => () => Object.assign(filter, ALL, f);
   /** With a few days left, the hour counts. */
   const deadline = (t) => (t * 1000 - Date.now() < 3 * 86400_000 ? when(t) : day(t));
@@ -73,8 +99,9 @@ export function makePages(d) {
   }
 
   async function overview() {
+    keep();
     const draw = d.at('overview');
-    const [o, channelList, stats, stl, pol, unpaid] = await Promise.all([api('GET', `/dashboard/overview?days=${days}`), d.reloadChannels(), api('GET', `/v1/routing/stats?days=${days}`), api('GET', '/v1/settlements'), api('GET', '/v1/policies'), api('GET', '/dashboard/subscriptions?status=past_due')]);
+    const [o, channelList, stats, stl, pol] = await Promise.all([api('GET', `/dashboard/overview?days=${days}`), d.reloadChannels(), api('GET', `/v1/routing/stats?days=${days}`), api('GET', '/v1/settlements'), api('GET', '/v1/policies')]);
     const sick = [...new Set(stats.data.filter((r) => !r.healthy).map((r) => r.channel))];
     const refused = channelList.filter((c) => c.enabled && c.settings.active && c.state.health === 'refused');
     const deaf = d.connected().filter((c) => c.settings.active && c.webhook_url && !c.state.webhook.ready);
@@ -82,14 +109,15 @@ export function makePages(d) {
     const recent = pol.data.filter((u) => u.concerns && u.effective && Math.abs(Date.parse(u.effective) - Date.now()) < 120 * 86400_000);
     const todo = [
       o.disputes.to_answer > 0 && ['chargebacks', `${count(o.disputes.to_answer, 'chargeback')} to answer`, o.disputes.first_deadline ? `First deadline: ${deadline(o.disputes.first_deadline)}` : 'Answer before the deadline or the money is gone', () => (cases = { status: 'needs_response', search: '' })],
-      o.failed_refunds > 0 && ['payments', `${count(o.failed_refunds, 'payment')} with a refund that failed`, 'The customer did not get the money. Look why, then refund again or pay it back another way', only({ status: 'refund_failed' })],
-      unpaid.data.length > 0 && ['subscriptions', `${count(unpaid.data.length, 'subscription')}${unpaid.has_more ? ' or more' : ''} with a failed payment`, 'The customer may need to pay with another card', () => (subStatus = 'past_due')],
-      o.late_approvals > 0 && ['payments', `${count(o.late_approvals, 'payment')} collected after all`, 'A channel took money for a try that was given up. Check if the customer paid twice', only({ status: 'late' })],
-      o.stuck > 0 && ['payments', `${count(o.stuck, 'payment')} without an answer for over an hour`, 'We keep asking the channel. Look them up there if this lasts', only({ status: 'processing' })],
+      o.failed_refunds > 0 && ['payments', `${count(o.failed_refunds, 'payment')} with a refund that failed`, 'The customer did not get the money. Look why, then refund again or pay it back another way', only({ status: 'refund_owed' })],
+      o.failed_operations > 0 && ['payments', `${count(o.failed_operations, 'capture or cancellation', 'captures or cancellations')} that did not work`, 'The channel accepted it and then said no. Look why, then try again before the hold ends', only({ status: 'operation_failed' })],
+      o.unpaid_subscriptions > 0 && ['subscriptions', `${count(o.unpaid_subscriptions, 'subscription')} with a failed payment`, 'The customer may need to pay with another card', () => (subs = { status: 'past_due', search: '' })],
+      o.late_approvals > 0 && ['payments', `${count(o.late_approvals, 'payment')} collected after all in the last 7 days`, 'A channel took money for a try that was given up. Check if the customer paid twice', only({ status: 'late_new' })],
+      o.stuck > 0 && ['payments', `${count(o.stuck, 'payment')} without an answer for over an hour`, 'We keep asking the channel. Look them up there if this lasts', only({ status: 'no_answer' })],
       deaf.length > 0 && ['channels', `${deaf.length === 1 ? `${deaf[0].name} cannot` : `${deaf.length} channels cannot`} send us news`, 'Chargebacks never arrive, refunds and slow payments late. Set up the webhook'],
       ...refused.map((c) => ['channels', `${c.name} refuses your account`, 'Customers cannot pay with it. Check its keys, or switch it off']),
       ...sick.filter((id) => !refused.some((c) => c.id === id)).map((c) => ['routing', `${d.channelName(c)} is having trouble`, 'Payments try it last until it recovers']),
-      differing.length > 0 && ['settlements', `${count(differing.length, 'settlement file')} with differences`, 'What the channel paid is not what you collected'],
+      differing.length > 0 && ['settlements', `${count(differing.length, 'settlement file')} with differences${stl.has_more ? ` among the latest ${stl.data.length}` : ''}`, 'What the channel paid is not what you collected'],
       recent.length > 0 && ['policies', `${count(recent.length, 'recent rule change')} for you`, recent[0].title],
     ].filter(Boolean);
     const a = o.approval;
@@ -108,7 +136,7 @@ export function makePages(d) {
         ? empty('No payments in this period', 'Approval rates, channel switching and response times appear here after the first payment.')
         : [
             h('section', { class: 'kpis' },
-              kpi('Collected', o.volume[0] ? cash(o.volume[0].captured, o.volume[0].currency) : 'Nothing yet', o.volume.length > 1 ? `and ${o.volume.slice(1, 4).map((v) => cash(v.captured, v.currency)).join(', ')}${o.volume.length > 4 ? ' and more' : ''}` : o.volume[0] && count(o.volume[0].payments, 'payment')),
+              kpi('Collected', o.volume[0] ? cash(o.volume[0].captured, o.volume[0].currency) : 'Nothing yet', [o.volume[0]?.refunded > 0 && `${cash(o.volume[0].refunded, o.volume[0].currency)} of it refunded`, o.volume.length > 1 ? `and ${o.volume.slice(1, 4).map((v) => cash(v.captured, v.currency)).join(', ')}${o.volume.length > 4 ? ' and more' : ''}` : o.volume[0] && count(o.volume[0].payments, 'payment')].filter(Boolean).join(', ')),
               kpi('Approved', percent(a.approved, a.payments), `${a.approved} of ${count(a.payments, 'payment')}`),
               kpi('Saved by switching channel', String(a.saved_by_switching), a.payments ? `Without it: ${percent(a.approved - a.saved_by_switching, a.payments)} approved` : null),
               kpi('Chargebacks', String(Object.values(o.disputes.by_status).reduce((n, x) => n + x, 0)), `${o.disputes.by_status.won ?? 0} won, ${o.disputes.by_status.lost ?? 0} lost`)),
@@ -137,7 +165,7 @@ export function makePages(d) {
   // ---------------------------------------------------------------- payments
 
   const ALL = { status: '', channel: '', search: '', from: '', to: '' };
-  const filter = { ...ALL };
+  const filter = { ...ALL, ...kept.filter };
   /** What the server understands: days in UTC, as everywhere on these pages, become moments, and the last day counts in full. */
   const asked = () => {
     const at = (text, plus) => { const [y, m, n] = text.split('-').map(Number); return Date.UTC(y, m - 1, n + plus) / 1000; };
@@ -171,8 +199,9 @@ export function makePages(d) {
     }
     return sums;
   }
-  const shown = [['', 'All payments'], ['succeeded', 'Paid'], ['authorized', 'Authorized, not captured'], ['failed', 'Not paid'], ['switched', 'Switched channel'], ['refunded', 'With refunds'], ['refund_pending', 'Refund pending'], ['refund_failed', 'Refund failed'], ['canceled', 'Canceled'], ['processing', 'Processing'], ['late', 'Collected after all']];
+  const shown = [['', 'All payments'], ['succeeded', 'Paid'], ['authorized', 'Authorized, not captured'], ['failed', 'Not paid'], ['switched', 'Switched channel'], ['refunded', 'With refunds'], ['refund_pending', 'Refund pending'], ['refund_failed', 'With a failed refund'], ['refund_owed', 'Refund failed, still owed'], ['operation_failed', 'Capture or cancellation failed'], ['canceled', 'Canceled'], ['processing', 'Processing'], ['no_answer', 'No answer for an hour'], ['late', 'Collected after all'], ['late_new', 'Collected after all, last 7 days']];
   async function payments() {
+    keep();
     const draw = d.at('payments');
     const rows = h('tbody');
     let last;
@@ -250,10 +279,13 @@ export function makePages(d) {
       'payment.partially_captured': [`Captured in part${who(e.actor)}`, `${cash(x.amount_captured, c)} collected so far`, 'good'],
       'payment.succeeded': [before ? `Captured${who(e.actor)}` : 'Paid', `${cash(x.amount_captured, c)} collected${x.installments ? `, customer pays in ${x.installments} parts` : ''}`, 'good'],
       'payment.failed': ['Not approved', x.last_error?.message, 'bad'],
+      'payment.capture_failed': ['Capture failed', `${x.operation_error?.message ?? 'The channel refused it'}. Nothing was collected for it`, 'bad'],
+      'payment.void_failed': ['Cancellation failed', `${x.operation_error?.message ?? 'The channel refused it'}. The money is still on hold`, 'bad'],
+      'refund.settled_elsewhere': [`Marked as paid back another way${who(e.actor)}`, cash(x.amount, c), ''],
       'payment.canceled': [`Canceled${who(e.actor)}`, !e.actor && p.expires_at && e.at / 1000 >= p.expires_at ? 'The checkout had expired' : null, ''],
       'attempt.approved_late': [`Try ${x.attempt} went through after all`, `${d.channelName(x.channel)} ${x.collected ? 'collected' : 'holds'} ${cash(x.amount, c)} (${x.reference}). If the customer has paid another way or the order is off, give it back in the channel’s own dashboard`, 'bad'],
       'payment.reopened': [`Hold released${who(e.actor)}`, 'The customer can pay another way in the same checkout', ''],
-      'fund_return.created': [`Money taken back${who(e.actor)}`, `${cash(x.amount, c)}${x.reason === 'chargeback' ? ', chargeback lost' : ', returned by the bank'}. It cannot be refunded any more`, 'bad'],
+      'fund_return.created': [`Money taken back${who(e.actor)}`, `${cash(x.amount, c)}${x.reason === 'chargeback' ? ', chargeback lost' : x.reason === 'capture_failed' ? ', because the bank refused the capture after all' : ', returned by the bank'}. It cannot be refunded any more`, 'bad'],
       'fund_return.reversed': ['Money given back to you', cash(x.amount, c), 'good'],
       'refund.created': [`Refund of ${cash(x.amount, c)}${who(e.actor)}`, x.reason ? word(x.reason) : null, ''],
       'refund.succeeded': ['Refund completed', cash(x.amount, c), 'good'],
@@ -293,7 +325,7 @@ export function makePages(d) {
   async function outcome(key, on = () => true) {
     for (let i = 0, never = 0; on(); i++) {
       const op = await api('GET', `/dashboard/operations/${key}`).catch((e) => (e.lost ? null : { state: 'failed', error: e.message }));
-      if (op?.state === 'done' || op?.state === 'failed') return op;
+      if (['done', 'failed', 'cut_short'].includes(op?.state)) return op;
       if (op?.state === 'unknown' && ++never > 2) return op; // it may be slower than our question
       if (op?.state === 'running' && i > 20) return op;
       await pause(op ? 700 : Math.min(1000 + i * 500, 4000));
@@ -305,9 +337,10 @@ export function makePages(d) {
     const op = waiting()[`${d.mode()}/${place}`];
     if (!op) return null;
     const end = await outcome(op.key);
-    remember(`${d.mode()}/${place}`, null);
+    if (end.state !== 'running') remember(`${d.mode()}/${place}`, null); // otherwise ask again next time
     if (end.state === 'done') return `${op.what}: this went through, although the answer got lost. It is included below, so do not do it again.`;
     if (end.state === 'running') return `${op.what}: the server is still working on it. Look here again in a minute before you do anything.`;
+    if (end.state === 'cut_short') return `${op.what}: the server was interrupted while it did this, so check below, and at the channel, whether it happened before you do it again.`;
     return end.state === 'failed' ? `${op.what}: this did not work. ${end.error}` : `${op.what}: this never reached the server, so nothing has happened.`;
   }
 
@@ -315,10 +348,10 @@ export function makePages(d) {
    * Ask, then move money. One key per dialog, so a second click cannot do it twice. If the answer gets lost we find out what
    * happened, here or when the page is opened again, before anyone decides to try once more.
    */
-  const act = (path, title, content, button, body, done, back, said = () => 'Done', what = () => button) => {
+  const act = (path, title, content, button, body, done, back, said = () => 'Done', what = () => button, guard = undefined) => {
     const key = crypto.randomUUID();
     const place = `${d.mode()}/${path.split('/').slice(2, 4).join('/')}`;
-    const dialog = openDialog(title, content, { done, back, submit: async () => {
+    const dialog = openDialog(title, content, { done, back, guard, submit: async () => {
       const send = body();
       remember(place, { key, what: what(send) });
       try {
@@ -362,6 +395,16 @@ export function makePages(d) {
   }
   const refundSaid = ({ refund: r }) => (!r ? 'Refund sent' : r.status === 'succeeded' ? `${cash(r.amount, r.currency)} refunded` : r.status === 'failed' ? `The refund of ${cash(r.amount, r.currency)} failed` : `Refund of ${cash(r.amount, r.currency)} sent. ${d.channelName(r.processor)} has not confirmed it yet`);
 
+  /** Many channels only accept a capture or cancellation and confirm it later. Until then it has not happened. */
+  const movedSaid = ({ payment: p }) => {
+    if (!p) return 'Sent';
+    const at = d.channelName(p.processor);
+    if (p.pending_operation) return `${p.pending_operation === 'capture' ? 'Capture' : 'Cancellation'} sent. ${at} has not confirmed it yet`;
+    if (p.status === 'canceled') return 'Payment canceled. Nothing was collected';
+    if (p.status === 'requires_payment_method') return 'Hold released. The checkout is open again';
+    return `${cash(p.amount_captured, p.currency)} collected${p.status === 'authorized' ? ' so far' : ''}`;
+  };
+
   async function payment(id) {
     const draw = d.at(`payments/${id}`);
     const news = await recall(`payments/${id}`);
@@ -401,11 +444,18 @@ export function makePages(d) {
       const amount = amountInput(max, c, 'Capture', d.toMajor(max, c));
       let final = true;
       const pick = (v, text) => h('label', {}, h('input', { type: 'radio', name: 'final', checked: final === v, onchange: () => (final = v) }), text);
-      amount.follow(act(`/dashboard/payments/${id}/capture`, 'Capture this payment', [about(p), p.amount_captured > 0 && h('p', {}, `${cash(p.amount_captured, c)} of ${cash(p.amount, c)} is already captured. This comes on top.`), amount.el, p.can.capture_in_parts ? h('div', {}, h('span', { class: 'label' }, 'What about the rest?'), h('div', { class: 'options column' }, pick(true, 'Give the rest back to the customer'), pick(false, 'Keep it on hold, I will capture more later'))) : h('p', { class: 'soft small' }, 'This channel allows one capture. Anything left goes back to the customer.')], 'Capture', () => ({ amount: amount.read(), final, seen: p.amount_captured }), again, undefined, () => 'Captured', (x) => `Capture of ${cash(x.amount, c)}`));
+      amount.follow(act(`/dashboard/payments/${id}/capture`, 'Capture this payment', [about(p), p.amount_captured > 0 && h('p', {}, `${cash(p.amount_captured, c)} of ${cash(p.amount, c)} is already captured. This comes on top.`), amount.el, p.can.capture_in_parts ? h('div', {}, h('span', { class: 'label' }, 'What about the rest?'), h('div', { class: 'options column' }, pick(true, 'Give the rest back to the customer'), pick(false, 'Keep it on hold, I will capture more later'))) : h('p', { class: 'soft small' }, 'This channel allows one capture. Anything left goes back to the customer.')], 'Capture', () => ({ amount: amount.read(), final, seen: p.amount_captured }), again, undefined, movedSaid, (x) => `Capture of ${cash(x.amount, c)}`));
     };
+    // After an hour without a word the channel may never answer. Then people must be able to act again.
+    const busy = p.pending_operation && p.operation_since * 1000 > Date.now() - 3600_000;
+    const held = p.status === 'authorized' && !busy;
+    const failed = p.operation_error;
+    /** Failed, and no later refund has made up for it. */
+    const owed = (r) => r.status === 'failed' && !r.settled_elsewhere && !p.refunds.some((n) => n.status !== 'failed' && n.id > r.id);
+    const settledElsewhere = (r) => act(`/dashboard/refunds/${r.id}/settled`, 'Paid back another way?', [about(p), h('p', {}, `The refund of ${cash(r.amount, c)} failed. Confirm this once you have paid the customer some other way, for example by bank transfer. We stop reminding you; no money moves.`)], 'It is paid back', () => ({}), again, undefined, () => 'Noted. We stop reminding you');
     let keepOpen = false;
     const pickOpen = (v, text) => h('label', {}, h('input', { type: 'radio', name: 'open', checked: keepOpen === v, onchange: () => (keepOpen = v) }), text);
-    const cancel = () => act(`/dashboard/payments/${id}/void`, p.amount_captured ? 'Release the rest?' : 'Cancel this payment?', [about(p), h('p', {}, p.amount_captured ? `${cash(p.amount_capturable, c)} is still on hold and goes back to the customer. The ${cash(p.amount_captured, c)} you captured stays yours.` : 'The hold on the customer’s money ends and nothing is collected.'), !p.amount_captured && h('div', { class: 'options column' }, pickOpen(false, 'Close the checkout as well'), pickOpen(true, 'Keep the checkout open, so the customer can pay another way'))], p.amount_captured ? 'Release the rest' : 'Cancel payment', () => (p.amount_captured ? {} : { keep_open: keepOpen }), again, p.amount_captured ? undefined : 'Keep it');
+    const cancel = () => act(`/dashboard/payments/${id}/void`, p.amount_captured ? 'Release the rest?' : 'Cancel this payment?', [about(p), h('p', {}, p.amount_captured ? `${cash(p.amount_capturable, c)} is still on hold and goes back to the customer. The ${cash(p.amount_captured, c)} you captured stays yours.` : 'The hold on the customer’s money ends and nothing is collected.'), !p.amount_captured && h('div', { class: 'options column' }, pickOpen(false, 'Close the checkout as well'), pickOpen(true, 'Keep the checkout open, so the customer can pay another way'))], p.amount_captured ? 'Release the rest' : 'Cancel payment', () => (p.amount_captured ? {} : { keep_open: keepOpen }), again, p.amount_captured ? undefined : 'Keep it', movedSaid);
     const facts = [
       ['Amount', cash(p.amount, c)], (p.amount_captured > 0 || p.status === 'authorized') && ['Collected', cash(p.amount_captured, c)], p.amount_capturable > 0 && ['Still on hold', cash(p.amount_capturable, c)], p.status === 'succeeded' && p.amount_captured < p.amount && ['Released, never collected', cash(p.amount - p.amount_captured, c)], p.amount_refunded > 0 && ['Refunded', cash(p.amount_refunded, c)], p.amount_refund_pending > 0 && ['Refund not confirmed yet', cash(p.amount_refund_pending, c)], p.amount_returned > 0 && ['Taken back by the bank', cash(p.amount_returned, c)], p.amount_refunded + p.amount_returned > 0 && ['Left with you', cash(p.amount_captured - p.amount_refunded - p.amount_returned, c)],
       ['Channel', p.channel ? d.channelName(p.channel) : 'None yet'], cardText(p.card) && ['Card', cardText(p.card)], p.recurring && ['Recurring', p.recurring === 'first' ? 'First payment; the customer agreed to more' : 'Charged without the customer'], p.card?.issuer_country && ['Issued in', regions.of(p.card.issuer_country)], p.installments && ['Installments', p.installment_plan?.total ? `${p.installments} monthly payments of ${cash(p.installment_plan.each, c)}. The customer pays ${cash(p.installment_plan.total, c)} in all` : `${p.installments} monthly payments`], p.country && ['Billing country', regions.of(p.country)], p.order_id && ['Order', p.order_id], ['Description', p.description ?? 'None'], p.expires_at && p.status === 'requires_payment_method' && ['Checkout closes', h('span', { 'data-time': true }, when(p.expires_at))], ['Our ID', h('code', { 'data-id': true }, p.id)], p.reference && ['Channel reference', h('code', { 'data-id': true }, p.reference)],
@@ -420,16 +470,18 @@ export function makePages(d) {
       h('button', { class: 'text back', onclick: () => payments().catch(oops) }, 'Back to payments'),
       news && h('p', { class: 'news', role: 'status' }, news),
       h('div', { class: 'head tight' }, h('div', {}, h('h1', {}, cash(p.amount, c)), h('p', {}, payState(p))), h('div', { class: 'buttons' },
-        may && p.status === 'authorized' && p.can.capture && h('button', { class: 'btn', onclick: () => capture().catch(oops) }, 'Capture'),
-        may && p.status === 'authorized' && (p.amount_captured ? p.can.release : p.can.void) && h('button', { class: 'btn plain', onclick: cancel }, p.amount_captured ? 'Release the rest' : 'Cancel payment'),
+        may && held && p.can.capture && h('button', { class: 'btn', onclick: () => capture().catch(oops) }, 'Capture'),
+        may && held && (p.amount_captured ? p.can.release : p.can.void) && h('button', { class: 'btn plain', onclick: cancel }, p.amount_captured ? 'Release the rest' : 'Cancel payment'),
         may && left > 0 && p.can.refund && h('button', { class: 'btn plain', onclick: () => refund().catch(oops) }, given ? 'Refund more' : 'Refund'),
         !may && (p.status === 'authorized' || left > 0) && h('p', { class: 'soft small' }, 'Your account may not refund or capture.'))),
+      p.pending_operation && h('p', { class: 'notice' }, h('strong', {}, `${p.pending_operation === 'capture' ? 'Nothing is collected yet' : 'Nothing is canceled yet'}. `), `${d.channelName(p.processor)} accepted the ${p.pending_operation === 'capture' ? 'capture' : 'cancellation'} and has not confirmed it. `, busy ? 'This page shows it once it has.' : 'That was over an hour ago. Look it up there before you try again, and check that its webhook is set up.'),
+      failed && !p.pending_operation && ['authorized', 'requires_action'].includes(p.status) && h('p', { class: 'notice' }, h('strong', {}, `The ${failed.operation === 'capture' ? 'capture' : 'cancellation'} did not work. `), `${failed.message.replace(/\.$/, '')}. ${failed.operation === 'capture' ? 'Nothing was collected for it, so do not ship before a new capture has worked.' : 'The money is still on hold.'}`),
       h('div', { class: 'detail' },
         h('section', {}, h('h2', {}, 'What happened'), h('p', { class: 'soft' }, h('span', { 'data-time': true }, `Started ${when(p.created)}`), '. All times are in UTC.'), h('ol', { class: 'timeline' }, steps)),
         h('aside', {}, h('h2', {}, 'Details'), h('dl', {}, facts.map(([k, v]) => [h('dt', {}, k), h('dd', {}, v)])),
           p.attempts.length > 1 && [h('h2', {}, 'Channels tried'), h('ol', { class: 'tries' }, p.attempts.map((a) => h('li', {}, h('span', {}, `${a.number}. ${d.channelName(a.channel)}`), badge(a.status), a.message && h('p', { class: 'soft small' }, a.message))))],
           p.attempts[0]?.rule && h('p', { class: 'soft small' }, p.attempts[0].rule === 'default' ? 'Routed by: all other payments' : `Routed by rule: ${p.attempts[0].rule}`),
-          p.refunds.length > 0 && [h('h2', {}, 'Refunds'), h('ol', { class: 'tries' }, p.refunds.map((r) => h('li', {}, h('span', {}, cash(r.amount, c)), h('span', { class: `badge ${REFUND[r.status][1]}` }, REFUND[r.status][0]), h('p', { class: 'soft small', 'data-time': true }, when(r.created)), r.last_error && h('p', { class: 'bad small' }, r.last_error.message))))],
+          p.refunds.length > 0 && [h('h2', {}, 'Refunds'), h('ol', { class: 'tries' }, p.refunds.map((r) => h('li', {}, h('span', {}, cash(r.amount, c)), h('span', { class: `badge ${REFUND[r.status][1]}` }, REFUND[r.status][0]), h('p', { class: 'soft small', 'data-time': true }, when(r.created)), r.last_error && h('p', { class: 'bad small' }, r.last_error.message), r.settled_elsewhere && h('p', { class: 'soft small' }, 'Paid back another way'), may && owed(r) && link('I paid it back another way', () => settledElsewhere(r), { class: 'text small' }))))],
           p.subscription && link('See the subscription', () => (go('subscriptions', false), subscription(p.subscription).catch(oops))),
           p.disputes.map((x) => link(`Open the chargeback of ${cash(x.amount, x.currency)}`, () => (go('chargebacks', false), chargeback(x.id).catch(oops)))))),
     );
@@ -439,14 +491,15 @@ export function makePages(d) {
 
   const every = (s) => (s.interval_count === 1 ? `every ${s.interval}` : `every ${s.interval_count} ${s.interval}s`);
   const ENDED = { requested: 'Canceled on request', payment_failed: 'Stopped: the customer did not pay', payment_canceled: 'The first payment was canceled', never_started: 'The customer never made the first payment', no_token: 'Stopped: the channel gave nothing to charge again' };
-  let subStatus = '';
+  let subs = { status: '', search: '', ...kept.subs };
   async function subscriptions() {
+    keep();
     const draw = d.at('subscriptions');
     const rows = h('tbody');
     let last;
     const more = h('button', { class: 'btn plain', onclick: () => add().catch(oops) }, 'Show older');
     async function add() {
-      const list = await api('GET', `/dashboard/subscriptions?${new URLSearchParams(Object.entries({ status: subStatus, before: last ?? '' }).filter(([, v]) => v))}`);
+      const list = await api('GET', `/dashboard/subscriptions?${new URLSearchParams(Object.entries({ ...subs, before: last ?? '' }).filter(([, v]) => v))}`);
       last = list.data.at(-1)?.id;
       more.hidden = !list.has_more;
       rows.append(...list.data.map((s) => h('tr', { class: 'click', onclick: () => subscription(s.id).catch(oops) },
@@ -456,11 +509,15 @@ export function makePages(d) {
         h('td', { class: 'soft nowrap', 'data-time': Boolean(s.next_charge) }, s.cancel_at_period_end ? `Ends ${day(s.next_charge)}` : s.status === 'past_due' ? (s.next_try ? `Tries again ${day(s.next_try)}` : 'Waits for the customer') : s.next_charge ? day(s.next_charge) : '-'))));
     }
     await add();
+    const search = h('input', { type: 'search', value: subs.search, placeholder: 'Description or ID', 'aria-label': 'Search subscriptions' });
+    const again = () => ((subs.search = search.value.trim()), subscriptions().catch(oops));
+    const any = subs.status || subs.search;
     draw(
-      head('Subscriptions', 'Charges that repeat. The card stays with the channel; we use the token it returned.', labeled('Show', select([['', 'All'], ['active', 'Active'], ['past_due', 'Payment failed'], ['incomplete', 'Not started'], ['canceled', 'Canceled'], ['ended', 'Ended']], subStatus, (v) => ((subStatus = v), subscriptions().catch(oops))))),
+      head('Subscriptions', 'Charges that repeat. The card stays with the channel; we use the token it returned.'),
+      (rows.children.length > 0 || any) && h('form', { class: 'filters', onsubmit: (e) => (e.preventDefault(), again()) }, h('div', { class: 'grow find' }, labeled('Search', search), h('button', { class: 'btn plain' }, 'Search')), labeled('Show', select([['', 'All subscriptions'], ['active', 'Active'], ['past_due', 'Payment failed'], ['incomplete', 'Not started'], ['canceled', 'Canceled'], ['ended', 'Ended']], subs.status, (v) => ((subs.status = v), again())))),
       rows.children.length
         ? [h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, ['Amount', 'Status', 'Payments', 'Next charge'].map((t) => h('th', {}, t)))), rows)), h('p', { class: 'more' }, more)]
-        : subStatus ? empty('Nothing here', 'No subscription has this status.') : empty('No subscriptions yet', 'Your shop creates them with POST /v1/subscriptions. The customer makes the first payment at the checkout; the rest follows on its own.'),
+        : any ? empty('Nothing matches', 'Try another search, or show all subscriptions.', h('button', { class: 'btn plain', onclick: () => ((subs = { status: '', search: '' }), subscriptions().catch(oops)) }, 'Show all subscriptions')) : empty('No subscriptions yet', 'Your shop creates them with POST /v1/subscriptions. The customer makes the first payment at the checkout; the rest follows on its own.'),
     );
   }
 
@@ -469,17 +526,24 @@ export function makePages(d) {
     const news = await recall(`subscriptions/${id}`);
     const s = await api('GET', `/dashboard/subscriptions/${id}`);
     const running = s.status !== 'canceled' && s.status !== 'ended';
+    const what = about({ id, description: s.description ?? 'Subscription' });
     const cancel = () => {
       let atEnd = s.status === 'active';
       const pick = (v, text) => h('label', {}, h('input', { type: 'radio', name: 'end', checked: atEnd === v, onchange: () => (atEnd = v) }), text);
-      act(`/dashboard/subscriptions/${id}/cancel`, 'Cancel this subscription', [s.status === 'active' ? h('div', { class: 'options column' }, pick(true, 'When the paid period ends'), pick(false, 'Now')) : null, h('p', { class: 'soft small' }, 'No further charges are made. Payments already made are not refunded; do that on the payment itself.')], 'Cancel subscription', () => ({ at_period_end: atEnd }), () => subscription(id).catch(oops), 'Keep it');
+      act(`/dashboard/subscriptions/${id}/cancel`, 'Cancel this subscription', [what, s.status === 'active' ? h('div', { class: 'options column' }, pick(true, 'When the paid period ends'), pick(false, 'Now')) : null, h('p', { class: 'soft small' }, 'No further charges are made. Payments already made are not refunded; do that on the payment itself.')], 'Cancel subscription', () => ({ at_period_end: atEnd }), () => subscription(id).catch(oops), 'Keep it', () => (atEnd ? 'It ends when the paid period is over' : 'Subscription canceled'));
     };
-    const askLink = () => act(`/dashboard/subscriptions/${id}/payment_link`, 'Have the payment link sent?', h('p', {}, 'Your own server gets a webhook and sends the link to the customer, because only it knows how to reach them. The link itself is never shown here: whoever has it can act as the customer.'), 'Ask your server', () => ({}), () => subscription(id).catch(oops), undefined, () => 'Your server has been asked');
+    const askLink = () => act(`/dashboard/subscriptions/${id}/payment_link`, 'Have the payment link sent?', [what, h('p', {}, 'Your own server gets a webhook and sends the link to the customer, because only it knows how to reach them. The link itself is never shown here: whoever has it can act as the customer.')], 'Ask your server', () => ({}), () => subscription(id).catch(oops), undefined, () => 'Your server has been asked');
     const facts = [
       ['Amount', `${cash(s.amount, s.currency)} ${every(s)}`], ['Payments made', `${s.charges}${s.max_charges ? ` of ${s.max_charges}` : ''}`],
       s.next_charge && !s.cancel_at_period_end && s.status === 'active' && ['Next charge', h('span', { 'data-time': true }, day(s.next_charge))], s.cancel_at_period_end && running && ['Ends', h('span', { 'data-time': true }, day(s.next_charge))], s.cancel_reason && ['Why it stopped', ENDED[s.cancel_reason] ?? word(s.cancel_reason)],
       ['Channel', s.channel ? d.channelName(s.channel) : 'Chosen at the checkout'], ['Description', s.description ?? 'None'], ['Our ID', h('code', { 'data-id': true }, s.id)],
     ].filter(Boolean);
+    const rows = h('tbody');
+    const more = older(rows, { data: s.payments, has_more: s.has_more }, (p) => h('tr', { class: 'click', onclick: () => (go('payments', false), payment(p.id).catch(oops)) },
+          h('td', {}, h('button', { class: 'text amount', 'aria-label': `Open payment of ${cash(p.amount, p.currency)}` }, cash(p.amount, p.currency))), h('td', {}, payState(p), p.attempts > 1 && h('div', { class: 'soft small' }, `Tried ${p.attempts} times`)), h('td', {}, cardText(p.card) ?? '-'), h('td', { class: 'soft nowrap', 'data-time': true }, when(p.created, false))), async (last) => {
+      const next = await api('GET', `/dashboard/subscriptions/${id}?before=${last}`);
+      return { data: next.payments, has_more: next.has_more };
+    });
     draw(
       h('button', { class: 'text back', onclick: () => subscriptions().catch(oops) }, 'Back to subscriptions'),
       news && h('p', { class: 'news', role: 'status' }, news),
@@ -488,8 +552,7 @@ export function makePages(d) {
         d.me().staff.money ? h('div', { class: 'buttons' }, h('button', { class: 'btn', onclick: askLink }, 'Ask your server to send the payment link')) : h('span', {}, ' Ask someone who may move money to have the link sent.'),
         s.link_requests.map((r) => h('span', { class: 'small line' }, 'Asked ', h('span', { 'data-time': true }, when(r.created)), `${who(r.actor)}. ${{ delivered: 'Your server took the message', pending: 'The message is on its way to your server', failed: 'Your server did not take the message. Look under Webhooks' }[r.delivery]}.`))),
       h('div', { class: 'detail' },
-        h('section', {}, h('h2', {}, 'Payments'), table(['Amount', 'Status', 'Card', 'Created (UTC)'], s.payments.map((p) => h('tr', { class: 'click', onclick: () => (go('payments', false), payment(p.id).catch(oops)) },
-          h('td', {}, h('button', { class: 'text amount', 'aria-label': `Open payment of ${cash(p.amount, p.currency)}` }, cash(p.amount, p.currency))), h('td', {}, payState(p), p.attempts > 1 && h('div', { class: 'soft small' }, `Tried ${p.attempts} times`)), h('td', {}, cardText(p.card) ?? '-'), h('td', { class: 'soft nowrap', 'data-time': true }, when(p.created, false)))))),
+        h('section', {}, h('h2', {}, 'Payments'), table(['Amount', 'Status', 'Card', 'Created (UTC)'], rows), h('p', { class: 'more' }, more)),
         h('aside', {}, h('h2', {}, 'Details'), h('dl', {}, facts.map(([k, v]) => [h('dt', {}, k), h('dd', {}, v)])))),
     );
   }
@@ -533,6 +596,7 @@ export function makePages(d) {
       const events = eventInput(event_types, ['*']);
       let made;
       openDialog('Add a webhook', [labeled('Web address on your server', url), labeled('Name (optional)', text), events.el], {
+        guard: true,
         submit: async () => (made = await api('POST', '/v1/webhook_endpoints', { url: url.value.trim(), description: text.value.trim() || null, events: events.get() })),
         done: () => (webhook(made.id).catch(oops), showSecret(made)),
       }).button('Add webhook');
@@ -559,9 +623,16 @@ export function makePages(d) {
       const url = h('input', { type: 'url', required: true, value: e.url });
       const text = h('input', { maxlength: 200, value: e.description ?? '' });
       const events = eventInput(event_types, e.events);
+      const before = { url: e.url, description: e.description, events: e.events, active: e.active };
       let on = e.active;
       const state = h('label', { class: 'switch' }, h('input', { type: 'checkbox', role: 'switch', checked: on, onchange: (x) => (on = x.target.checked) }), h('span', {}, 'Send events to this address'));
-      openDialog('Edit webhook', [labeled('Web address on your server', url), labeled('Name (optional)', text), state, events.el], { submit: async () => (await api('PUT', `/v1/webhook_endpoints/${id}`, { url: url.value.trim(), description: text.value.trim() || null, events: events.get(), active: on }), toast('Webhook saved')), done: again }).button('Save webhook');
+      openDialog('Edit webhook', [labeled('Web address on your server', url), labeled('Name (optional)', text), state, events.el], { guard: true, submit: async () => {
+        // Only what was changed here, so that nobody's change from meanwhile is undone.
+        const next = { url: url.value.trim(), description: text.value.trim() || null, events: events.get(), active: on };
+        const plain = (v) => JSON.stringify(Array.isArray(v) ? [...v].sort() : v);
+        await api('PUT', `/v1/webhook_endpoints/${id}`, Object.fromEntries(Object.entries(next).filter(([k, v]) => plain(v) !== plain(before[k]))));
+        toast('Webhook saved');
+      }, done: again }).button('Save webhook');
     };
     const remove = () => openDialog('Remove this webhook?', h('p', {}, 'Nothing more is sent there, and its log is deleted. Events that wait for another try are dropped.'), { submit: async () => (await api('DELETE', `/v1/webhook_endpoints/${id}`), toast('Webhook removed')), done: () => webhooks().catch(oops) }).button('Remove webhook');
     const roll = () => {
@@ -584,11 +655,13 @@ export function makePages(d) {
       h('td', {}, x.status === 'pending' ? h('span', { class: 'badge wait' }, 'Waiting') : badge(x.status)),
       h('td', {}, x.error ?? (x.http_status ? `Answered ${x.http_status}` : 'Not sent yet'), h('div', { class: 'soft small' }, x.ms !== null && h('span', { 'data-time': true }, time(x.ms)), x.ms !== null && ', ', count(x.tries, 'try', 'tries'), x.next_try && [', next ', h('span', { 'data-time': true }, when(x.next_try))])),
       h('td', {}, admin() && h('button', { class: 'text', 'aria-label': `Send ${x.type} again`, onclick: send(`/v1/webhook_deliveries/${x.id}/resend`) }, 'Send again')));
+    const rows = h('tbody');
+    const more = older(rows, log, line, (last) => api('GET', `/v1/webhook_endpoints/${id}/deliveries?starting_after=${last}`));
     draw(
       h('button', { class: 'text back', onclick: () => webhooks().catch(oops) }, 'Back to webhooks'),
       h('div', { class: 'head tight' }, h('div', {}, h('h1', { class: 'long' }, e.description ?? new URL(e.url).host), h('p', { class: 'long' }, e.url), h('p', {}, h('span', { class: `badge ${e.active ? 'good' : 'idle'}` }, e.active ? 'On' : 'Off'), ` ${wants(e)}`)), admin() && h('div', { class: 'buttons' }, h('button', { class: 'btn', onclick: send(`/v1/webhook_endpoints/${id}/test`) }, 'Send a test'), h('button', { class: 'btn plain', onclick: edit }, 'Edit'), h('button', { class: 'btn plain', onclick: roll }, 'New secret'), h('button', { class: 'btn plain', onclick: remove }, 'Remove'))),
       h('section', {}, h('h2', {}, 'Latest messages'), h('p', { class: 'soft' }, 'If your server does not answer with a 2xx status, we try again for about three days.'),
-        log.data.length ? table(['Event', 'Status', 'Your server', ''], log.data.map(line)) : h('p', { class: 'soft' }, 'Nothing sent yet. Send a test to see if your server answers.')),
+        log.data.length ? [table(['Event', 'Status', 'Your server', ''], rows), h('p', { class: 'more' }, more)] : h('p', { class: 'soft' }, 'Nothing sent yet. Send a test to see if your server answers.')),
     );
   }
 
@@ -605,7 +678,19 @@ export function makePages(d) {
   const FILE = { receipt: 'Receipt', shipping: 'Shipping proof', refund_policy: 'Refund policy', cancellation_policy: 'Cancellation policy', customer_communication: 'Messages with the customer', service: 'Proof of service', other: 'Other' };
 
   function answer(x, again) {
-    const text = h('textarea', { rows: 6, maxlength: 20000, placeholder: 'Say in a few plain sentences why the payment was right. The bank reads this first.' });
+    // Kept while it is being written, so that closing the window, a reload or a session that ends does not cost an hour's work.
+    const DRAFT = `hover-answer:${d.me().staff.id}:${x.id}`;
+    const store = (v) => {
+      try {
+        if (v) sessionStorage.setItem(DRAFT, v);
+        else sessionStorage.removeItem(DRAFT);
+      } catch {}
+    };
+    let before = '';
+    try {
+      before = sessionStorage.getItem(DRAFT) ?? '';
+    } catch {}
+    const text = h('textarea', { value: before, oninput: () => store(text.value),  rows: 6, maxlength: 20000, placeholder: 'Say in a few plain sentences why the payment was right. The bank reads this first.' });
     const files = [];
     const list = h('ul', { class: 'files' });
     const drawFiles = () => list.replaceChildren(...files.map((f, i) => h('li', {}, h('span', {}, f.name), select(Object.entries(FILE), f.category, (v) => (f.category = v), { 'aria-label': `What is ${f.name}?` }), h('button', { type: 'button', class: 'icon', 'aria-label': `Remove ${f.name}`, onclick: () => (files.splice(i, 1), drawFiles()) }, '×'))));
@@ -620,14 +705,14 @@ export function makePages(d) {
     let submit = true;
     const mode = (v, t) => h('label', {}, h('input', { type: 'radio', name: 'submit', checked: submit === v, onchange: () => (submit = v) }), t);
     act(`/dashboard/disputes/${x.id}/evidence`, 'Answer the chargeback', [
-      h('p', {}, `${cash(x.amount, x.currency)}. ${reason(x.reason)}.`, x.evidence_due_by && ` Answer by ${deadline(x.evidence_due_by)}.`),
+      about({ ...x, id: x.payment }), h('p', {}, `${cash(x.amount, x.currency)}. ${reason(x.reason)}.`, x.evidence_due_by && ` Answer by ${deadline(x.evidence_due_by)}.`),
       HELP[x.reason] && h('div', { class: 'help' }, h('strong', {}, 'What helps with this reason'), h('ul', {}, HELP[x.reason].map((t) => h('li', {}, t)))),
       labeled('Your side of the story', text), labeled('Documents, PDF up to 1 MB each', pick), list,
       h('div', { class: 'options column' }, mode(true, 'Submit to the bank now. You can do this once'), mode(false, 'Save at the channel and submit later')),
     ], 'Send', () => {
       if (!text.value.trim() && !files.length) throw new Error('Write something or add a document.');
       return { text: text.value.trim() || undefined, files: files.length ? files : undefined, submit };
-    }, again);
+    }, again, undefined, () => (store(''), submit ? 'Answer submitted to the bank' : 'Saved at the channel, not submitted yet'), undefined, () => files.length > 0);
   }
   const base64 = (file) => new Promise((done, fail) => {
     const r = new FileReader();
@@ -638,7 +723,7 @@ export function makePages(d) {
 
   function caseCard(x, again) {
     const may = d.me().staff.money;
-    const accept = (x) => act(`/dashboard/disputes/${x.id}/accept`, 'Give up this chargeback?', [about({ ...x, id: x.payment }), h('p', {}, `The customer keeps ${cash(x.amount, x.currency)} and you cannot answer any more.`)], 'Accept the loss', () => ({}), again);
+    const accept = (x) => act(`/dashboard/disputes/${x.id}/accept`, 'Give up this chargeback?', [about({ ...x, id: x.payment }), h('p', {}, `The customer keeps ${cash(x.amount, x.currency)} and you cannot answer any more.`)], 'Accept the loss', () => ({}), again, undefined, () => `${cash(x.amount, x.currency)} given up`);
       const soon = x.evidence_due_by ? Math.ceil((x.evidence_due_by * 1000 - Date.now()) / 86400_000) : null;
       return h('li', { class: `case ${x.status}` },
         h('div', { class: 'row' }, h('h2', {}, cash(x.amount, x.currency)), badge(x.status)),
@@ -649,8 +734,9 @@ export function makePages(d) {
         h('div', { class: 'buttons' }, x.status === 'needs_response' && (may ? [x.can.answer && h('button', { class: 'btn', onclick: () => answer(x, again) }, 'Answer'), x.can.accept && h('button', { class: 'btn plain', onclick: () => accept(x) }, 'Give up'), !x.can.answer && h('p', { class: 'soft' }, `Answer this one at ${d.channelName(x.processor)}.`)] : h('p', { class: 'soft small' }, 'Your account may not answer chargebacks.')), link('See the payment', () => (go('payments', false), payment(x.payment).catch(oops)))));
     }
 
-  let cases = { status: '', search: '' };
+  let cases = { status: '', search: '', ...kept.cases };
   async function chargebacks() {
+    keep();
     const draw = d.at('chargebacks');
     const again = () => chargebacks().catch(oops);
     const list = h('ul', { class: 'cases' });
@@ -736,17 +822,19 @@ export function makePages(d) {
 
   async function settlements() {
     const draw = d.at('settlements');
-    const { data } = await api('GET', '/v1/settlements');
+    const list = await api('GET', '/v1/settlements');
+    const { data } = list;
+    const rows = h('tbody');
     const input = h('input', { type: 'file', accept: '.csv,.txt,.tsv,text/csv', hidden: true, onchange: () => input.files[0] && importFile(input.files[0]) });
     const drop = d.canEdit() && h('label', { class: 'dropfile', ondragover: (e) => (e.preventDefault(), drop.classList.add('over')), ondragleave: () => drop.classList.remove('over'), ondrop: (e) => (e.preventDefault(), drop.classList.remove('over'), e.dataTransfer.files[0] && importFile(e.dataTransfer.files[0])) }, input, h('strong', {}, 'Drop a settlement file here'), h('span', {}, 'or click to choose one. Files from Stripe, Adyen and PayPal are recognised; for others you name the columns.'));
     draw(
       head('Settlements', 'Import the file a channel sends with each payout. We compare it with your payments and show what does not match.'),
       drop,
       data.length
-        ? table(['File', 'Channel', 'Paid out', { text: 'Fees', num: true }, 'Result', 'Covers'], data.map((s) => {
+        ? [table(['File', 'Channel', 'Paid out', { text: 'Fees', num: true }, 'Result', 'Covers'], rows), h('p', { class: 'more' }, older(rows, list, (s) => {
             const sums = netOf(s);
             return h('tr', { class: 'click', onclick: () => settlement(s.id).catch(oops) }, h('td', {}, link(s.name, null)), h('td', {}, d.channelName(s.channel)), h('td', {}, sums.map((x) => h('div', {}, cash(x.net, x.currency)))), h('td', { class: 'num' }, sums.map((x) => h('div', {}, x.rate === null ? '-' : `${x.rate.toFixed(2)}%`))), h('td', {}, s.different ? h('span', { class: 'badge bad' }, count(s.different, 'difference')) : h('span', { class: 'badge good' }, 'All match')), h('td', { class: 'soft', 'data-time': true }, s.first_date ? (day(s.first_date) === day(s.last_date) ? day(s.first_date) : `${day(s.first_date)} to ${day(s.last_date)}`) : 'No dates'));
-          }))
+          }, (last) => api('GET', `/v1/settlements?starting_after=${last}`)))]
         : empty('No files yet', 'Download the payout or settlement report from your channel and drop it above.'),
     );
   }
@@ -769,7 +857,9 @@ export function makePages(d) {
       h('button', { class: 'text back', onclick: () => settlements().catch(oops) }, 'Back to settlements'),
       h('div', { class: 'head tight' }, h('div', {}, h('h1', {}, s.name), h('p', {}, `${d.channelName(s.channel)}, ${count(s.lines, 'line')}, ${count(s.matched, 'payment')} matched`)), d.canEdit() && h('button', { class: 'btn plain', onclick: remove }, 'Remove file')),
       h('section', {}, h('h2', {}, 'What the file says'), table(['', { text: 'Lines', num: true }, { text: 'Amount', num: true }, { text: 'Fees', num: true }, { text: 'Net', num: true }], s.totals.map((t) => h('tr', {}, h('td', {}, KIND[t.kind]), h('td', { class: 'num' }, t.lines), h('td', { class: 'num' }, cash(t.gross, t.currency)), h('td', { class: 'num' }, t.fee ? cash(t.fee, t.net_currency) : '-'), h('td', { class: 'num' }, cash(t.net, t.net_currency)))))),
-      h('section', {}, h('h2', {}, s.different ? count(s.different, 'difference') : 'Everything matches'), s.different
+      h('section', {}, h('h2', {}, s.different ? count(s.different, 'difference') : s.undated ? 'Every line in the file matches' : 'Everything matches'),
+        s.undated > 0 && h('p', { class: 'notice' }, `${s.undated === s.lines ? 'No line has' : `${count(s.undated, 'payment')} in this file ${s.undated === 1 ? 'has' : 'have'}`} a date we can read for certain, so payments that are missing from the file may not show up here. Use dates like 2026-12-31.`),
+        s.different > s.differences.length && h('p', { class: 'notice' }, `The first ${s.differences.length} are listed.`), s.different
         ? table(['What', 'Details', 'Payment'], s.differences.map((x) => h('tr', {}, h('td', {}, h('strong', {}, DIFF[x.kind][0])), h('td', {}, DIFF[x.kind][1](x)), h('td', {}, x.payment ? link('Open payment', () => (go('payments', false), payment(x.payment).catch(oops)), { 'aria-label': `Open payment ${x.payment}` }) : h('code', {}, x.reference ?? 'No reference')))))
         : h('p', { class: 'soft' }, 'Each payment in the file was paid out in full.')),
     );

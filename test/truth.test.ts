@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { createHmac } from 'node:crypto';
 import { ChannelError } from '../src/errors.ts';
 import { Insights } from '../src/core/insights.ts';
 import { Staff } from '../src/core/staff.ts';
 import { openDb } from '../src/db.ts';
-import { rand, start, whole } from './helpers.ts';
+import { money, readFile as readSettlement } from '../src/core/settlements.ts';
+import { fakeApi, rand, start, whole } from './helpers.ts';
 
 /** What people are told must be what happened, also when answers get lost, somebody else was faster, or lists are long. */
 type App = Awaited<ReturnType<typeof start>>;
@@ -201,4 +203,163 @@ test('a refund that the channel never answered is found again, not sent anew by 
   ch.refund = real;
   assert.equal(first.body.refund.status, 'pending');
   assert.equal((await d.post(`/dashboard/payments/${p.id}/refund`, { amount: 400, reason: 'duplicate', seen: 0 })).body.error.code, 'out_of_date');
+}));
+
+// Accepted is not done: channels that confirm a capture later, and then perhaps say no.
+const types = async (s: App, id: string) => (await s.db.all('SELECT type FROM events WHERE payment_id = ? OR data LIKE ? ORDER BY id', [id, `%"id":"${id}"%`])).map((e) => e.type);
+
+test('adyen: a capture is pending until Adyen confirms it, and a refusal reaches the merchant once', async () => {
+  const s = await start({ ADYEN_TEST_API_KEY: 'x', ADYEN_TEST_HMAC_KEY: '00', ADYEN_TEST_MERCHANT_ACCOUNT: 'M' });
+  const api = fakeApi(({ url }) => ({ body: url.pathname.endsWith('/paymentLinks') ? { id: `PL${rand()}`, status: 'active', url: 'https://pay.test/' } : { pspReference: rand() } }));
+  const hook = async (n: Record<string, any>) => {
+    const text = [n.pspReference, n.originalReference, 'M', n.merchantReference, n.amount.value, n.amount.currency, n.eventCode, n.success].map((v) => v ?? '').join(':');
+    const r = await s.post('/webhooks/test/adyen', { notificationItems: [{ NotificationRequestItem: { ...n, merchantAccountCode: 'M', additionalData: { hmacSignature: createHmac('sha256', Buffer.from('00', 'hex')).update(text).digest('base64') } } }] });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+  };
+  const amount = { value: 1000, currency: 'USD' };
+  const look = async (id: string) => (await s.get(`/v1/payments/${id}`)).body;
+  const authorize = async () => {
+    const p = (await s.post('/v1/payments', { amount: 1000, currency: 'USD', country: 'US', capture_method: 'manual', channel: 'adyen' })).body;
+    const ref = rand().toUpperCase();
+    await hook({ eventCode: 'AUTHORISATION', success: 'true', pspReference: ref, merchantReference: `${p.id}:1`, amount });
+    assert.equal((await look(p.id)).status, 'authorized', JSON.stringify(p));
+    return { id: p.id, ref, merchantReference: `${p.id}:1` };
+  };
+  try {
+    const p = await authorize();
+    const sent = (await s.post(`/v1/payments/${p.id}/capture`)).body;
+    assert.deepEqual([sent.status, sent.amount_captured, sent.pending_operation], ['authorized', 0, 'capture']);
+    const no = { eventCode: 'CAPTURE', success: 'false', reason: 'Authorisation expired', pspReference: rand(), originalReference: p.ref, merchantReference: p.merchantReference, amount };
+    await hook(no);
+    await hook(no);
+    const after = await look(p.id);
+    assert.deepEqual([after.status, after.pending_operation, after.operation_error], ['authorized', null, { operation: 'capture', code: 'capture_failed', message: 'Authorisation expired' }]);
+    assert.equal((await types(s, p.id)).filter((x) => x === 'payment.capture_failed').length, 1);
+    const seen = async () => (await new Insights(s.service).payments('test', { status: 'operation_failed', search: p.id })).data.length;
+    assert.equal(await seen(), 1);
+
+    // The second try works, so nothing is wrong any more. Then the card network refuses it after all.
+    assert.equal((await s.post(`/v1/payments/${p.id}/capture`)).body.operation_error, null);
+    await hook({ ...no, success: 'true', reason: '', pspReference: rand() });
+    assert.deepEqual([(await look(p.id)).status, (await look(p.id)).amount_captured, await seen()], ['succeeded', 1000, 0]);
+    const undone = { ...no, eventCode: 'CAPTURE_FAILED', success: 'true', pspReference: rand() };
+    await hook(undone);
+    await hook(undone);
+    assert.equal((await look(p.id)).amount_returned, 1000, 'counted once');
+    assert.equal((await s.post('/v1/refunds', { payment: p.id })).body.error.code, 'amount_too_large', 'money that never came cannot be refunded');
+
+    const q = await authorize();
+    assert.equal((await s.post(`/v1/payments/${q.id}/void`)).body.pending_operation, 'void');
+    await hook({ ...no, eventCode: 'CANCELLATION', reason: 'Already captured', originalReference: q.ref, merchantReference: q.merchantReference, pspReference: rand() });
+    assert.equal((await look(q.id)).operation_error.operation, 'void');
+  } finally {
+    api.restore();
+    await s.stop();
+  }
+});
+
+test('checkout.com: a declined capture, by webhook and without one', async () => {
+  const s = await start({ CHECKOUT_COM_TEST_SECRET_KEY: 'sk_sbox_x', CHECKOUT_COM_TEST_PUBLIC_KEY: 'pk_sbox_x', CHECKOUT_COM_TEST_WEBHOOK_SECRET: 'w', CHECKOUT_COM_TEST_PROCESSING_CHANNEL_ID: 'pc_x' });
+  const api = fakeApi(({ url, method }) => ({ body: url.pathname.endsWith('/captures') ? { action_id: 'act' } : { id: method === 'GET' ? url.pathname.split('/')[2] : `pay_${rand()}`, status: 'Authorized', approved: true, currency: 'USD', amount: 1000 } }));
+  try {
+    const hold = async () => {
+      const p = await s.pay('tok_x', { capture_method: 'manual', country: 'US' }, 'checkout_com');
+      assert.equal(p.status, 'authorized', JSON.stringify(p));
+      assert.equal((await s.post(`/v1/payments/${p.id}/capture`)).body.pending_operation, 'capture');
+      return p;
+    };
+    const p = await hold();
+    const body = JSON.stringify({ type: 'payment_capture_declined', data: { id: p.reference, response_code: '20087', response_summary: 'Bad track data' } });
+    assert.equal((await s.post('/webhooks/test/checkout_com', body, { 'cko-signature': createHmac('sha256', 'w').update(body).digest('hex') })).status, 200);
+    assert.equal((await s.get(`/v1/payments/${p.id}`)).body.operation_error.message, 'Bad track data');
+
+    // No webhook comes. A minute later that means nothing yet; when the channel still knows of no capture after a while, say so.
+    const q = await hold();
+    assert.equal((await s.post(`/v1/payments/${q.id}/sync`)).body.pending_operation, 'capture');
+    await s.db.run('UPDATE payments SET op_started = op_started - 200 WHERE id = ?', [q.id]);
+    const late = (await s.post(`/v1/payments/${q.id}/sync`)).body;
+    assert.deepEqual([late.pending_operation, late.operation_error.code], [null, 'not_confirmed']);
+    assert.equal((await types(s, q.id)).filter((x) => x === 'payment.capture_failed').length, 1);
+  } finally {
+    api.restore();
+    await s.stop();
+  }
+});
+
+test('a failed refund is on the list until it is made good, here or another way', withApp(async (s) => {
+  const d = await desk(s);
+  const ch: any = s.registry.get('simulator', 'test');
+  const real = ch.refund;
+  const p = await s.pay('sim_success');
+  const insights = new Insights(s.service);
+  const owed = async () => (await insights.payments('test', { status: 'refund_owed', search: p.id })).data.length;
+  const fail = async () => {
+    ch.refund = async ({ refundId }: any) => ({ reference: `f_${refundId}`, status: 'failed', error: { code: 'x', message: 'Account closed' } });
+    await s.post('/v1/refunds', { payment: p.id, amount: 100 });
+    ch.refund = real;
+    return (await insights.payment('test', p.id)).refunds.at(-1) as any;
+  };
+  await fail();
+  assert.equal(await owed(), 1);
+  const good = (await s.post('/v1/refunds', { payment: p.id, amount: 100 })).body;
+  assert.equal(await owed(), 0);
+  const again = await fail();
+  assert.equal(await owed(), 1);
+  assert.equal((await d.post(`/dashboard/refunds/${good.id}/settled`, {})).status, 400, 'only what failed');
+  assert.equal((await (await desk(s, {})).post(`/dashboard/refunds/${again.id}/settled`, {})).status, 403);
+  assert.equal((await d.post(`/dashboard/refunds/${again.id}/settled`, {})).status, 200);
+  assert.equal((await d.post(`/dashboard/refunds/${again.id}/settled`, {})).status, 200);
+  assert.equal(await owed(), 0);
+  assert.equal((await types(s, p.id)).filter((x) => x === 'refund.settled_elsewhere').length, 1);
+}));
+
+test('the overview counts what its lists show', withApp(async (s) => {
+  const insights = new Insights(s.service);
+  const p = await s.pay('sim_success', { capture_method: 'manual' });
+  await s.db.run("UPDATE payments SET pending_op = 'capture', op_started = 1 WHERE id = ?", [p.id]); // no word for an hour
+  const o = await insights.overview('test', 7);
+  for (const [n, status] of [[o.stuck, 'no_answer'], [o.late_approvals, 'late_new'], [o.failed_refunds, 'refund_owed'], [o.failed_operations, 'operation_failed']] as const) assert.equal(n, (await insights.summary('test', { status })).count, status);
+  assert.ok(o.stuck >= 1);
+  await s.db.run('UPDATE payments SET pending_op = NULL, op_started = NULL WHERE id = ?', [p.id]);
+}));
+
+test('one webhook per address and mode', withApp(async (s) => {
+  const [a, b] = [`https://${rand()}.example.com/in`, `https://${rand()}.example.com/in`];
+  const e = (await s.post('/v1/webhook_endpoints', { url: a })).body;
+  const twice = await s.post('/v1/webhook_endpoints', { url: a });
+  assert.deepEqual([twice.status, twice.body.error.code, twice.body.error.webhook_endpoint], [409, 'already_exists', e.id]);
+  const f = (await s.post('/v1/webhook_endpoints', { url: b })).body;
+  assert.equal((await s.put(`/v1/webhook_endpoints/${f.id}`, { url: a })).status, 409);
+  assert.equal((await s.put(`/v1/webhook_endpoints/${e.id}`, { url: a, description: 'Same' })).status, 200);
+  await s.db.run('DELETE FROM webhook_endpoints WHERE id IN (?, ?)', [e.id, f.id]);
+}));
+
+test('settlement files: amounts are exact, dates are UTC and never guessed', () => {
+  assert.equal(money('1.234', 'EUR'), 123, 'a fee may have fractions of a cent');
+  for (const [v, c] of [['10.005', 'EUR'], ['1.234', 'EUR'], ['100.5', 'JPY']]) assert.throws(() => money(v, c!, true), /not an exact amount/);
+  for (const [v, c, n] of [['10.50', 'EUR', 1050], ['10.500', 'EUR', 1050], ['1.234,50', 'EUR', 123450], ['1,234', 'EUR', 123400], ['100.00', 'JPY', 100], ['1.234', 'KWD', 1234]] as const) assert.equal(money(v, c, true), n, v);
+  const zone = process.env.TZ;
+  process.env.TZ = 'America/Los_Angeles';
+  try {
+    const date = (v: string) => readSettlement(`Ref;Total;Cur;Day\nx;1;EUR;${v}\n`, { reference: 'Ref', gross: 'Total', currency: 'Cur', date: 'Day' }).lines[0]!.date;
+    const day = Date.UTC(2026, 11, 31) / 1000;
+    for (const v of ['2026-12-31', '31/12/2026', '31.12.2026', '12/31/2026', 'Dec 31, 2026', '31-Dec-2026', '2026-12-31 00:00', '2026-12-31T00:00:00.000Z', '2026-12-31 01:00:00 +0100', '31/12/2026 00:00']) assert.equal(date(v), day, v);
+    assert.equal(date('05/05/2026'), Date.UTC(2026, 4, 5) / 1000);
+    for (const v of ['03/04/2026', 'someday', '']) assert.equal(date(v), null, v);
+  } finally {
+    if (zone === undefined) delete process.env.TZ;
+    else process.env.TZ = zone;
+  }
+});
+
+test('a request that the server never finished says so after a while', withApp(async (s) => {
+  const key = { 'idempotency-key': rand() };
+  const body = { amount: 100, currency: 'EUR' };
+  await s.post('/v1/payments', body, key);
+  const cut = (age: number) => s.db.run('UPDATE idempotency_keys SET status = NULL, response = NULL, created = ? WHERE id = ?', [Math.floor(Date.now() / 1000) - age, `test:${key['idempotency-key']}`]);
+  await cut(5);
+  assert.equal((await s.post('/v1/payments', body, key)).body.error.code, 'request_in_progress');
+  await cut(3600);
+  assert.equal((await s.post('/v1/payments', body, key)).body.error.code, 'outcome_unknown');
+  assert.equal((await (await desk(s)).get(`/dashboard/operations/${key['idempotency-key']}`)).body.state, 'cut_short');
 }));

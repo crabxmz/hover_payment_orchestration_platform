@@ -62,8 +62,11 @@ function parseCsv(text: string, delimiter: string): string[][] {
   return rows;
 }
 
-/** "1,234.50", "1.234,50", "(12.00)", "-3" in major units -> minor units. */
-export function money(v: string | undefined, currency: string): number {
+/**
+ * "1,234.50", "1.234,50", "(12.00)", "-3" in major units -> minor units. `exact`: what a customer paid. It has no
+ * fractions of a cent, so an amount that does is misread or damaged, and rounding would hide that. Fees may have them.
+ */
+export function money(v: string | undefined, currency: string, exact = false): number {
   let s = (v ?? '').trim().replace(/[^\d.,()+-]/g, '');
   if (!s) return 0;
   const negative = /^\(.*\)$/.test(s) || s.startsWith('-') || s.endsWith('-');
@@ -76,6 +79,7 @@ export function money(v: string | undefined, currency: string): number {
   const [whole, part = '', extra] = s.split('.');
   const digits = exponent(currency);
   if (extra !== undefined || !/^\d+$/.test(whole || '0') || !/^\d*$/.test(part)) throw new Error(`"${v}" is not an amount`);
+  if (exact && /[1-9]/.test(part.slice(digits))) throw new Error(`"${v}" is not an exact amount in ${currency}, which has ${digits || 'no'} decimals${part.length === 3 ? '. If it means thousands, write it without the separator' : ''}`);
   const n = Number(whole || '0') * 10 ** digits + Math.round(Number(`0.${part || 0}`) * 10 ** digits);
   return negative ? -n : n;
 }
@@ -88,7 +92,10 @@ function date(v: string | undefined): number | null {
   if (!v) return null;
   const s = v.trim();
   if (/^\d{10}$/.test(s)) return Number(s);
-  const t = Date.parse(/^\d{4}[-/]\d\d[-/]\d\d[ T]\d\d:\d\d(:\d\d)?$/.test(s) ? `${s.replaceAll('/', '-').replace(' ', 'T')}Z` : s.replace(/ ([+-]\d{4})$/, '$1'));
+  // 03/04/2026 is April in Paris and March in New York. Only a day after the 12th tells them apart; never guess.
+  const [, a, b, y, rest] = /^(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})(.*)$/.exec(s) ?? [];
+  if (y) return a !== b && Number(a) <= 12 && Number(b) <= 12 ? null : date(`${y}-${(Number(a) > 12 ? b! : a!).padStart(2, '0')}-${(Number(a) > 12 ? a! : b!).padStart(2, '0')}${rest}`);
+  const t = Date.parse(/^\d{4}[-/]\d\d[-/]\d\d[ T]\d\d:\d\d(:\d\d(\.\d+)?)?$/.test(s) ? `${s.replaceAll('/', '-').replace(' ', 'T')}Z` : /^\d{4}-\d\d-\d\d$|(Z|[A-Z]{3,}|:\d\d.*[+-]\d\d:?\d\d)$/.test(s) ? s.replace(/ ([+-]\d{4})$/, '$1') : `${s} UTC`); // never the server's own time zone
   return Number.isNaN(t) ? null : Math.floor(t / 1000);
 }
 const some = (...v: (string | undefined)[]) => v.filter((x): x is string => Boolean(x?.trim())).map((x) => x.trim());
@@ -160,7 +167,7 @@ function mapped(m: Mapping): Format {
       const currency = code(col(c, 'currency'));
       const kind = kindOf(col(c, 'type') ?? '');
       const sign = kind === 'refund' || kind === 'dispute' ? -1 : 1;
-      let gross = money(col(c, 'gross'), currency);
+      let gross = money(col(c, 'gross'), currency, true);
       if (sign < 0) gross = -Math.abs(gross);
       const fee = -Math.abs(money(col(c, 'fee'), currency));
       return { kind, references: some(col(c, 'reference')), currency, gross, fee, net: m.net ? money(col(c, 'net'), currency) : gross + fee, net_currency: currency, date: date(col(c, 'date')) };
@@ -200,6 +207,7 @@ export function readFile(text: string, mapping?: Mapping): { format: Format | nu
 }
 
 const now = () => Math.floor(Date.now() / 1000);
+const LISTED = 500;
 
 export class Settlements {
   db: Db;
@@ -260,14 +268,14 @@ export class Settlements {
     if (!s) throw new ApiError(404, 'not_found', `No such settlement: ${id}`);
     return s;
   }
-  async list(mode: Mode) {
-    const rows = await this.db.all('SELECT id FROM settlements WHERE livemode = ? ORDER BY created DESC, id DESC LIMIT 100', [mode === 'live']);
+  async list(mode: Mode, q: { limit: number; after?: string }) {
+    const rows = await this.db.all(`SELECT id FROM settlements WHERE livemode = ? ${q.after ? 'AND id < ?' : ''} ORDER BY id DESC LIMIT ?`, [mode === 'live', ...(q.after ? [q.after] : []), q.limit + 1]);
     const data = [];
-    for (const r of rows) {
+    for (const r of rows.slice(0, q.limit)) {
       const { differences, ...rest } = await this.get(mode, r.id);
       data.push(rest);
     }
-    return { object: 'list', data, has_more: false };
+    return { object: 'list', data, has_more: rows.length > q.limit };
   }
 
   /**
@@ -297,16 +305,22 @@ export class Settlements {
       else if (refunded > p.amount_refunded) differences.push({ ...base, kind: 'refund_amount', expected: p.amount_refunded, found: refunded });
       else matched++;
     }
-    const unknown = await this.db.all("SELECT number, kind, reference, currency, gross FROM settlement_lines WHERE settlement_id = ? AND payment_id IS NULL AND kind IN ('payment', 'refund', 'dispute') ORDER BY number LIMIT 500", [id]);
+    // Enough of each to look at. How many there are is counted, so that the total is true however long the list.
+    const some = async (what: string, from: string, order: string, params: unknown[]) => {
+      const rows = await this.db.all(`SELECT ${what} ${from} ORDER BY ${order} LIMIT ${LISTED}`, params);
+      return { rows, all: rows.length < LISTED ? rows.length : Number((await this.db.all(`SELECT COUNT(*) AS n ${from}`, params))[0]!.n) };
+    };
+    const { rows: unknown, all: strangers } = await some('number, kind, reference, currency, gross', "FROM settlement_lines WHERE settlement_id = ? AND payment_id IS NULL AND kind IN ('payment', 'refund', 'dispute')", 'number', [id]);
     for (const l of unknown) differences.push({ payment: null, reference: l.reference, currency: l.currency, kind: 'unknown', line: l.number, line_kind: l.kind, found: l.gross });
     // Payments from the days this file covers that no file mentions.
-    const missing = s.first_date === null ? [] : await this.db.all(
-      `SELECT p.id, p.reference, p.currency, p.amount_captured FROM payments p WHERE p.livemode = ? AND p.processor = ? AND p.amount_captured > 0 AND p.created >= ? AND p.created <= ?
-         AND NOT EXISTS (SELECT 1 FROM settlement_lines l WHERE l.payment_id = p.id AND l.kind = 'payment') ORDER BY p.created LIMIT 500`,
+    const { rows: missing, all: unpaid } = s.first_date === null ? { rows: [], all: 0 } : await some('p.id, p.reference, p.currency, p.amount_captured',
+      `FROM payments p WHERE p.livemode = ? AND p.processor = ? AND p.amount_captured > 0 AND p.created >= ? AND p.created <= ?
+         AND NOT EXISTS (SELECT 1 FROM settlement_lines l WHERE l.payment_id = p.id AND l.kind = 'payment')`, 'p.created',
       [live, s.channel, s.first_date, s.last_date],
     );
     for (const p of missing) differences.push({ payment: p.id, reference: p.reference, currency: p.currency, kind: 'missing', expected: p.amount_captured });
+    const [undated] = await this.db.all("SELECT COUNT(*) AS n FROM settlement_lines WHERE settlement_id = ? AND kind = 'payment' AND date IS NULL", [id]);
     const sums = totals.map((t) => ({ kind: t.kind, currency: t.currency, net_currency: t.net_currency, lines: Number(t.lines), gross: Number(t.gross), fee: Number(t.fee), net: Number(t.net) }));
-    return { id: s.id, object: 'settlement', livemode: Boolean(s.livemode), channel: s.channel, name: s.name, format: s.format, lines: s.lines, first_date: s.first_date, last_date: s.last_date, created: s.created, matched, different: differences.length, totals: sums, differences };
+    return { id: s.id, object: 'settlement', livemode: Boolean(s.livemode), channel: s.channel, name: s.name, format: s.format, lines: s.lines, first_date: s.first_date, last_date: s.last_date, created: s.created, matched, undated: Number(undated!.n), different: differences.length - unknown.length - missing.length + strangers + unpaid, totals: sums, differences };
   }
 }

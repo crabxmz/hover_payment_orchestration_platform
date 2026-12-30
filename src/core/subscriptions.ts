@@ -79,13 +79,15 @@ export class Subscriptions {
       channel: s.channel, latest_payment: s.latest_payment, last_error: parse(s.last_error), description: s.description, country: s.country, customer: parse(s.customer), metadata: parse(s.metadata), created: s.created,
     };
   }
-  async list(mode: Mode, q: { limit: number; status?: string; before?: string }) {
-    const params: unknown[] = [mode === 'live', ...(q.status ? [q.status] : []), ...(q.before ? [q.before] : []), q.limit + 1];
-    const rows = await this.#db.all(`SELECT * FROM subscriptions WHERE livemode = ? ${q.status ? 'AND status = ?' : ''} ${q.before ? 'AND id < ?' : ''} ORDER BY id DESC LIMIT ?`, params);
+  /** `search`: its number, a payment of it, or part of the description. */
+  async list(mode: Mode, q: { limit: number; status?: string; before?: string; search?: string }) {
+    const params: unknown[] = [mode === 'live', ...(q.status ? [q.status] : []), ...(q.before ? [q.before] : []), ...(q.search ? [q.search, q.search, `%${q.search.toLowerCase().replace(/[\\%_]/g, '\\$&')}%`] : []), q.limit + 1];
+    const rows = await this.#db.all(`SELECT * FROM subscriptions WHERE livemode = ? ${q.status ? 'AND status = ?' : ''} ${q.before ? 'AND id < ?' : ''} ${q.search ? "AND (id = ? OR id IN (SELECT subscription_id FROM payments WHERE id = ?) OR LOWER(description) LIKE ? ESCAPE '\\')" : ''} ORDER BY id DESC LIMIT ?`, params);
     return { object: 'list', data: rows.slice(0, q.limit).map((s) => this.view(s)), has_more: rows.length > q.limit };
   }
-  async payments(id: string): Promise<Row[]> {
-    return this.#db.all('SELECT * FROM payments WHERE subscription_id = ? ORDER BY id DESC LIMIT 100', [id]);
+  async payments(id: string, limit: number, before?: string): Promise<{ rows: Row[]; has_more: boolean }> {
+    const rows = await this.#db.all(`SELECT * FROM payments WHERE subscription_id = ? ${before ? 'AND id < ?' : ''} ORDER BY id DESC LIMIT ?`, [id, ...(before ? [before] : []), limit + 1]);
+    return { rows: rows.slice(0, limit), has_more: rows.length > limit };
   }
 
   // --------------------------------------------------------------- starting

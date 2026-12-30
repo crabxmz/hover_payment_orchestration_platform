@@ -135,6 +135,9 @@ export class Service {
       amount: p.amount,
       amount_captured: p.amount_captured,
       amount_capturable: p.status === 'authorized' ? p.amount - p.amount_captured : 0,
+      // `capture` or `void`: sent, and the channel has not said yet that it is done. Until then nothing is.
+      pending_operation: (p.pending_op ?? null) as 'capture' | 'void' | null,
+      operation_error: parse(p.op_error ?? null) as { operation: 'capture' | 'void'; code: string; message: string } | null,
       // Only what a channel has confirmed. What is still on its way is reserved, but nobody has it yet.
       amount_refunded: p.amount_refunded - p.refund_pending,
       amount_refund_pending: p.refund_pending,
@@ -790,7 +793,15 @@ export class Service {
       const more = (set.amount_captured ?? 0) - p.amount_captured;
       if (more > 0) ended = [...ended, insert('captures', { id: id('cap'), payment_id: p.id, amount: more, created: now() })];
       const finished = settled || more > 0 || status === 'succeeded' || status === 'canceled';
-      if (p.pending_op && (endOp || (finished && !abandoned) || p.op_started < now() - OP_STALE)) Object.assign(set, { pending_op: null, op_started: null });
+      if (finished && p.op_error) set.op_error = null;
+      if (p.pending_op && (endOp || (finished && !abandoned) || p.op_started < now() - OP_STALE)) {
+        Object.assign(set, { pending_op: null, op_started: null });
+        // Accepted some time ago, and now the channel says that nothing has come of it. Somebody counts on it, so say so.
+        if (!endOp && !finished && (status === 'authorized' || status === 'requires_action')) {
+          Object.assign(set, { reopen: 0, op_error: json({ operation: p.pending_op, code: 'not_confirmed', message: 'The channel accepted this, but it was not carried out' }) });
+          event ??= `payment.${p.pending_op}_failed`;
+        }
+      }
       return Object.keys(set).length ? { set, event, by, also: () => [...known, ...ended] } : null;
     });
     // We had closed this payment, and yet the money came.
@@ -823,7 +834,7 @@ export class Service {
     const p = await this.#mutate(paymentId, (p) => {
       if (!from.includes(p.status)) throw stateError(p, op);
       if (p.pending_op && p.op_started >= now() - OP_STALE) throw new ApiError(409, 'operation_in_progress', `A ${p.pending_op} of this payment is still running`);
-      return { set: { pending_op: op, op_started: now(), reopen: Number(reopen) } };
+      return { set: { pending_op: op, op_started: now(), op_error: null, reopen: Number(reopen) } };
     });
     try {
       const s = await this.#timed(p, p.processor, op, () => run(p));
@@ -831,7 +842,7 @@ export class Service {
       return await this.#apply(paymentId, p.attempt, s, s.status !== 'processing', undefined, by);
     } catch (e) {
       if (e instanceof ChannelError && e.ambiguous)
-        throw new ApiError(502, 'outcome_unknown', `${e.message}. The ${op} may have gone through; call sync on the payment to find out`, { payment: this.payment(p, false) });
+        throw new ApiError(502, 'outcome_unknown', `${e.message}. The ${op} may have gone through. We keep asking the channel, so look at the payment again in a few minutes and do not repeat it before`, { payment: this.payment(p, false) });
       await this.#mutate(paymentId, (p) => (p.pending_op ? { set: { pending_op: null, op_started: null, reopen: 0 } } : null));
       throw e instanceof ChannelError ? toApiError(e) : e;
     }
@@ -975,6 +986,14 @@ export class Service {
     throw new ApiError(409, 'conflict', 'The refund is being changed by other requests; try again');
   }
 
+  /** A refund failed and the merchant paid the customer some other way. Nothing is owed any more, so stop asking for it. */
+  async settleElsewhere(r: Row, by: Actor): Promise<Row> {
+    if (r.status !== 'failed') throw new ApiError(400, 'invalid_state', 'Only a refund that failed can be settled another way', { current_status: r.status });
+    if (r.settled) return r;
+    const next = { ...r, settled: now() };
+    await this.db.batch([{ sql: 'UPDATE refunds SET settled = ? WHERE id = ? AND settled IS NULL', params: [next.settled, r.id], expect: 1 }, ...this.event('refund.settled_elsewhere', r.livemode, refundView(next), by)]);
+    return next;
+  }
   async syncRefund(r: Row): Promise<Row> {
     if (r.status !== 'pending') return r;
     const [p] = await this.db.all('SELECT * FROM payments WHERE id = ?', [r.payment_id]);
@@ -998,7 +1017,7 @@ export class Service {
    * what is gone cannot be paid out a second time. Refunds made before stay as they are, even if both add up
    * to more than was collected, because then the merchant really has paid twice and should see it.
    */
-  async returnFunds(p: Row, r: { amount: number; reference: string; reason: 'chargeback' | 'bank_return' }, by: Actor | null = null): Promise<Row> {
+  async returnFunds(p: Row, r: { amount: number; reference: string; reason: 'chargeback' | 'bank_return' | 'capture_failed' }, by: Actor | null = null): Promise<Row> {
     const known = async () => (await this.db.all('SELECT * FROM fund_returns WHERE processor = ? AND reference = ?', [p.processor, r.reference]))[0];
     let row = await known();
     if (row) {
@@ -1126,6 +1145,24 @@ export class Service {
       return;
     }
 
+    if (e.type === 'operation_failed') {
+      const p = await byReference(e.reference);
+      if (!p) return;
+      const { undone, operation } = e;
+      const left = p.amount_captured - p.amount_returned;
+      if (undone && p.pending_op !== operation) {
+        if (undone.currency === p.currency && left > 0) await this.returnFunds(p, { amount: Math.min(undone.amount, left), reference: undone.reference, reason: 'capture_failed' });
+        return;
+      }
+      await this.#mutate(p.id, (p) => {
+        const before = parse(p.op_error ?? null);
+        // Told twice, or about something that has worked out since.
+        if (p.pending_op !== operation && !(before?.operation === operation && before.code !== e.error.code)) return null;
+        return { set: { pending_op: null, op_started: null, reopen: 0, op_error: json({ operation, ...e.error }) }, event: `payment.${operation}_failed` };
+      });
+      return;
+    }
+
     if (e.type === 'refund') {
       const [known] = await this.db.all('SELECT * FROM refunds WHERE processor = ? AND livemode = ? AND (reference = ? OR id = ?)', [processor, live, e.reference, e.refundId ?? '']);
       if (known) return void (await this.#settleRefund(known.id, { reference: e.reference, status: e.status, error: e.error }));
@@ -1203,7 +1240,7 @@ const outOfDate = (what: 'refunded' | 'captured', amount: number) => new ApiErro
 const stateError = (row: Row, verb: string) => new ApiError(400, 'invalid_state', `Cannot ${verb} while the status is "${row.status}"`, { current_status: row.status });
 
 function refundView(r: Row) {
-  return { id: r.id, object: 'refund', livemode: Boolean(r.livemode), payment: r.payment_id, amount: r.amount, currency: r.currency, status: r.status, reason: r.reason, processor: r.processor, reference: r.reference, last_error: parse(r.last_error), created: r.created };
+  return { id: r.id, object: 'refund', livemode: Boolean(r.livemode), payment: r.payment_id, amount: r.amount, currency: r.currency, status: r.status, reason: r.reason, processor: r.processor, reference: r.reference, last_error: parse(r.last_error), settled_elsewhere: Boolean(r.settled), created: r.created };
 }
 
 function returnView(r: Row) {

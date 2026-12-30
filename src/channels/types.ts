@@ -98,6 +98,11 @@ export type ChannelEvent =
   // Only a channel that cannot be asked may send `state`, and only with a verified signature.
   | { type: 'payment'; reference: string; attempt?: string; state?: ChannelPayment }
   | ({ type: 'refund'; reference: string; paymentReference: string; refundId?: string; amount: number; reason?: string } & Pick<ChannelRefund, 'status' | 'error'>)
+  /**
+   * A capture or cancel the channel had accepted, and then refused. `undone`: it had even reported it as done, so that
+   * this much was counted as collected and never comes.
+   */
+  | { type: 'operation_failed'; operation: 'capture' | 'void'; reference: string; error: { code: string; message: string }; undone?: { amount: number; currency: string; reference: string } }
   /** Money the bank took back without a chargeback. A lost chargeback needs no such event. `reference` names this one return. */
   | { type: 'return'; reference: string; paymentReference: string; amount: number; currency: string }
   | { type: 'dispute'; reference: string; paymentReference: string; amount: number; currency: string; reason?: string; status: DisputeStatus; evidenceDueBy?: number };

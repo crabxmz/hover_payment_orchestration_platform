@@ -16,8 +16,8 @@ import { timedId } from './ids.ts';
  * halfway. A delivery is repeated until the server answers 2xx, which means: at least once, in no fixed order.
  */
 export const WEBHOOK_EVENTS = [
-  'payment.created', 'payment.requires_action', 'payment.processing', 'payment.authorized', 'payment.partially_captured', 'payment.succeeded', 'payment.failed', 'payment.reopened', 'payment.canceled',
-  'refund.created', 'refund.succeeded', 'refund.failed',
+  'payment.created', 'payment.requires_action', 'payment.processing', 'payment.authorized', 'payment.partially_captured', 'payment.succeeded', 'payment.failed', 'payment.reopened', 'payment.canceled', 'payment.capture_failed', 'payment.void_failed',
+  'refund.created', 'refund.succeeded', 'refund.failed', 'refund.settled_elsewhere',
   'fund_return.created', 'fund_return.reversed',
   'dispute.created', 'dispute.updated', 'dispute.evidence_saved', 'dispute.evidence_submitted', 'dispute.accepted', 'dispute.closed',
   'attempt.approved_late', 'channel.unhealthy', 'channel.recovered',
@@ -101,11 +101,17 @@ export class Webhooks {
     return v;
   }
 
+  /** The same address twice would get every event twice, for instance when someone adds it again after a lost answer. */
+  async #free(live: number, url: string, but = '') {
+    const [same] = await this.db.all('SELECT id FROM webhook_endpoints WHERE livemode = ? AND url = ? AND id <> ?', [live, url, but]);
+    if (same) throw new ApiError(409, 'already_exists', 'This address is already in the list. If you do not have its signing secret, open it and make a new one', { webhook_endpoint: same.id });
+  }
   /** The answer holds the signing secret. It is not shown again. */
   async add(mode: Mode, b: Record<string, unknown>) {
     const live = Number(mode === 'live');
     const [{ n } = { n: 0 }] = await this.db.all('SELECT COUNT(*) AS n FROM webhook_endpoints WHERE livemode = ?', [live]);
     if (Number(n) >= MOST) throw invalid(`There can be ${MOST} webhook addresses. Remove one first`);
+    await this.#free(live, this.#url(b.url));
     const e: Row = { id: timedId('we'), livemode: live, url: this.#url(b.url), description: this.#description(b.description), events: this.#events(b.events ?? ['*']), secret: newSecret(), old_secret: null, old_until: null, active: 1, created: now(), updated: now() };
     await this.db.run(`INSERT INTO webhook_endpoints (${Object.keys(e).join(', ')}) VALUES (${Object.keys(e).map(() => '?').join(', ')})`, Object.values(e));
     return { ...this.view(e), secret: e.secret as string };
@@ -114,6 +120,7 @@ export class Webhooks {
     const e = await this.find(mode, id);
     if (b.active !== undefined && typeof b.active !== 'boolean') throw invalid('active must be true or false', 'active');
     const next = { ...e, url: b.url === undefined ? e.url : this.#url(b.url), events: b.events === undefined ? e.events : this.#events(b.events), description: b.description === undefined ? e.description : this.#description(b.description), active: Number(b.active ?? e.active), updated: now() };
+    if (next.url !== e.url) await this.#free(e.livemode, next.url, id);
     await this.db.run('UPDATE webhook_endpoints SET url = ?, events = ?, description = ?, active = ?, updated = ? WHERE id = ?', [next.url, next.events, next.description, next.active, next.updated, id]);
     return this.view(next);
   }
