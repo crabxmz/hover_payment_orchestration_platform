@@ -281,6 +281,20 @@ try {
   for (const text of ['Refunded', 'Hold released', 'Money taken back', 'Refund completed']) await staff.getByText(text, { exact: true }).first().waitFor();
   await staff.screenshot({ path: `${out}dashboard.png`, fullPage: true });
   step('the dashboard shows it to the staff');
+
+  // The next morning: no invite link, just the address and a password.
+  await staff.getByRole('button', { name: 'Sign out' }).click();
+  await staff.getByRole('button', { name: 'Sign in' }).waitFor();
+  await staff.goto('about:blank');
+  await staff.goto(`${site}/dashboard`);
+  await staff.getByLabel('Email').fill('ana@example.com');
+  await staff.getByLabel('Password').fill('not the password');
+  await staff.getByRole('button', { name: 'Sign in' }).click();
+  await staff.locator('.bad', { hasText: /password/i }).waitFor();
+  await staff.getByLabel('Password').fill('olive tree by the window');
+  await staff.getByRole('button', { name: 'Sign in' }).click();
+  await staff.locator('h1', { hasText: 'Overview' }).waitFor();
+  step('staff can sign out, come back to the plain address and sign in');
   console.log('\nThe drone shop works from end to end');
 } finally {
   await browser.close();

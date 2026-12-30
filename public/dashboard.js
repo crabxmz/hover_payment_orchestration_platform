@@ -31,9 +31,9 @@ async function api(method, path, body, more = {}) {
   try {
     res = await fetch(path, { method, headers: { 'x-hover-dashboard': mode, ...more, ...(body ? { 'content-type': 'application/json' } : {}) }, body: body && JSON.stringify(body) });
   } catch {}
-  const data = await res?.json().catch(() => null);
+  const data = await res?.json().catch(() => undefined); // `null` is an answer too: nobody is signed in
   // `lost`: nobody can say what the server did. That is not a no.
-  if (!res || (!data && (res.ok || res.status >= 500))) throw Object.assign(new Error('The server cannot be reached. Check your connection and try again'), { lost: true });
+  if (!res || (data === undefined && (res.ok || res.status >= 500))) throw Object.assign(new Error('The server cannot be reached. Check your connection and try again'), { lost: true });
   if (res.ok) return data;
   const e = Object.assign(new Error(data?.error?.message ?? `The server answered ${res.status}`), { code: data?.error?.code });
   if (e.code === 'signed_out') login('Your session has ended. Sign in again.');
